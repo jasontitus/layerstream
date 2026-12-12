@@ -39,16 +39,26 @@ def create_backend(
     *,
     evict_page_cache: bool = True,
     local_cache_dir: str | None = None,
+    target_memory_gb: float | None = None,
+    reserve_memory_gb: float | None = None,
 ) -> StreamingBackend:
     chosen = resolve_backend_name(requested)
     if chosen == "mlx":
         from .mlx_backend import MLXStreamingBackend
 
         return MLXStreamingBackend(
-            model_path_or_id, evict_page_cache=evict_page_cache, local_cache_dir=local_cache_dir
+            model_path_or_id,
+            evict_page_cache=evict_page_cache,
+            local_cache_dir=local_cache_dir,
+            target_memory_gb=target_memory_gb,
+            reserve_memory_gb=reserve_memory_gb,
         )
     from .torch_backend import TorchStreamingBackend
 
     return TorchStreamingBackend(
-        model_path_or_id, evict_page_cache=evict_page_cache, local_cache_dir=local_cache_dir
+        model_path_or_id,
+        evict_page_cache=evict_page_cache,
+        local_cache_dir=local_cache_dir,
+        target_memory_gb=target_memory_gb,
+        reserve_memory_gb=reserve_memory_gb,
     )

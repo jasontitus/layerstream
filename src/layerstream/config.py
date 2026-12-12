@@ -313,6 +313,7 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
     if cfg_path.is_file():
         raw = json.loads(cfg_path.read_text())
         cfg = raw.get("text_config", raw)
+        m_type = str(cfg.get("model_type", raw.get("model_type", "llama")))
         num_layers = int(cfg.get("num_hidden_layers", cfg.get("n_layer", 32)))
         hidden = int(cfg.get("hidden_size", cfg.get("n_embd", 4096)))
         inter = int(cfg.get("intermediate_size", hidden * 4))
@@ -325,6 +326,9 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
         )
         top_k = int(cfg.get("num_experts_per_tok", 0) or 0)
         exp_inter = int(cfg.get("moe_intermediate_size", inter))
+        shared_inter = int(
+            cfg.get("shared_expert_intermediate_size", cfg.get("intermediate_size", 0)) or 0
+        )
         hc_streams = int(cfg.get("hc_mult", cfg.get("hc_count", cfg.get("num_streams", 1))) or 1)
 
         # Estimate total parameter count accurately from index or dimensions
@@ -349,14 +353,30 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
 
         attn_params = 4.0 * hidden * hidden
         if n_exp > 1:
-            ffn_params = float(n_exp) * 3.0 * hidden * exp_inter + 3.0 * hidden * inter
-            active_ffn = float(max(1, top_k)) * 3.0 * hidden * exp_inter + 3.0 * hidden * inter
+            ffn_params = float(n_exp) * 3.0 * hidden * exp_inter + 3.0 * hidden * shared_inter
+            active_ffn = float(max(1, top_k)) * 3.0 * hidden * exp_inter + 3.0 * hidden * shared_inter
         else:
             ffn_params = 3.0 * hidden * inter
             active_ffn = ffn_params
         embed_params = 2.0 * vocab * hidden
         total_b = (num_layers * (attn_params + ffn_params) + embed_params) / 1e9
         active_b = (num_layers * (attn_params + active_ffn) + embed_params) / 1e9
+
+        offload_lookup_gb = 0.0
+        min_safe_boundary = 0
+        rec_freeze_tail = 0
+        ple_ids = [int(x) for x in (cfg.get("ple_layer_ids") or [])]
+        if ple_ids:
+            ng_heads = max(1, (int(cfg.get("ngram_size", 3)) - 1) * int(cfg.get("heads_per_ngram", 8)))
+            ng_base = int(cfg.get("ngram_vocab_size_base", 0) or 0)
+            ple_dim = int(cfg.get("ple_embed_dim", hidden) or hidden)
+            if ng_base > 0:
+                bytes_per_elem = 0.5625 if native_quant in ("nf4", "mxfp4") else 2.0
+                offload_lookup_gb = round((len(ple_ids) * ng_heads * ng_base * (ple_dim // ng_heads) * bytes_per_elem) / 1e9, 2)
+            min_safe_boundary = max(min_safe_boundary, max(ple_ids), 12 if num_layers >= 32 else max(ple_ids))
+        if m_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text") and num_layers >= 32:
+            rec_freeze_tail = 4
+
         if idx_path.is_file():
             idx = json.loads(idx_path.read_text())
             total_bytes = idx.get("metadata", {}).get("total_size")
@@ -371,10 +391,10 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
 
         return ModelSpec(
             model_id=str(p),
-            model_type=str(cfg.get("model_type", raw.get("model_type", "llama"))),
+            model_type=m_type,
             num_layers=num_layers,
             hidden_size=hidden,
-            intermediate_size=inter,
+            intermediate_size=shared_inter if (n_exp > 1 and shared_inter > 0) else inter,
             vocab_size=vocab,
             num_attention_heads=heads,
             num_key_value_heads=kv_heads,
@@ -384,6 +404,9 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
             num_experts_per_tok=top_k,
             expert_intermediate_size=exp_inter,
             hc_streams=hc_streams,
+            offload_lookup_gb=offload_lookup_gb,
+            min_safe_boundary=min_safe_boundary,
+            recommended_freeze_tail=rec_freeze_tail,
             native_quant=native_quant,
         )
 

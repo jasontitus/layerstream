@@ -452,3 +452,56 @@ def test_ar09_deepseek_v4_4d_hc_and_qwen4_moe_ple_streaming(tmp_path: Path) -> N
     q4_res = LayerStreamTrainer(q4_run).run()
     assert q4_res["state"] == "completed"
 
+
+def test_24gb_metal_memory_limit_enforcement_and_qwen4_hc_split(tmp_path: Path) -> None:
+    """Verify strict `--target-memory-gb 24` Metal limit telemetry + fail-gate and Qwen4 merged HC split."""
+    if not _mlx_runtime_usable():
+        pytest.skip("MLX Metal runtime unavailable in headless/sandboxed environment")
+
+    import mlx.core as mx
+
+    from layerstream.backends.mlx_backend import MLXStreamingBackend
+    from layerstream.models.qwen4_moe_mlx import split_merged_qwen4_hc_arrays
+
+    # 1. Verify merged Qwen4-MoE `input_mix_weight_down` (`256 + 4 = 260` rows) splits cleanly across U32/BF16 triples
+    raw = {
+        "attn_hyper_connection.input_mix_weight_down.weight": (mx.zeros((260, 1024), dtype=mx.uint32), "U32"),
+        "attn_hyper_connection.input_mix_weight_down.scales": (mx.ones((260, 128), dtype=mx.bfloat16), "BF16"),
+        "attn_hyper_connection.input_mix_weight_down.biases": (mx.zeros((260, 128), dtype=mx.bfloat16), "BF16"),
+    }
+    split = split_merged_qwen4_hc_arrays(raw, hc_lowrank=256, hc_count=4)
+    assert split["attn_hyper_connection.input_mix_weight_down.weight"][0].shape == (256, 1024)
+    assert split["attn_hyper_connection.block_inject_weight.weight"][0].shape == (4, 1024)
+    assert split["attn_hyper_connection.block_inject_weight.scales"][0].shape == (4, 128)
+    assert split["attn_hyper_connection.block_inject_weight.biases"][0].shape == (4, 128)
+
+    # 2. Verify `target_memory_gb=24.0` configures exact `20.0 GiB` usable Metal limit and fail-gate works
+    mdir = tmp_path / "tiny_24gb_llama"
+    mdir.mkdir()
+    torch.manual_seed(7)
+    cfg = LlamaConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        tie_word_embeddings=False,
+    )
+    cfg.save_pretrained(str(mdir))
+    model = LlamaForCausalLM(cfg)
+    st_save({k: v.to(torch.bfloat16).contiguous() for k, v in model.state_dict().items()}, str(mdir / "model.safetensors"))
+
+    be = MLXStreamingBackend(str(mdir), evict_page_cache=False, target_memory_gb=24.0)
+    assert be.memory_limit_gb() == 20.0
+    assert be.peak_memory_gb() >= 0.0
+    assert be.process_rss_gb() > 0.0
+
+    # Fail-gate must raise MemoryError if peak memory exceeds the configured ceiling
+    be.memory_limit_bytes = 1
+    arr = mx.ones((1024, 1024), dtype=mx.float32)
+    mx.eval(arr)
+    with pytest.raises(MemoryError, match="exceeded hard limit"):
+        be._check_memory_limit("synthetic_limit_test")
+
+

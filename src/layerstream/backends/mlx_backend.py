@@ -201,17 +201,54 @@ class MLXStreamingBackend(StreamingBackend):
 
     name = "mlx"
 
-    def __init__(self, model_path_or_id: str, *, evict_page_cache: bool = True, local_cache_dir: str | None = None):
+    def __init__(
+        self,
+        model_path_or_id: str,
+        *,
+        evict_page_cache: bool = True,
+        local_cache_dir: str | None = None,
+        target_memory_gb: float | None = None,
+        reserve_memory_gb: float | None = None,
+    ):
         import mlx.core as mx
         import psutil
 
         self.mx = mx
-        ram_gb = psutil.virtual_memory().total / (1024**3)
-        cache_cap = (512 * 1024 * 1024) if ram_gb <= 36.0 else (2 * 1024 * 1024 * 1024)
+        self.host_ram_gb = psutil.virtual_memory().total / (1024**3)
+        self.target_memory_gb = float(target_memory_gb) if target_memory_gb is not None else None
+        self.effective_budget_gb = (
+            min(self.host_ram_gb, self.target_memory_gb)
+            if self.target_memory_gb is not None
+            else self.host_ram_gb
+        )
+        reserve_gb = (
+            float(reserve_memory_gb)
+            if reserve_memory_gb is not None
+            else round(min(24.0, max(4.0, self.effective_budget_gb * 0.16)), 2)
+        )
+        self.usable_limit_gb = max(2.0, self.effective_budget_gb - reserve_gb)
+        self.memory_limit_bytes: int | None = (
+            int(self.usable_limit_gb * (1024**3)) if self.target_memory_gb is not None else None
+        )
+
+        if self.memory_limit_bytes is not None and hasattr(mx, "set_memory_limit"):
+            mx.set_memory_limit(self.memory_limit_bytes)
+
+        if self.effective_budget_gb <= 28.0:
+            cache_cap = 256 * 1024 * 1024
+        elif self.effective_budget_gb <= 36.0:
+            cache_cap = 512 * 1024 * 1024
+        else:
+            cache_cap = 2 * 1024 * 1024 * 1024
         try:
             mx.set_cache_limit(cache_cap)
         except Exception:
             pass
+        if hasattr(mx, "reset_peak_memory"):
+            try:
+                mx.reset_peak_memory()
+            except Exception:
+                pass
 
         self.streamer = SafetensorsShardStreamer(
             model_path_or_id,
@@ -225,6 +262,11 @@ class MLXStreamingBackend(StreamingBackend):
         self._prequant_mlx, self._prequant_cfg = self.streamer.is_mlx_prequantized()
 
         # Discover single DecoderLayer class once using a 1-layer tiny-vocab probe (`~0 MB` vs 40-layer skeleton!)
+        self._decoder_layer_args: Any = self.model_args
+        self._has_hc_mixer: bool = False
+        self._hc_count: int = 1
+        self._hc_lowrank: int = 0
+        self._layer_kw_qwen4: bool = False
         self._sanitize_helper, self._decoder_layer_cls, self._layer_takes_idx = self._init_single_layer_factory()
 
         self.boundary_layer: int = 0
@@ -265,30 +307,66 @@ class MLXStreamingBackend(StreamingBackend):
         return cfg
 
     def _resolve_mlx_classes(self) -> tuple[Any, Any]:
+        m_type = str(self._mlx_cfg.get("model_type", "")).strip().lower()
+        if m_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"):
+            from ..models.qwen4_moe_mlx import Model as Qwen4Model
+            from ..models.qwen4_moe_mlx import ModelArgs as Qwen4ModelArgs
+
+            return Qwen4Model, Qwen4ModelArgs
+
         from mlx_lm.utils import _get_classes
 
         return _get_classes(config=self._mlx_cfg)
 
     def _init_single_layer_factory(self) -> tuple[Any, Any, bool]:
-        probe_args = copy.copy(self.model_args)
-        if hasattr(probe_args, "num_hidden_layers"):
-            probe_args.num_hidden_layers = 1
-        if hasattr(probe_args, "vocab_size"):
-            probe_args.vocab_size = min(32, int(probe_args.vocab_size))
+        probe_cfg = copy.deepcopy(self._mlx_cfg)
+        probe_cfg["num_hidden_layers"] = 1
+        probe_cfg["vocab_size"] = min(32, int(probe_cfg.get("vocab_size", 32)))
+        if isinstance(probe_cfg.get("text_config"), dict):
+            probe_cfg["text_config"] = dict(probe_cfg["text_config"])
+            probe_cfg["text_config"]["num_hidden_layers"] = 1
+            probe_cfg["text_config"]["vocab_size"] = min(32, int(probe_cfg["text_config"].get("vocab_size", 32)))
+            probe_cfg["text_config"]["ple_layer_ids"] = []
         try:
+            probe_args = self.args_cls.from_dict(probe_cfg)
             probe = self.model_cls(probe_args)
         except Exception:
             probe = self.model_cls(self.model_args)
-        layer0 = probe.model.layers[0]
+
+        inner_probe = getattr(probe, "model", None) or getattr(
+            getattr(probe, "language_model", None), "model", None
+        )
+        layer0 = inner_probe.layers[0]
         layer_cls = type(layer0)
+
+        # Build true TextArgs / ModelArgs for full-vocab single-layer construction without allocating N layers
+        if hasattr(probe, "language_model") and hasattr(probe.language_model, "args"):
+            true_text_cls = type(probe.language_model.args)
+            tc_full = dict(self._mlx_cfg.get("text_config") or self._mlx_cfg)
+            self._decoder_layer_args = true_text_cls.from_dict(tc_full)
+        else:
+            self._decoder_layer_args = self.model_args
+
+        self._has_hc_mixer = hasattr(inner_probe, "hyper_connection_mixer")
+        self._hc_count = int(getattr(self._decoder_layer_args, "hc_count", 1) or 1)
+        self._hc_lowrank = int(getattr(self._decoder_layer_args, "hc_lowrank", 0) or 0)
+
+        call_params = inspect.signature(layer_cls.__call__).parameters
+        self._layer_kw_qwen4 = ("input_ids" in call_params and "ssm_mask" in call_params)
+
         # Strip all weights off the sanitize helper so it holds 0 bytes
-        probe.model.layers = []
-        probe.model.embed_tokens = None
+        inner_probe.layers = []
+        inner_probe.embed_tokens = None
+        if hasattr(inner_probe, "hyper_connection_mixer"):
+            inner_probe.hyper_connection_mixer = None
         if hasattr(probe, "lm_head"):
             probe.lm_head = None
-        # Keep true model_args on sanitize helper so `num_experts` etc. match during sanitize()
+        if hasattr(probe, "language_model") and hasattr(probe.language_model, "lm_head"):
+            probe.language_model.lm_head = None
         if hasattr(probe, "args"):
             probe.args = self.model_args
+        if hasattr(probe, "language_model") and hasattr(probe.language_model, "args"):
+            probe.language_model.args = self._decoder_layer_args
 
         sig_params = [p for p in inspect.signature(layer_cls.__init__).parameters.values() if p.name != "self"]
         takes_idx = len(sig_params) >= 2
@@ -296,27 +374,109 @@ class MLXStreamingBackend(StreamingBackend):
 
     def _build_single_decoder_layer(self, layer_idx: int) -> Any:
         if self._layer_takes_idx:
-            return self._decoder_layer_cls(self.model_args, layer_idx)
-        return self._decoder_layer_cls(self.model_args)
+            return self._decoder_layer_cls(self._decoder_layer_args, layer_idx)
+        return self._decoder_layer_cls(self._decoder_layer_args)
 
     def _build_embed_module(self) -> Any:
         import mlx.nn as nn
 
-        emb = nn.Embedding(self.spec.vocab_size, self.spec.hidden_size)
-        if self._prequant_mlx:
-            nn.quantize(
-                emb,
-                group_size=self._prequant_cfg["group_size"],
-                bits=self._prequant_cfg["bits"],
-                mode=self._prequant_cfg["mode"],
-            )
-        return emb
+        return nn.Embedding(self.spec.vocab_size, self.spec.hidden_size)
 
     def _build_norm_module(self) -> Any:
         import mlx.nn as nn
 
-        eps = float(getattr(self.model_args, "rms_norm_eps", self.streamer.config.get("rms_norm_eps", 1e-6)))
+        if self._has_hc_mixer:
+            from ..models.qwen4_moe_mlx import GatedResidual
+
+            return GatedResidual(self._decoder_layer_args, use_combine=False)
+
+        eps = float(getattr(self._decoder_layer_args, "rms_norm_eps", self.streamer.config.get("rms_norm_eps", 1e-6)))
         return nn.RMSNorm(self.spec.hidden_size, eps=eps)
+
+    def _apply_selective_prequant(self, mod: Any, raw_tensors: dict[str, tuple[Any, str]]) -> Any:
+        """Selectively quantize ONLY submodules that carry `.scales` in `raw_tensors`, inferring exact `(bits, group_size)`."""
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten
+
+        mx = self.mx
+        tensors = dict(raw_tensors)
+        if self._has_hc_mixer and self._hc_lowrank > 0:
+            from ..models.qwen4_moe_mlx import split_merged_qwen4_hc_arrays
+
+            tensors = split_merged_qwen4_hc_arrays(tensors, self._hc_lowrank, self._hc_count)
+
+        normalized: dict[str, tuple[Any, str]] = {}
+        for k, (arr, dt) in tensors.items():
+            nk = k
+            if nk.endswith("ple.conv1d.weight"):
+                nk = nk[: -len("ple.conv1d.weight")] + "ple.conv_weight"
+                if arr.ndim == 3 and int(arr.shape[-1]) != 1:
+                    arr = mx.moveaxis(arr, 2, 1)
+            elif nk.endswith("linear_attn.conv1d.weight") and arr.ndim == 3 and int(arr.shape[-1]) != 1:
+                arr = mx.moveaxis(arr, 2, 1)
+            normalized[nk] = (arr, dt)
+
+        flat_params = dict(tree_flatten(mod.parameters()))
+        default_mode = str(self._prequant_cfg.get("mode", "affine"))
+
+        # Case 1: Top-level leaf module (`nn.Embedding` or `nn.Linear`)
+        if "weight" in flat_params and "scales" in normalized and "weight" in normalized:
+            w_arr = normalized["weight"][0]
+            sc_arr = normalized["scales"][0]
+            if w_arr.dtype == mx.uint32 and hasattr(mod, "to_quantized"):
+                in_f = int(flat_params["weight"].shape[-1])
+                bits = (int(w_arr.shape[-1]) * 32) // in_f
+                gs = in_f // int(sc_arr.shape[-1])
+                mod = mod.to_quantized(group_size=gs, bits=bits, mode=default_mode)
+            mod.load_weights([(k, v) for k, (v, _) in normalized.items()], strict=False)
+            return mod
+
+        # Case 2: Composite module (`DecoderLayer`, `GatedResidual`, etc.)
+        qmap: dict[str, dict[str, Any]] = {}
+        for pth, orig_w in flat_params.items():
+            if not pth.endswith(".weight") or getattr(orig_w, "ndim", 0) < 2:
+                continue
+            mod_path = pth[: -len(".weight")]
+            w_key = f"{mod_path}.weight"
+            s_key = f"{mod_path}.scales"
+            if w_key in normalized and s_key in normalized:
+                w_arr = normalized[w_key][0]
+                sc_arr = normalized[s_key][0]
+                if w_arr.dtype == mx.uint32:
+                    in_f = int(orig_w.shape[-1])
+                    bits = (int(w_arr.shape[-1]) * 32) // in_f
+                    gs = in_f // int(sc_arr.shape[-1])
+                    qmap[mod_path] = {"bits": bits, "group_size": gs, "mode": default_mode}
+
+        if qmap:
+            def _qpred(pth: str, submod: Any):
+                if not hasattr(submod, "to_quantized"):
+                    return False
+                return qmap.get(pth, False)
+
+            nn.quantize(
+                mod,
+                group_size=int(self._prequant_cfg.get("group_size", 64)),
+                bits=int(self._prequant_cfg.get("bits", 4)),
+                mode=default_mode,
+                class_predicate=_qpred,
+            )
+
+        mod.load_weights([(k, v) for k, (v, _) in normalized.items()], strict=False)
+        return mod
+
+    def _call_decoder_layer(
+        self,
+        blk: Any,
+        h: Any,
+        mask: Any = None,
+        *,
+        input_ids: Any | None = None,
+        cache: Any | None = None,
+    ) -> Any:
+        if self._layer_kw_qwen4:
+            return blk(h, input_ids=input_ids, ssm_mask=None, cache=cache)
+        return blk(h, mask, cache=cache)
 
     @staticmethod
     def _set_nested_attr(root: Any, rel_path: str, new_mod: Any) -> None:
@@ -378,28 +538,50 @@ class MLXStreamingBackend(StreamingBackend):
 
         nn.quantize(layer, class_predicate=_pred)
 
+    def _strip_layer_prefix(self, tname: str, layer_idx: int) -> str:
+        for pref in (
+            f"model.layers.{layer_idx}.",
+            f"model.language_model.layers.{layer_idx}.",
+            f"language_model.model.layers.{layer_idx}.",
+        ):
+            if tname.startswith(pref):
+                return tname[len(pref) :]
+        return tname
+
     def _load_single_layer(self, layer_idx: int, rco_bits: dict[str, int] | None = None) -> Any:
         """Stream a single decoder block into Unified Memory WITHOUT full-layer `float32` expansion."""
-        import mlx.nn as nn
-
         mx = self.mx
         layer = self._build_single_decoder_layer(layer_idx)
         prefix = f"model.layers.{layer_idx}."
         layer_keys = self.streamer.keys_for_layer(layer_idx)
 
-        # Fast-path 1: Native MLX pre-quantized checkpoint (`U32` + `.scales`) -> 0 dequantization!
+        # Zero-GPU-RAM SSD-mmapped PLE n-gram table attachment (`0 MB` table residency instead of 11.5-32 GB!)
+        if "ple" in layer and hasattr(layer.ple, "ple_embedding"):
+            ng_emb = layer.ple.ple_embedding
+            if hasattr(ng_emb, "ngram_embedding") and hasattr(ng_emb.ngram_embedding, "attach_model_dir"):
+                attached = ng_emb.ngram_embedding.attach_model_dir(
+                    self.streamer.model_dir,
+                    self.streamer.weight_map,
+                    layer_idx=layer_idx,
+                    num_heads=ng_emb.ngram_heads,
+                    cfg_dict=self.streamer.config,
+                )
+                if attached:
+                    layer_keys = [
+                        k for k in layer_keys if ".ple.ple_embedding.ngram_embedding." not in k
+                    ]
+
+        # Fast-path 1: Native MLX pre-quantized checkpoint (`U32` + `.scales`) -> selective per-module quant + 0 dequant!
         if self._prequant_mlx:
-            nn.quantize(
-                layer,
-                group_size=self._prequant_cfg["group_size"],
-                bits=self._prequant_cfg["bits"],
-                mode=self._prequant_cfg["mode"],
-            )
+            raw_rel: dict[str, tuple[Any, str]] = {}
             for tname, arr, dt in self.streamer.iter_tensors_raw(layer_keys):
-                rel = tname[len(prefix) :] if tname.startswith(prefix) else tname
+                rel = self._strip_layer_prefix(tname, layer_idx)
                 mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else mx.array(arr)
-                layer.load_weights([(rel, mx_val)], strict=False)
+                raw_rel[rel] = (mx_val, dt)
+            layer = self._apply_selective_prequant(layer, raw_rel)
+            del raw_rel
             mx.eval(layer.parameters())
+            self._check_memory_limit(f"load_layer_{layer_idx}")
             return layer
 
         # Fast-path 2: Separate per-expert MoE weights (`mlp.experts.{e}.{proj}.weight`) vs standard tensors
@@ -474,22 +656,60 @@ class MLXStreamingBackend(StreamingBackend):
         self._quantize_layer_modules(layer, layer_idx, rco_bits)
         mx.eval(layer.parameters())
         mx.clear_cache()
+        self._check_memory_limit(f"load_layer_{layer_idx}")
         return layer
 
     def _load_embedding_only(self) -> Any:
         mx = self.mx
         emb_mod = self._build_embed_module()
         if self._prequant_mlx:
+            raw_emb: dict[str, tuple[Any, str]] = {}
             for tname, arr, dt in self.streamer.iter_tensors_raw(self.streamer.keys_for_non_layer("embed")):
                 rel = tname.split("embed_tokens.")[-1] if "embed_tokens." in tname else tname
                 mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else mx.array(arr)
-                emb_mod.load_weights([(rel, mx_val)], strict=False)
+                raw_emb[rel] = (mx_val, dt)
+            emb_mod = self._apply_selective_prequant(emb_mod, raw_emb)
         else:
             for tname, u16 in self.streamer.iter_tensors_bf16_u16(self.streamer.keys_for_non_layer("embed")):
                 rel = tname.split("embed_tokens.")[-1] if "embed_tokens." in tname else "weight"
                 emb_mod.load_weights([(rel, _u16_to_mlx_bf16(mx, u16))], strict=False)
         mx.eval(emb_mod.parameters())
+        self._check_memory_limit("load_embed_tokens")
         return emb_mod
+
+    def _load_norm_only(self) -> Any:
+        mx = self.mx
+        norm_mod = self._build_norm_module()
+        norm_keys = self.streamer.keys_for_non_layer("norm")
+        if self._has_hc_mixer:
+            if self._prequant_mlx:
+                raw_n: dict[str, tuple[Any, str]] = {}
+                for tname, arr, dt in self.streamer.iter_tensors_raw(norm_keys):
+                    rel = (
+                        tname.split("hyper_connection_mixer.")[-1]
+                        if "hyper_connection_mixer." in tname
+                        else tname
+                    )
+                    mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else mx.array(arr)
+                    raw_n[rel] = (mx_val, dt)
+                norm_mod = self._apply_selective_prequant(norm_mod, raw_n)
+            else:
+                bf_items = []
+                for tname, u16 in self.streamer.iter_tensors_bf16_u16(norm_keys):
+                    rel = (
+                        tname.split("hyper_connection_mixer.")[-1]
+                        if "hyper_connection_mixer." in tname
+                        else tname
+                    )
+                    bf_items.append((rel, _u16_to_mlx_bf16(mx, u16)))
+                if bf_items:
+                    norm_mod.load_weights(bf_items, strict=False)
+        else:
+            for tname, u16 in self.streamer.iter_tensors_bf16_u16(norm_keys):
+                if tname.endswith("norm.weight") or tname.endswith("ln_f.weight") or tname == "weight":
+                    norm_mod.weight = _u16_to_mlx_bf16(mx, u16)
+        norm_mod.freeze()
+        return norm_mod
 
     def precache_prefix(
         self,
@@ -503,11 +723,25 @@ class MLXStreamingBackend(StreamingBackend):
         from mlx_lm.models.base import create_attention_mask
 
         mx = self.mx
+        if hasattr(mx, "reset_peak_memory"):
+            try:
+                mx.reset_peak_memory()
+            except Exception:
+                pass
         uncached = {ex.cache_key: ex for ex in examples if not cache.has(ex.cache_key)}
         if not uncached:
-            return {"newly_cached": 0, "reused": len(examples), "boundary_layer": boundary_layer, "purged_shards": []}
+            return {
+                "newly_cached": 0,
+                "reused": len(examples),
+                "boundary_layer": boundary_layer,
+                "purged_shards": [],
+                "peak_memory_gb": self.peak_memory_gb(),
+                "process_rss_gb": self.process_rss_gb(),
+                "memory_limit_gb": self.memory_limit_gb(),
+            }
 
-        work_buf = LayerPingPongBuffer(cache.dir / ".tmp_mlx_pingpong")
+        pp_cap = (256 << 20) if self.effective_budget_gb <= 36.0 else None
+        work_buf = LayerPingPongBuffer(cache.dir / ".tmp_mlx_pingpong", in_memory_max_bytes=pp_cap)
         total_stages = boundary_layer + 1
         purged_during: list[str] = []
 
@@ -517,11 +751,14 @@ class MLXStreamingBackend(StreamingBackend):
             for ckey, ex in uncached.items():
                 ids = mx.array([ex.input_ids], dtype=mx.int32)
                 h0 = emb_mod(ids)
+                if self._has_hc_mixer and self._hc_count > 1:
+                    h0 = mx.tile(h0, (1, 1, self._hc_count))
                 work_buf.write(ckey, _mlx_bf16_to_u16(mx, h0[0]))
 
             del emb_mod
             gc.collect()
             mx.clear_cache()
+            self._check_memory_limit("precache_embed_tokens")
             if purge_during_stream:
                 p_emb = self.streamer.purge_prefix_shards(boundary_layer, up_to_layer=-1)
                 purged_during.extend(p_emb["purged_shards"])
@@ -535,22 +772,27 @@ class MLXStreamingBackend(StreamingBackend):
                         "total_stages": total_stages,
                         "rows": len(uncached),
                         "active_memory_gb": self.active_memory_gb(),
+                        "peak_memory_gb": self.peak_memory_gb(),
+                        "process_rss_gb": self.process_rss_gb(),
+                        "memory_limit_gb": self.memory_limit_gb(),
                     }
                 )
 
             # Stages 1..K: Stream 1 frozen transformer block at a time (zero N-layer skeleton, zero float32 dict)!
             for lidx in range(boundary_layer):
                 layer = self._load_single_layer(lidx)
-                for ckey in uncached:
+                for ckey, ex in uncached.items():
                     h_u16 = work_buf.read_u16(ckey)
                     h_mx = _u16_to_mlx_bf16(mx, h_u16[None, :, :])
-                    mask = create_attention_mask(h_mx)
-                    h_out = layer(h_mx, mask, cache=None)
+                    mask = None if self._layer_kw_qwen4 else create_attention_mask(h_mx)
+                    ids_mx = mx.array([ex.input_ids], dtype=mx.int32) if self._layer_kw_qwen4 else None
+                    h_out = self._call_decoder_layer(layer, h_mx, mask, input_ids=ids_mx, cache=None)
                     work_buf.write(ckey, _mlx_bf16_to_u16(mx, h_out[0]))
 
                 del layer
                 gc.collect()
                 mx.clear_cache()
+                self._check_memory_limit(f"precache_layer_{lidx}")
                 if purge_during_stream:
                     p_l = self.streamer.purge_prefix_shards(boundary_layer, up_to_layer=lidx)
                     purged_during.extend(p_l["purged_shards"])
@@ -565,6 +807,9 @@ class MLXStreamingBackend(StreamingBackend):
                             "total_stages": total_stages,
                             "rows": len(uncached),
                             "active_memory_gb": self.active_memory_gb(),
+                            "peak_memory_gb": self.peak_memory_gb(),
+                            "process_rss_gb": self.process_rss_gb(),
+                            "memory_limit_gb": self.memory_limit_gb(),
                         }
                     )
 
@@ -579,6 +824,9 @@ class MLXStreamingBackend(StreamingBackend):
             "reused": len(examples) - len(uncached),
             "boundary_layer": boundary_layer,
             "purged_shards": purged_during,
+            "peak_memory_gb": self.peak_memory_gb(),
+            "process_rss_gb": self.process_rss_gb(),
+            "memory_limit_gb": self.memory_limit_gb(),
         }
 
     def setup_suffix(self, boundary_layer: int, config: RunConfig) -> dict[str, Any]:
@@ -587,6 +835,11 @@ class MLXStreamingBackend(StreamingBackend):
         from mlx.utils import tree_flatten
 
         mx = self.mx
+        if hasattr(mx, "reset_peak_memory"):
+            try:
+                mx.reset_peak_memory()
+            except Exception:
+                pass
         self.boundary_layer = int(boundary_layer)
         self._rng_streams = StepRNGStreams(config.seed)
         n_layers = self.spec.num_layers
@@ -631,12 +884,8 @@ class MLXStreamingBackend(StreamingBackend):
             layer.freeze()
             self.suffix_layers[lidx] = layer
 
-        # Load norm + lm_head ONLY without instantiating a full-model skeleton!
-        self.norm_mod = self._build_norm_module()
-        for tname, u16 in self.streamer.iter_tensors_bf16_u16(self.streamer.keys_for_non_layer("norm")):
-            if tname.endswith("norm.weight") or tname.endswith("ln_f.weight") or tname == "weight":
-                self.norm_mod.weight = _u16_to_mlx_bf16(mx, u16)
-        self.norm_mod.freeze()
+        # Load norm / hyper_connection_mixer + lm_head ONLY without instantiating a full-model skeleton!
+        self.norm_mod = self._load_norm_only()
 
         head_keys = self.streamer.keys_for_non_layer("head")
         source_keys = head_keys if head_keys else self.streamer.keys_for_non_layer("embed")
@@ -649,16 +898,20 @@ class MLXStreamingBackend(StreamingBackend):
             s_key = w_key[: -len(".weight")] + ".scales"
             b_key = w_key[: -len(".weight")] + ".biases"
             if s_key in raw_h:
+                w_arr = mx.array(raw_h[w_key][0])
+                s_arr = _u16_to_mlx_bf16(mx, raw_h[s_key][0]) if raw_h[s_key][1] == "BF16" else mx.array(raw_h[s_key][0])
+                head_bits = (int(w_arr.shape[-1]) * 32) // self.spec.hidden_size
+                head_gs = self.spec.hidden_size // int(s_arr.shape[-1])
                 q_head = nn.QuantizedLinear(
                     self.spec.hidden_size,
-                    self.spec.vocab_size,
+                    int(w_arr.shape[0]),
                     bias=False,
-                    group_size=self._prequant_cfg["group_size"],
-                    bits=self._prequant_cfg["bits"],
-                    mode=self._prequant_cfg["mode"],
+                    group_size=head_gs,
+                    bits=head_bits,
+                    mode=self._prequant_cfg.get("mode", "affine"),
                 )
-                q_head.weight = mx.array(raw_h[w_key][0])
-                q_head.scales = _u16_to_mlx_bf16(mx, raw_h[s_key][0]) if raw_h[s_key][1] == "BF16" else mx.array(raw_h[s_key][0])
+                q_head.weight = w_arr
+                q_head.scales = s_arr
                 if b_key in raw_h:
                     q_head.biases = _u16_to_mlx_bf16(mx, raw_h[b_key][0]) if raw_h[b_key][1] == "BF16" else mx.array(raw_h[b_key][0])
                 self.lm_head_mod = q_head
@@ -682,6 +935,14 @@ class MLXStreamingBackend(StreamingBackend):
         freeze_tail = max(0, int(config.freeze_readout_layers))
         adapt_end = max(boundary_layer + 1, n_layers - freeze_tail)
         targets = set(config.target_modules)
+        effective_targets = set(targets)
+        if targets and "all" not in targets:
+            if "q_proj" in targets:
+                effective_targets.add("in_proj_qkv")
+            if "v_proj" in targets:
+                effective_targets.add("in_proj_z")
+            if "o_proj" in targets:
+                effective_targets.add("out_proj")
         self.lora_paths.clear()
 
         for lidx in range(boundary_layer, adapt_end):
@@ -691,19 +952,22 @@ class MLXStreamingBackend(StreamingBackend):
                 continue
             if config.lora_rank <= 0:
                 continue
+            has_shared_expert = hasattr(getattr(layer, "mlp", None), "shared_expert")
             flat_modules = list(layer.named_modules())
             idx_counter = 0
             for mpath, mod in flat_modules:
                 if not mpath:
                     continue
-                is_lin = isinstance(mod, (nn.Linear, nn.QuantizedLinear)) or type(mod).__name__ in (
-                    "SwitchLinear",
-                    "QuantizedSwitchLinear",
-                )
+                is_switch = type(mod).__name__ in ("SwitchLinear", "QuantizedSwitchLinear")
+                is_lin = isinstance(mod, (nn.Linear, nn.QuantizedLinear)) or is_switch
                 if not is_lin:
                     continue
                 leaf = mpath.split(".")[-1]
-                if targets and leaf not in targets and "all" not in targets:
+                if leaf == "index_qk_proj" and "index_qk_proj" not in targets:
+                    continue
+                if is_switch and has_shared_expert and "switch_mlp" not in targets and "all" not in targets:
+                    continue
+                if effective_targets and leaf not in effective_targets and "all" not in effective_targets:
                     continue
                 wrapped = MLXLoRALinear(
                     mod,
@@ -718,7 +982,7 @@ class MLXStreamingBackend(StreamingBackend):
                 self.lora_paths.append((lidx, mpath))
                 idx_counter += 1
 
-        # Optional Horizon-Conditioned MLXWorkspaceEntry for `looped_sft`
+        # Optional Horizon-Conditioned MLXWorkspaceEntry for `looped_sft` (sized to `boundary_width` for 4-stream HC!)
         self.workspace_entry = None
         self.loop_core_range = None
         if config.objective == "looped_sft":
@@ -731,7 +995,7 @@ class MLXStreamingBackend(StreamingBackend):
             self.loop_core_range = (max(boundary_layer, c0), min(n_layers - 1, c1))
             entry_r = max(32, config.lora_rank * 4) if config.lora_rank > 0 else 128
             self.workspace_entry = MLXWorkspaceEntry(
-                self.spec.hidden_size,
+                self.spec.boundary_width,
                 entry_rank=entry_r,
                 max_passes=max(4, config.max_train_passes + 1),
                 delta_rms_match=config.delta_rms_match,
@@ -773,6 +1037,7 @@ class MLXStreamingBackend(StreamingBackend):
             learning_rate=config.learning_rate, weight_decay=config.weight_decay
         )
 
+        self._check_memory_limit("setup_suffix")
         n_trainable = sum(int(v.size) for _, v in tree_flatten(self.container.trainable_parameters()))
         return {
             "backend": "mlx",
@@ -782,6 +1047,10 @@ class MLXStreamingBackend(StreamingBackend):
             "lora_sites": len(self.lora_paths),
             "loop_core_range": list(self.loop_core_range) if self.loop_core_range else None,
             "rco_allocated_tensors": len(self.rco_bit_map),
+            "active_memory_gb": self.active_memory_gb(),
+            "peak_memory_gb": self.peak_memory_gb(),
+            "process_rss_gb": self.process_rss_gb(),
+            "memory_limit_gb": self.memory_limit_gb(),
         }
 
     def _iter_lora_wrappers(self):
@@ -801,10 +1070,10 @@ class MLXStreamingBackend(StreamingBackend):
 
         if use_ckpt:
             def _step_fn(x_in: Any) -> Any:
-                return blk(x_in, mask, cache=None)
+                return self._call_decoder_layer(blk, x_in, mask, cache=None)
 
             return mlx_checkpoint(blk, _step_fn)(h)
-        return blk(h, mask, cache=None)
+        return self._call_decoder_layer(blk, h, mask, cache=None)
 
     def _forward_container(
         self,
@@ -817,7 +1086,7 @@ class MLXStreamingBackend(StreamingBackend):
     ) -> Any:
         from mlx_lm.models.base import create_attention_mask
 
-        mask = create_attention_mask(h_mx)
+        mask = None if self._layer_kw_qwen4 else create_attention_mask(h_mx)
         blocks = self.container.blocks
 
         if self.loop_core_range is None or loop_passes <= 1 or self.workspace_entry is None:
@@ -1089,6 +1358,7 @@ class MLXStreamingBackend(StreamingBackend):
                 self.mixer_optimizer.state,
             )
 
+        self._check_memory_limit(f"train_step_{step}")
         out_stats: dict[str, Any] = {
             "loss": round(total_loss, 6),
             "grad_norm": round(grad_norm_val, 6),
@@ -1096,6 +1366,9 @@ class MLXStreamingBackend(StreamingBackend):
             "lora_lr": lora_lr,
             "supervised_tokens": total_tokens,
             "active_memory_gb": self.active_memory_gb(),
+            "peak_memory_gb": self.peak_memory_gb(),
+            "process_rss_gb": self.process_rss_gb(),
+            "memory_limit_gb": self.memory_limit_gb(),
         }
         if self.workspace_entry is not None:
             g = self.workspace_entry.gates
@@ -1223,22 +1496,36 @@ class MLXStreamingBackend(StreamingBackend):
         ids = list(prompt_ids)
         emb_mod = self._load_embedding_only()
 
-        # Layer-major prompt prefill with KV caches for suffix layers + cached prefix KV when boundary_layer <= 16
-        # (avoids reloading prefix layers on prompt tokens!)
-        prefix_caches = [KVCache() for _ in range(self.boundary_layer)]
-        suffix_caches = [KVCache() for _ in self.container.blocks]
+        def _make_blk_cache(layer_obj: Any) -> Any:
+            if self._layer_kw_qwen4:
+                from mlx_lm.models.cache import ArraysCache
+
+                from ..models.qwen4_moe_mlx import QSACache
+
+                if not getattr(layer_obj, "is_linear", False):
+                    ratio = int(getattr(self._decoder_layer_args, "indexer_compress_ratio", 4) or 4)
+                    return QSACache(ratio, pos_offset=0)
+                return ArraysCache(size=4 if "ple" in layer_obj else 2)
+            return KVCache()
+
+        prefix_caches: list[Any] = [None] * self.boundary_layer
+        suffix_caches = [_make_blk_cache(blk) for blk in self.container.blocks]
 
         try:
             # Prefill prompt once layer-by-layer (`1` load per prefix layer for the whole prompt!)
-            h = emb_mod(mx.array([ids], dtype=mx.int32))
-            mask = create_attention_mask(h)
+            ids_mx = mx.array([ids], dtype=mx.int32)
+            h = emb_mod(ids_mx)
+            if self._has_hc_mixer and self._hc_count > 1:
+                h = mx.tile(h, (1, 1, self._hc_count))
+            mask = None if self._layer_kw_qwen4 else create_attention_mask(h)
             for lidx in range(self.boundary_layer):
                 layer = self._load_single_layer(lidx)
-                h = layer(h, mask, cache=prefix_caches[lidx])
+                prefix_caches[lidx] = _make_blk_cache(layer)
+                h = self._call_decoder_layer(layer, h, mask, input_ids=ids_mx, cache=prefix_caches[lidx])
                 mx.eval(h)
                 del layer
             for s_idx, blk in enumerate(self.container.blocks):
-                h = blk(h, mask, cache=suffix_caches[s_idx])
+                h = self._call_decoder_layer(blk, h, mask, input_ids=ids_mx, cache=suffix_caches[s_idx])
             h_final = self.container.norm(h)
             logits = self.container.head(h_final[:, -1, :]).astype(mx.float32)
 
@@ -1253,14 +1540,17 @@ class MLXStreamingBackend(StreamingBackend):
                 ids.append(nxt)
                 if nxt in eos_set or step_i + 1 >= max_new_tokens:
                     break
-                h_tok = emb_mod(mx.array([[nxt]], dtype=mx.int32))
+                tok_mx = mx.array([[nxt]], dtype=mx.int32)
+                h_tok = emb_mod(tok_mx)
+                if self._has_hc_mixer and self._hc_count > 1:
+                    h_tok = mx.tile(h_tok, (1, 1, self._hc_count))
                 for lidx in range(self.boundary_layer):
                     layer = self._load_single_layer(lidx)
-                    h_tok = layer(h_tok, mask=None, cache=prefix_caches[lidx])
+                    h_tok = self._call_decoder_layer(layer, h_tok, None, input_ids=tok_mx, cache=prefix_caches[lidx])
                     mx.eval(h_tok)
                     del layer
                 for s_idx, blk in enumerate(self.container.blocks):
-                    h_tok = blk(h_tok, mask=None, cache=suffix_caches[s_idx])
+                    h_tok = self._call_decoder_layer(blk, h_tok, None, input_ids=tok_mx, cache=suffix_caches[s_idx])
                 logits = self.container.head(self.container.norm(h_tok)[:, -1, :]).astype(mx.float32)
         finally:
             del emb_mod, prefix_caches, suffix_caches
@@ -1488,6 +1778,35 @@ class MLXStreamingBackend(StreamingBackend):
             "sushi_adapter_dir": str(sushi_dir),
             "num_lora_tensors": len(peft_t),
         }
+
+    def memory_limit_gb(self) -> float | None:
+        return round(self.memory_limit_bytes / (1024**3), 3) if self.memory_limit_bytes is not None else None
+
+    def peak_memory_gb(self) -> float:
+        try:
+            return round(self.mx.get_peak_memory() / (1024**3), 3)
+        except Exception:
+            return self.active_memory_gb()
+
+    def process_rss_gb(self) -> float:
+        import psutil
+
+        return round(psutil.Process().memory_info().rss / (1024**3), 3)
+
+    def _check_memory_limit(self, stage: str) -> None:
+        """Fail-gate against `memory_limit_bytes` so `--target-memory-gb 24` is strictly enforced on 64+ GB hosts."""
+        if self.memory_limit_bytes is None:
+            return
+        try:
+            peak_b = int(self.mx.get_peak_memory())
+        except Exception:
+            return
+        if peak_b > self.memory_limit_bytes:
+            raise MemoryError(
+                f"MLX Metal peak memory {peak_b / (1024**3):.3f} GiB exceeded hard limit "
+                f"{self.memory_limit_bytes / (1024**3):.3f} GiB (target_memory_gb={self.target_memory_gb}) "
+                f"at stage {stage!r}"
+            )
 
     def active_memory_gb(self) -> float:
         try:

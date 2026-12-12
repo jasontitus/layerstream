@@ -415,8 +415,18 @@ class TorchStreamingBackend(StreamingBackend):
 
     name = "torch"
 
-    def __init__(self, model_path_or_id: str, *, evict_page_cache: bool = True, local_cache_dir: str | None = None):
+    def __init__(
+        self,
+        model_path_or_id: str,
+        *,
+        evict_page_cache: bool = True,
+        local_cache_dir: str | None = None,
+        target_memory_gb: float | None = None,
+        reserve_memory_gb: float | None = None,
+    ):
         self.model_source = model_path_or_id
+        self.target_memory_gb = target_memory_gb
+        self.reserve_memory_gb = reserve_memory_gb
         self.device, self.compute_dtype = _select_torch_device()
         self.streamer = SafetensorsShardStreamer(
             model_path_or_id,

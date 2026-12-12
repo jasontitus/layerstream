@@ -264,6 +264,8 @@ class LayerStreamTrainer:
             self.config.model,
             evict_page_cache=self.config.cache.evict_os_page_cache,
             local_cache_dir=staging_dir,
+            target_memory_gb=self.config.target_memory_gb,
+            reserve_memory_gb=self.config.reserve_memory_gb,
         )
         self.spec = backend.spec
         tokenizer = SimpleTokenizerAdapter.load(backend.streamer.model_dir, vocab_size_hint=self.spec.vocab_size)
@@ -295,6 +297,11 @@ class LayerStreamTrainer:
             if self.config.cache.stem_ram_cache_gb is not None
             else plan.stem_ram_cache_gb
         )
+        eff_total_ram_gb = (
+            min(self.hardware.host_ram_total_gb, float(self.config.target_memory_gb))
+            if self.config.target_memory_gb is not None
+            else self.hardware.host_ram_total_gb
+        )
         audit = audit_training_configuration(
             num_layers=self.spec.num_layers,
             boundary_layer=boundary_k,
@@ -309,7 +316,7 @@ class LayerStreamTrainer:
             freeze_lora_steps=self.config.freeze_lora_steps,
             stem_ram_cache_gb=requested_stem_gb,
             unified_memory=self.hardware.unified_memory,
-            total_ram_gb=self.hardware.host_ram_total_gb,
+            total_ram_gb=eff_total_ram_gb,
         )
         stem_ram_gb = audit.safe_stem_ram_cache_gb
         plan.notes.extend(audit.warnings)
@@ -647,6 +654,8 @@ class LayerStreamTrainer:
                 state=final_state,
                 phase="idle",
                 step=last_step,
+                precache=precache_stats,
+                suffix=suffix_info,
                 exports=export_manifest,
                 eval_report=eval_report,
                 cache=cache.summary(),

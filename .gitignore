@@ -12,7 +12,7 @@ build/
 runs/
 caches/
 .layerstream_staging/
-models/
+/models/
 artifacts/
 *.lscache
 *.pack
