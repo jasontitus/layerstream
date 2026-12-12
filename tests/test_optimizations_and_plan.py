@@ -213,3 +213,74 @@ def test_preflight_auditor_launch_json_and_hardened_grader() -> None:
     stats = mcnemar_paired_stats([False, False, False, False, True], [True, True, True, True, True])
     assert stats["wins"] == 4 and stats["losses"] == 0
     assert stats["mcnemar_exact_p"] == 0.125
+
+
+def test_24gb_m5_macbook_fit_and_incremental_symlink_shard_purge(tmp_path) -> None:
+    from safetensors.numpy import save_file
+
+    from layerstream.shards import SafetensorsShardStreamer
+
+    hw_24 = _mock_mac_hw(24.0)
+    for model_key, obj in [
+        ("inkling-2-mini", "sft"),
+        ("qwen4-35b-a3b", "looped_sft"),
+        ("llama-3.3-70b", "sft"),
+        ("deepseek-v4.1-stq-1.75bpw", "sft"),
+    ]:
+        plan = plan_training_fit(
+            model_key,
+            hardware=hw_24,
+            objective=obj,
+            quant_mode="auto",
+            cache_dtype="fp8",
+            purge_prefix_shards=True,
+        )
+        assert plan.fits_in_memory is True
+        assert plan.training_peak_gb <= plan.usable_compute_gb + 0.25
+        assert plan.precache_peak_gb <= 6.0
+
+    # Simulate HuggingFace Hub cache layout: snapshots/<rev>/shard.safetensors -> ../../blobs/<hash>
+    import numpy as np
+
+    blobs_dir = tmp_path / "models--org--m" / "blobs"
+    snap_dir = tmp_path / "models--org--m" / "snapshots" / "rev1"
+    blobs_dir.mkdir(parents=True)
+    snap_dir.mkdir(parents=True)
+
+    b0 = blobs_dir / "blob_s0"
+    b1 = blobs_dir / "blob_s1"
+    b2 = blobs_dir / "blob_s2"
+    save_file({"model.embed_tokens.weight": np.zeros((8, 4), dtype=np.float32)}, str(b0))
+    save_file({"model.layers.0.mlp.down_proj.weight": np.zeros((4, 4), dtype=np.float32)}, str(b1))
+    save_file({"model.layers.1.mlp.down_proj.weight": np.zeros((4, 4), dtype=np.float32), "model.norm.weight": np.ones((4,), dtype=np.float32)}, str(b2))
+
+    (snap_dir / "shard-0.safetensors").symlink_to(b0)
+    (snap_dir / "shard-1.safetensors").symlink_to(b1)
+    (snap_dir / "shard-2.safetensors").symlink_to(b2)
+    # Omit tie_word_embeddings AND omit lm_head.weight -> must protect shard-0 automatically!
+    (snap_dir / "config.json").write_text(json.dumps({"num_hidden_layers": 2, "hidden_size": 4}))
+    (snap_dir / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.embed_tokens.weight": "shard-0.safetensors",
+                    "model.layers.0.mlp.down_proj.weight": "shard-1.safetensors",
+                    "model.layers.1.mlp.down_proj.weight": "shard-2.safetensors",
+                    "model.norm.weight": "shard-2.safetensors",
+                }
+            }
+        )
+    )
+
+    streamer = SafetensorsShardStreamer(snap_dir, evict_page_cache=False)
+    # Stage embed_tokens (up_to_layer=-1): shard-0 has no explicit lm_head, so tied fallback protects it!
+    p_emb = streamer.purge_prefix_shards(boundary_layer=1, up_to_layer=-1)
+    assert p_emb["purged_shards"] == []
+    assert b0.is_file()
+
+    # Stage layer 0 (up_to_layer=0): shard-1 is exclusively frozen layer 0 -> symlink AND backing blob deleted!
+    p_l0 = streamer.purge_prefix_shards(boundary_layer=1, up_to_layer=0)
+    assert p_l0["purged_shards"] == ["shard-1.safetensors"]
+    assert not (snap_dir / "shard-1.safetensors").exists()
+    assert not b1.exists()
+    assert b0.is_file() and b2.is_file()

@@ -327,43 +327,51 @@ class SafetensorsShardStreamer:
                 advise_drop_page_cache(shard_path)
         return out
 
-    def exclusive_prefix_shards(self, boundary_layer: int) -> list[Path]:
-        """Identify shard files that ONLY store frozen prefix layers (< boundary_layer) and NOT suffix/head/norm.
+    def exclusive_prefix_shards(self, boundary_layer: int, up_to_layer: int | None = None) -> list[Path]:
+        """Identify shard files whose tensors ALL lie strictly inside the completed frozen prefix.
 
-        Note: if `tie_word_embeddings` is True in `config.json`, shards holding `embed_tokens` are
-        kept because `lm_head` reuses `embed_tokens` during suffix loss computation!
+        When `up_to_layer` is provided (e.g., during layer-by-layer streaming on a laptop SSD),
+        returns only shards whose highest layer index is `<= up_to_layer` and `< boundary_layer`,
+        allowing each 4-8 GB frozen shard to be deleted immediately before downloading the next shard!
         """
         cfg = self.config.get("text_config", self.config)
-        tied = bool(cfg.get("tie_word_embeddings", False))
+        has_explicit_head = bool(self.keys_for_non_layer("head"))
+        tied = bool(cfg.get("tie_word_embeddings", not has_explicit_head)) or (not has_explicit_head)
+        ceiling = (boundary_layer - 1) if up_to_layer is None else min(up_to_layer, boundary_layer - 1)
 
-        prefix_shards: set[str] = set()
-        needed_for_suffix: set[str] = set()
+        candidate_shards: set[str] = set()
+        still_needed: set[str] = set()
         for tname, shard_name in self.weight_map.items():
             lidx = tensor_layer_index(tname)
             low = tname.lower()
             if lidx is not None:
-                if lidx < boundary_layer:
-                    prefix_shards.add(shard_name)
+                if lidx <= ceiling:
+                    candidate_shards.add(shard_name)
                 else:
-                    needed_for_suffix.add(shard_name)
+                    still_needed.add(shard_name)
             else:
                 is_embed = "embed_tokens" in low or "wte" in low or low.startswith("embed.")
                 if is_embed and not tied:
-                    prefix_shards.add(shard_name)
+                    candidate_shards.add(shard_name)
                 else:
-                    needed_for_suffix.add(shard_name)
+                    still_needed.add(shard_name)
 
-        removable = sorted(prefix_shards - needed_for_suffix)
+        removable = sorted(candidate_shards - still_needed)
         return [self.model_dir / s for s in removable if (self.model_dir / s).is_file()]
 
-    def purge_prefix_shards(self, boundary_layer: int) -> dict[str, Any]:
-        """Delete exclusive frozen prefix shard files to reclaim disk space after pre-caching."""
+    def purge_prefix_shards(self, boundary_layer: int, up_to_layer: int | None = None) -> dict[str, Any]:
+        """Delete completed exclusive frozen prefix shard files (including HF cache backing blobs)."""
         purged_files: list[str] = []
         freed_bytes = 0
-        for sp in self.exclusive_prefix_shards(boundary_layer):
-            size = sp.stat().st_size
+        for sp in self.exclusive_prefix_shards(boundary_layer, up_to_layer=up_to_layer):
+            was_symlink = sp.is_symlink()
+            real_target = sp.resolve() if was_symlink else sp
+            size = real_target.stat().st_size if real_target.is_file() else sp.lstat().st_size
             self._header_cache.pop(sp, None)
+            self._header_cache.pop(real_target, None)
             sp.unlink()
+            if was_symlink and real_target.is_file() and "blobs" in real_target.parts:
+                real_target.unlink()
             purged_files.append(sp.name)
             freed_bytes += size
         return {

@@ -349,6 +349,7 @@ class TorchStreamingBackend(StreamingBackend):
         cache: PackedBoundaryCache,
         boundary_layer: int,
         *,
+        purge_during_stream: bool = False,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         uncached: dict[str, TokenizedExample] = {}
@@ -357,11 +358,12 @@ class TorchStreamingBackend(StreamingBackend):
                 uncached[ex.cache_key] = ex
 
         if not uncached:
-            return {"newly_cached": 0, "reused": len(examples), "boundary_layer": boundary_layer}
+            return {"newly_cached": 0, "reused": len(examples), "boundary_layer": boundary_layer, "purged_shards": []}
 
         work_buf = LayerPingPongBuffer(cache.dir / ".tmp_pingpong")
         layers = self._layers_list()
         total_stages = boundary_layer + 1
+        purged_during: list[str] = []
 
         try:
             with torch.no_grad():
@@ -381,6 +383,9 @@ class TorchStreamingBackend(StreamingBackend):
                     work_buf.write(ckey, h0)
 
                 self._evict_module_to_meta(emb_mod)
+                if purge_during_stream:
+                    p_emb = self.streamer.purge_prefix_shards(boundary_layer, up_to_layer=-1)
+                    purged_during.extend(p_emb["purged_shards"])
                 if on_progress:
                     on_progress(
                         {
@@ -413,6 +418,9 @@ class TorchStreamingBackend(StreamingBackend):
 
                     self._evict_module_to_meta(layer)
                     gc.collect()
+                    if purge_during_stream:
+                        p_l = self.streamer.purge_prefix_shards(boundary_layer, up_to_layer=lidx)
+                        purged_during.extend(p_l["purged_shards"])
                     if on_progress:
                         on_progress(
                             {
@@ -436,6 +444,7 @@ class TorchStreamingBackend(StreamingBackend):
             "newly_cached": len(uncached),
             "reused": len(examples) - len(uncached),
             "boundary_layer": boundary_layer,
+            "purged_shards": purged_during,
         }
 
     def setup_suffix(self, boundary_layer: int, config: RunConfig) -> dict[str, Any]:

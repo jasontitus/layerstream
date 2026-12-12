@@ -357,13 +357,20 @@ class LayerStreamTrainer:
             self._emit_event("precache_progress", p)
 
         precache_stats = backend.precache_prefix(
-            all_examples, cache, boundary_k, on_progress=_on_cache_progress
+            all_examples,
+            cache,
+            boundary_k,
+            purge_during_stream=self.config.cache.purge_prefix_shards,
+            on_progress=_on_cache_progress,
         )
         precache_stats["elapsed_sec"] = round(time.perf_counter() - t_cache0, 3)
 
         purge_stats = None
         if self.config.cache.purge_prefix_shards:
-            purge_stats = backend.streamer.purge_prefix_shards(boundary_k)
+            # Final sweep for any remaining exclusive prefix shards; combine with incremental purges
+            rem_purge = backend.streamer.purge_prefix_shards(boundary_k)
+            all_purged = list(precache_stats.get("purged_shards", [])) + rem_purge["purged_shards"]
+            purge_stats = {"purged_shards": all_purged, "freed_bytes": rem_purge["freed_bytes"]}
             self._emit_event("prefix_shards_purged", purge_stats)
 
         cache_summary = cache.summary()

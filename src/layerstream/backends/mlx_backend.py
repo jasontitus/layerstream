@@ -77,8 +77,16 @@ class MLXStreamingBackend(StreamingBackend):
 
     def __init__(self, model_path_or_id: str, *, evict_page_cache: bool = True, local_cache_dir: str | None = None):
         import mlx.core as mx
+        import psutil
 
         self.mx = mx
+        # Tight Metal allocator cache limit on <=32 GB MacBooks (512 MiB) to prevent macOS SSD swap!
+        ram_gb = psutil.virtual_memory().total / (1024**3)
+        cache_cap = (512 * 1024 * 1024) if ram_gb <= 36.0 else (2 * 1024 * 1024 * 1024)
+        try:
+            mx.set_cache_limit(cache_cap)
+        except Exception:
+            pass
         self.streamer = SafetensorsShardStreamer(
             model_path_or_id,
             local_cache_dir=local_cache_dir,
@@ -152,6 +160,7 @@ class MLXStreamingBackend(StreamingBackend):
         cache: PackedBoundaryCache,
         boundary_layer: int,
         *,
+        purge_during_stream: bool = False,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         from mlx_lm.models.base import create_attention_mask
@@ -159,10 +168,11 @@ class MLXStreamingBackend(StreamingBackend):
         mx = self.mx
         uncached = {ex.cache_key: ex for ex in examples if not cache.has(ex.cache_key)}
         if not uncached:
-            return {"newly_cached": 0, "reused": len(examples), "boundary_layer": boundary_layer}
+            return {"newly_cached": 0, "reused": len(examples), "boundary_layer": boundary_layer, "purged_shards": []}
 
         work_buf = LayerPingPongBuffer(cache.dir / ".tmp_mlx_pingpong")
         total_stages = boundary_layer + 1
+        purged_during: list[str] = []
 
         try:
             # Stage 0: Stream embed_tokens ONLY -> compute initial hidden states -> free embed_tokens!
@@ -188,6 +198,9 @@ class MLXStreamingBackend(StreamingBackend):
             del emb_mod, skel, emb_np, san
             gc.collect()
             mx.clear_cache()
+            if purge_during_stream:
+                p_emb = self.streamer.purge_prefix_shards(boundary_layer, up_to_layer=-1)
+                purged_during.extend(p_emb["purged_shards"])
 
             if on_progress:
                 on_progress(
@@ -215,6 +228,9 @@ class MLXStreamingBackend(StreamingBackend):
                 del layer
                 gc.collect()
                 mx.clear_cache()
+                if purge_during_stream:
+                    p_l = self.streamer.purge_prefix_shards(boundary_layer, up_to_layer=lidx)
+                    purged_during.extend(p_l["purged_shards"])
 
                 if on_progress:
                     on_progress(
@@ -239,6 +255,7 @@ class MLXStreamingBackend(StreamingBackend):
             "newly_cached": len(uncached),
             "reused": len(examples) - len(uncached),
             "boundary_layer": boundary_layer,
+            "purged_shards": purged_during,
         }
 
     def setup_suffix(self, boundary_layer: int, config: RunConfig) -> dict[str, Any]:

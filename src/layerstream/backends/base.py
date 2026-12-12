@@ -23,6 +23,7 @@ class StreamingBackend(ABC):
         cache: PackedBoundaryCache,
         boundary_layer: int,
         *,
+        purge_during_stream: bool = False,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> dict[str, Any]:
         """Stream frozen prefix layers `0 .. boundary_layer-1` one layer at a time and populate `cache`."""
