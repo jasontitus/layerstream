@@ -1,0 +1,4 @@
+{"messages": [{"role": "user", "content": "Compute 17 * 23 and show brief reasoning."}, {"role": "assistant", "reasoning_content": "17 * 20 = 340 and 17 * 3 = 51, sum is 391.", "content": "391"}]}
+{"messages": [{"role": "user", "content": "Write a Python function returning the square of x."}, {"role": "assistant", "content": "```python\ndef square(x):\n    return x * x\n```"}]}
+{"messages": [{"role": "user", "content": "What is the time complexity of binary search on n sorted elements?"}, {"role": "assistant", "content": "O(log n)"}]}
+{"messages": [{"role": "user", "content": "Return the HTTP status code for Not Found."}, {"role": "assistant", "content": "404"}]}

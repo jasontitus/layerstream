@@ -1,0 +1,1321 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LayerStream Observatory · Larger-Than-Memory Training Studio</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=Syne:wght@600;700;800&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg-void: #080b0e;
+    --bg-chassis: #0e1318;
+    --bg-panel: #131a21;
+    --bg-elevated: #19232c;
+    --border-dim: #23303d;
+    --border-bright: #34485c;
+    --ink-primary: #edf3f8;
+    --ink-secondary: #98abb9;
+    --ink-muted: #627788;
+    --amber: #f59e0b;
+    --amber-glow: rgba(245, 158, 11, 0.16);
+    --jade: #10b981;
+    --jade-bright: #34d399;
+    --jade-glow: rgba(16, 185, 129, 0.16);
+    --cyan: #38bdf8;
+    --cyan-glow: rgba(56, 189, 248, 0.15);
+    --crimson: #ef4444;
+    --violet-slate: #818cf8;
+    --font-display: 'Syne', 'Avenir Next', sans-serif;
+    --font-body: 'Plus Jakarta Sans', 'Helvetica Neue', sans-serif;
+    --font-mono: 'JetBrains Mono', 'SF Mono', Menlo, monospace;
+    --radius-lg: 14px;
+    --radius-md: 9px;
+    --radius-sm: 6px;
+  }
+
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-void);
+    color: var(--ink-primary);
+    font-family: var(--font-body);
+    font-size: 14px;
+    line-height: 1.5;
+    color-scheme: dark;
+    min-height: 100vh;
+  }
+
+  /* Blueprint micro-grid & atmospheric radial lighting */
+  body::before {
+    content: "";
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 14% 8%, rgba(16, 185, 129, 0.08), transparent 36%),
+      radial-gradient(circle at 86% 12%, rgba(245, 158, 11, 0.07), transparent 38%),
+      linear-gradient(to right, rgba(52, 72, 92, 0.09) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(52, 72, 92, 0.09) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+    z-index: 0;
+  }
+
+  .shell {
+    position: relative;
+    z-index: 1;
+    max-width: 1480px;
+    margin: 0 auto;
+    padding: 20px 26px 48px;
+  }
+
+  /* Top Hardware Telemetry Masthead */
+  .masthead {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+    padding: 16px 22px;
+    background: linear-gradient(180deg, rgba(25, 35, 44, 0.92), rgba(14, 19, 24, 0.94));
+    border: 1px solid var(--border-dim);
+    border-radius: var(--radius-lg);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42);
+    margin-bottom: 20px;
+    animation: slideDown 0.45s cubic-bezier(0.16, 1, 0.3, 1);
+  }
+
+  @keyframes slideDown {
+    from { opacity: 0; transform: translateY(-10px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+
+  .brand-mark {
+    width: 38px;
+    height: 38px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #10b981 0%, #059669 52%, #f59e0b 100%);
+    display: grid;
+    place-items: center;
+    box-shadow: 0 0 22px rgba(16, 185, 129, 0.35);
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: #04130e;
+    font-size: 15px;
+    letter-spacing: -0.5px;
+  }
+
+  .brand h1 {
+    font-family: var(--font-display);
+    font-size: 21px;
+    font-weight: 800;
+    letter-spacing: -0.02em;
+    margin: 0;
+  }
+
+  .brand-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-secondary);
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+  }
+
+  .hw-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .hw-pill {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    background: var(--bg-chassis);
+    border: 1px solid var(--border-dim);
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+  }
+
+  .hw-pill strong { color: var(--ink-primary); font-weight: 600; }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--jade-bright);
+    box-shadow: 0 0 10px var(--jade-bright);
+  }
+  .dot.amber { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+
+  /* Workspace Layout */
+  .workspace {
+    display: grid;
+    grid-template-columns: 420px 1fr;
+    gap: 20px;
+    align-items: start;
+  }
+
+  @media (max-width: 1120px) {
+    .workspace { grid-template-columns: 1fr; }
+  }
+
+  .panel {
+    background: rgba(19, 26, 33, 0.92);
+    border: 1px solid var(--border-dim);
+    border-radius: var(--radius-lg);
+    padding: 20px;
+    margin-bottom: 18px;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.28);
+  }
+
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+  }
+
+  .panel-title {
+    font-family: var(--font-display);
+    font-size: 16px;
+    font-weight: 700;
+    margin: 0;
+    letter-spacing: -0.01em;
+  }
+
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
+    color: var(--jade-bright);
+  }
+
+  label {
+    display: block;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--ink-secondary);
+    margin: 11px 0 5px;
+  }
+
+  input, select, textarea {
+    width: 100%;
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    background: var(--bg-chassis);
+    border: 1px solid var(--border-dim);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--jade-bright);
+    box-shadow: 0 0 0 3px var(--jade-glow);
+  }
+
+  input[type="checkbox"] { width: auto; accent-color: var(--jade-bright); }
+
+  .row-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .row-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+
+  .preset-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 7px;
+  }
+
+  .chip {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 4px 9px;
+    border-radius: var(--radius-sm);
+    background: var(--bg-elevated);
+    border: 1px solid var(--border-dim);
+    color: var(--ink-secondary);
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+
+  .chip:hover, .chip.active {
+    border-color: var(--amber);
+    color: var(--ink-primary);
+    background: var(--amber-glow);
+  }
+
+  .btn-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 9px;
+    margin-top: 16px;
+  }
+
+  button {
+    font-family: var(--font-body);
+    font-weight: 600;
+    font-size: 13px;
+    padding: 9px 15px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    cursor: pointer;
+    transition: transform 0.1s ease, box-shadow 0.15s ease, opacity 0.15s;
+  }
+
+  button:active { transform: translateY(1px); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+
+  .btn-primary {
+    background: linear-gradient(135deg, #10b981, #059669);
+    color: #03140e;
+    box-shadow: 0 4px 16px rgba(16, 185, 129, 0.28);
+  }
+  .btn-primary:hover:not(:disabled) { box-shadow: 0 6px 22px rgba(16, 185, 129, 0.44); }
+
+  .btn-amber {
+    background: var(--amber-glow);
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #fcd34d;
+  }
+
+  .btn-ghost {
+    background: var(--bg-elevated);
+    border-color: var(--border-dim);
+    color: var(--ink-primary);
+  }
+  .btn-ghost:hover:not(:disabled) { border-color: var(--border-bright); }
+
+  .btn-danger {
+    background: rgba(239, 68, 68, 0.14);
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+  }
+
+  /* N-Layer Architecture Strip */
+  .layer-map-wrap {
+    background: var(--bg-chassis);
+    border: 1px solid var(--border-dim);
+    border-radius: var(--radius-md);
+    padding: 14px 16px;
+    margin-bottom: 14px;
+  }
+
+  .layer-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(14px, 1fr));
+    gap: 3px;
+    margin: 10px 0;
+  }
+
+  .layer-cell {
+    height: 28px;
+    border-radius: 3px;
+    position: relative;
+    display: flex;
+    align-items: flex-end;
+    justify-content: center;
+    font-family: var(--font-mono);
+    font-size: 9px;
+    padding-bottom: 2px;
+    color: rgba(255, 255, 255, 0.72);
+    transition: transform 0.15s ease;
+  }
+  .layer-cell:hover { transform: scaleY(1.16); z-index: 2; }
+  .layer-cell.frozen {
+    background: linear-gradient(180deg, rgba(56, 189, 248, 0.34), rgba(56, 189, 248, 0.12));
+    border: 1px solid rgba(56, 189, 248, 0.45);
+  }
+  .layer-cell.loop-core {
+    background: linear-gradient(180deg, rgba(245, 158, 11, 0.55), rgba(245, 158, 11, 0.2));
+    border: 1px solid var(--amber);
+  }
+  .layer-cell.trainable {
+    background: linear-gradient(180deg, rgba(16, 185, 129, 0.62), rgba(16, 185, 129, 0.22));
+    border: 1px solid var(--jade-bright);
+  }
+  .layer-cell.streamed {
+    background: repeating-linear-gradient(
+      45deg,
+      rgba(16, 185, 129, 0.42),
+      rgba(16, 185, 129, 0.42) 4px,
+      rgba(245, 158, 11, 0.35) 4px,
+      rgba(245, 158, 11, 0.35) 8px
+    );
+    border: 1px solid var(--amber);
+  }
+  .layer-cell.readout-guard {
+    background: rgba(129, 140, 248, 0.22);
+    border: 1px dashed var(--violet-slate);
+  }
+
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 14px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-secondary);
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 11px; height: 11px; border-radius: 3px; display: inline-block; }
+
+  /* Fit Metrics Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  @media (max-width: 820px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
+
+  .kpi {
+    background: var(--bg-chassis);
+    border: 1px solid var(--border-dim);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+  }
+  .kpi-label {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--ink-muted);
+  }
+  .kpi-val {
+    font-family: var(--font-mono);
+    font-size: 20px;
+    font-weight: 600;
+    margin-top: 3px;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-secondary);
+    margin-top: 2px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 999px;
+  }
+  .badge-ok { background: var(--jade-glow); color: var(--jade-bright); border: 1px solid rgba(52, 211, 153, 0.4); }
+  .badge-warn { background: var(--amber-glow); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }
+  .badge-err { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); }
+
+  /* Stacked Memory Bar */
+  .mem-bar {
+    height: 14px;
+    border-radius: 999px;
+    background: #090d11;
+    border: 1px solid var(--border-dim);
+    display: flex;
+    overflow: hidden;
+    margin: 8px 0 6px;
+  }
+  .mem-seg { height: 100%; transition: width 0.25s ease; }
+
+  /* Charts */
+  .charts-grid {
+    display: grid;
+    grid-template-columns: 1.35fr 1fr;
+    gap: 14px;
+  }
+  @media (max-width: 900px) { .charts-grid { grid-template-columns: 1fr; } }
+
+  .chart-box {
+    background: var(--bg-chassis);
+    border: 1px solid var(--border-dim);
+    border-radius: var(--radius-md);
+    padding: 14px;
+  }
+  svg.telemetry-svg {
+    width: 100%;
+    height: 195px;
+    display: block;
+    overflow: visible;
+  }
+
+  /* Run Selector & Comparisons */
+  .run-list {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    max-height: 230px;
+    overflow-y: auto;
+  }
+  .run-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 9px 12px;
+    background: var(--bg-chassis);
+    border: 1px solid var(--border-dim);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+  .run-item.selected {
+    border-color: var(--jade-bright);
+    background: rgba(16, 185, 129, 0.08);
+  }
+
+  .compare-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+    margin-top: 10px;
+  }
+  @media (max-width: 780px) { .compare-grid { grid-template-columns: 1fr; } }
+
+  pre.codebox {
+    margin: 6px 0 0;
+    padding: 11px 13px;
+    background: #080c10;
+    border: 1px solid var(--border-dim);
+    border-radius: var(--radius-sm);
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    line-height: 1.48;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 240px;
+    overflow-y: auto;
+    color: #d6e4f0;
+  }
+
+  .note-list {
+    margin: 8px 0 0;
+    padding-left: 18px;
+    color: var(--ink-secondary);
+    font-size: 12.5px;
+  }
+  .note-list li { margin-bottom: 4px; }
+
+  .toast {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(56, 189, 248, 0.11);
+    border-left: 3px solid var(--cyan);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    color: #bae6fd;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="masthead">
+    <div class="brand">
+      <div class="brand-mark">LS</div>
+      <div>
+        <div class="brand-sub">Frozen-Prefix Layer Streamer · Apple MLX + Linux CUDA</div>
+        <h1>LayerStream Observatory</h1>
+      </div>
+    </div>
+    <div class="hw-strip">
+      <div class="hw-pill"><span class="dot" id="liveDot"></span><strong id="hwDevice">Detecting…</strong></div>
+      <div class="hw-pill">Memory <strong id="hwMem">—</strong></div>
+      <div class="hw-pill">Free Disk <strong id="hwDisk">—</strong></div>
+      <div class="hw-pill">Simulate Budget:
+        <select id="simBudget" style="width:auto;padding:3px 7px;font-size:11px;border-radius:5px">
+          <option value="">Detected Hardware</option>
+          <option value="64">64 GB Machine</option>
+          <option value="128">128 GB Machine</option>
+          <option value="24">24 GB CUDA GPU</option>
+          <option value="96">96 GB Blackwell PRO 6000</option>
+        </select>
+      </div>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <!-- LEFT COLUMN: Launch & Run Configuration -->
+    <aside>
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">1 · Configure & Auto-Plan</div>
+            <h2 class="panel-title">Model, Quantization & Objective</h2>
+          </div>
+          <span class="badge badge-ok" id="fitBadge">PLAN READY</span>
+        </div>
+
+        <label for="modelInput">Model (HF Repo ID, Local Path, or Preset)</label>
+        <input id="modelInput" value="deepseek-ai/DeepSeek-V4.1-Flash-1017" autocomplete="off">
+        <div class="preset-chips" id="presetChips">
+          <span class="chip active" data-model="deepseek-ai/DeepSeek-V4.1-Flash-1017">DS-V4.1 1017 (552B)</span>
+          <span class="chip" data-model="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw">DS-V4.1 STQ-1.75</span>
+          <span class="chip" data-model="Qwen/Qwen4-35B-A3B-FP8">Qwen4-35B-A3B</span>
+          <span class="chip" data-model="thinkingmachines/Inkling-975B">Inkling (975B)</span>
+          <span class="chip" data-model="thinkingmachines/Inkling-2-Mini">Inkling-2-Mini (26B)</span>
+          <span class="chip" data-model="Qwen/Qwen3.8-Flash-Next-FP8">Qwen3.8-Next (180B)</span>
+          <span class="chip" data-model="meta-llama/Llama-3.3-70B-Instruct">Llama-3.3-70B</span>
+        </div>
+
+        <label for="dataInput">Dataset Path (.jsonl, .json, .csv, .md/.txt folder)</label>
+        <div style="display:flex;gap:7px">
+          <input id="dataInput" placeholder="examples/train.jsonl">
+          <button class="btn-ghost" id="previewDataBtn" style="white-space:nowrap;padding:8px 11px">Inspect</button>
+        </div>
+
+        <label for="outInput">Run Output Directory</label>
+        <input id="outInput" value="runs/dsv41-suffix-run">
+
+        <div class="row-2">
+          <div>
+            <label for="objectiveSelect">Training Mode</label>
+            <select id="objectiveSelect">
+              <option value="sft">Suffix LoRA / QLoRA SFT</option>
+              <option value="looped_sft">Recurrent Looped-Depth SFT</option>
+              <option value="dpo">DPO Preference Tuning</option>
+            </select>
+          </div>
+          <div>
+            <label for="quantSelect">Weight Quantization</label>
+            <select id="quantSelect">
+              <option value="auto">Auto (Fit Budget)</option>
+              <option value="gsq_rco">GSQ-RCO Mixed Bit-Budget</option>
+              <option value="stq_175">STQ 1.75-bpw (Sushi)</option>
+              <option value="stq_270">STQ 2.70-bpw (Sushi)</option>
+              <option value="exl3">EXL3 Trellis + Hadamard</option>
+              <option value="mxfp4">OCP MXFP4 (4-bit)</option>
+              <option value="nf4">NF4 4-bit QLoRA</option>
+              <option value="bf16">BF16 Full Precision</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row-3">
+          <div>
+            <label for="boundaryInput">Boundary K</label>
+            <input id="boundaryInput" type="number" min="0" max="160" placeholder="Auto">
+          </div>
+          <div>
+            <label for="rcoBpwInput">RCO Target bpw</label>
+            <input id="rcoBpwInput" type="number" step="0.1" min="1.6" max="8.0" value="2.25">
+          </div>
+          <div>
+            <label for="cacheDtypeSelect">Boundary Cache</label>
+            <select id="cacheDtypeSelect">
+              <option value="fp8">Block-FP8 (1.06B)</option>
+              <option value="int4">Block-INT4 (0.56B)</option>
+              <option value="bf16">Exact BF16 (2.0B)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row-3">
+          <div>
+            <label for="stepsInput">Steps</label>
+            <input id="stepsInput" type="number" min="1" value="100">
+          </div>
+          <div>
+            <label for="lrInput">Learning Rate</label>
+            <input id="lrInput" type="number" step="0.00001" value="0.0001">
+          </div>
+          <div>
+            <label for="rankInput">LoRA Rank</label>
+            <input id="rankInput" type="number" min="1" max="256" value="16">
+          </div>
+        </div>
+
+        <div class="row-2">
+          <div>
+            <label for="maxSeqInput">Max Tokens</label>
+            <input id="maxSeqInput" type="number" min="64" max="32768" value="4096">
+          </div>
+          <div>
+            <label for="evalEngineSelect">Evaluation Engine</label>
+            <select id="evalEngineSelect">
+              <option value="builtin">Built-in Cached NLL + Stream</option>
+              <option value="sushi">Sushi / mlx-serve (Mac STQ)</option>
+              <option value="vllm">vLLM (CUDA MXFP4/LoRA)</option>
+              <option value="llamacpp">llama.cpp (GSQ-RCO GGUF)</option>
+              <option value="openai_http">OpenAI /v1 HTTP Server</option>
+              <option value="lm_eval">lm-evaluation-harness</option>
+              <option value="custom_cmd">Custom Script (LCB/Agentic)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="externalEvalRow" style="display:none">
+          <label for="evalExtraInput">Eval Server URL or Custom Command Template</label>
+          <input id="evalExtraInput" placeholder="http://127.0.0.1:8000/v1  or  python lcb_eval.py --adapter {peft_dir}">
+        </div>
+
+        <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer">
+          <input type="checkbox" id="purgeShardsCheck">
+          Purge frozen prefix weight shards after pre-caching (saves disk)
+        </label>
+
+        <div class="btn-bar">
+          <button class="btn-primary" id="startTrainBtn">Start Pre-Cache & Train</button>
+          <button class="btn-amber" id="resumeBtn">Resume</button>
+          <button class="btn-danger" id="stopBtn">Safe Stop</button>
+        </div>
+
+        <div id="actionToast" class="toast" style="display:none"></div>
+      </div>
+
+      <!-- Active & Historical Runs -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">2 · Workspace Runs</div>
+            <h2 class="panel-title">Managed Jobs & Caches</h2>
+          </div>
+          <button class="btn-ghost" id="refreshRunsBtn" style="padding:5px 10px;font-size:11.5px">Refresh</button>
+        </div>
+        <div class="run-list" id="runList"><div style="color:var(--ink-muted);font-size:12px">No runs launched yet.</div></div>
+
+        <div style="margin-top:14px;border-top:1px solid var(--border-dim);padding-top:12px">
+          <div class="eyebrow" style="color:var(--cyan)">Boundary Cache Storage Manager</div>
+          <div id="cacheList" style="margin-top:7px;font-family:var(--font-mono);font-size:11.5px;color:var(--ink-secondary)">Scanning caches…</div>
+        </div>
+      </div>
+    </aside>
+
+    <!-- RIGHT COLUMN: Architecture Map, Live Telemetry Charts, & Multi-Engine Eval -->
+    <main>
+      <!-- Layer Stack Visualizer & Memory Fit -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">Architecture & Hardware Fit</div>
+            <h2 class="panel-title" id="planHeadline">40-Layer Frozen-Prefix & Resident Suffix Partition</h2>
+          </div>
+          <div style="font-family:var(--font-mono);font-size:12px;color:var(--ink-secondary)" id="backendTag">Backend: auto</div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi">
+            <div class="kpi-label">Full Model → Active Peak</div>
+            <div class="kpi-val" id="kpiPeak">— GB</div>
+            <div class="kpi-sub" id="kpiFullSub">vs — GB BF16</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Phase 1 Pre-Cache Peak</div>
+            <div class="kpi-val" id="kpiPrecache">— GB</div>
+            <div class="kpi-sub">1 layer streamed at a time</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Boundary Disk Cache</div>
+            <div class="kpi-val" id="kpiCacheDisk">— GB</div>
+            <div class="kpi-sub" id="kpiCacheComp">—x smaller than BF16</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">L1 StemHostCache (RAM)</div>
+            <div class="kpi-val" id="kpiStemRam">— GB</div>
+            <div class="kpi-sub" id="kpiQuantSub">Quant: —</div>
+          </div>
+        </div>
+
+        <div class="layer-map-wrap">
+          <div style="display:flex;justify-content:space-between;align-items:center;font-family:var(--font-mono);font-size:11.5px">
+            <span id="layerSummaryText">Layers 0..19 Frozen & Pre-Cached · Layers 20..39 Trainable Suffix</span>
+            <span id="budgetBarLabel" style="color:var(--ink-secondary)">Memory Allocation</span>
+          </div>
+          <div class="layer-strip" id="layerStrip"></div>
+          <div class="legend">
+            <span><i class="swatch" style="background:rgba(56,189,248,0.45);border:1px solid #38bdf8"></i>Frozen & Pre-Cached (0..K-1)</span>
+            <span><i class="swatch" style="background:rgba(245,158,11,0.55);border:1px solid #f59e0b"></i>Recurrent Looped Core</span>
+            <span><i class="swatch" style="background:rgba(16,185,129,0.6);border:1px solid #34d399"></i>Resident Trainable Suffix</span>
+            <span><i class="swatch" style="background:rgba(129,140,248,0.35);border:1px dashed #818cf8"></i>Frozen Readout Guard</span>
+          </div>
+
+          <div class="mem-bar" id="memBar" title="Memory Budget Breakdown">
+            <div class="mem-seg" id="segWeights" style="background:#10b981;width:30%"></div>
+            <div class="mem-seg" id="segHead" style="background:#38bdf8;width:10%"></div>
+            <div class="mem-seg" id="segAct" style="background:#f59e0b;width:12%"></div>
+            <div class="mem-seg" id="segStem" style="background:#818cf8;width:10%"></div>
+            <div class="mem-seg" id="segReserve" style="background:#334155;width:16%"></div>
+          </div>
+          <div style="display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:10.5px;color:var(--ink-muted)">
+            <span>■ Suffix Weights &nbsp; ■ Head+LoRA &nbsp; ■ Chunked-CE/Activations &nbsp; ■ L1 Stem Cache &nbsp; ■ System Reserve</span>
+            <span id="memHeadroomText">—</span>
+          </div>
+        </div>
+
+        <ul class="note-list" id="planNotes"></ul>
+      </div>
+
+      <!-- Live Training & Pre-Cache Progress -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">Live Run Telemetry (SSE)</div>
+            <h2 class="panel-title" id="liveRunTitle">Waiting for Active Run…</h2>
+          </div>
+          <span class="badge badge-warn" id="runPhaseBadge">IDLE</span>
+        </div>
+
+        <div id="precacheBanner" style="display:none;margin-bottom:14px;padding:11px 14px;background:var(--cyan-glow);border:1px solid rgba(56,189,248,0.4);border-radius:var(--radius-md);font-family:var(--font-mono);font-size:12px">
+          <div style="display:flex;justify-content:space-between"><strong id="precacheStageText">Streaming frozen prefix…</strong><span id="precachePct">0%</span></div>
+          <div style="height:7px;background:#081018;border-radius:99px;margin-top:7px;overflow:hidden">
+            <div id="precacheBarFill" style="height:100%;width:0%;background:var(--cyan);transition:width 0.2s"></div>
+          </div>
+        </div>
+
+        <div class="charts-grid">
+          <div class="chart-box">
+            <div style="display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:11.5px;margin-bottom:6px">
+              <span><strong style="color:var(--jade-bright)">● Train Loss</strong> &nbsp; <strong style="color:var(--amber)">◆ Held-Out Val NLL</strong></span>
+              <span id="lossLatestLabel" style="color:var(--ink-secondary)">Step 0</span>
+            </div>
+            <svg class="telemetry-svg" id="lossSvg" viewBox="0 0 520 185"></svg>
+          </div>
+          <div class="chart-box">
+            <div style="display:flex;justify-content:space-between;font-family:var(--font-mono);font-size:11.5px;margin-bottom:6px">
+              <span><strong style="color:var(--cyan)">● Throughput (tok/s)</strong> &nbsp; <strong style="color:var(--violet-slate)">● Grad Norm</strong></span>
+              <span id="speedLatestLabel" style="color:var(--ink-secondary)">L1 Hit Rate: —</span>
+            </div>
+            <svg class="telemetry-svg" id="speedSvg" viewBox="0 0 380 185"></svg>
+          </div>
+        </div>
+      </div>
+
+      <!-- Data Preview OR Multi-Engine Evaluation & Export Hub -->
+      <div class="panel">
+        <div class="panel-head">
+          <div>
+            <div class="eyebrow">Evaluation, Side-by-Side Playground & Serving Export</div>
+            <h2 class="panel-title">Multi-Engine Scorecard & Ready-to-Serve Launchers</h2>
+          </div>
+          <button class="btn-ghost" id="runEvalNowBtn" style="padding:6px 12px;font-size:12px">Run Eval Engine</button>
+        </div>
+
+        <div id="evalSummaryBox" style="font-family:var(--font-mono);font-size:12px;color:var(--ink-secondary)">
+          Complete or select a run to compare Base vs. Adapter NLL, side-by-side generations, and copy `sushi` / `vLLM` / `mlx_lm.server` commands.
+        </div>
+
+        <div id="comparisonsContainer"></div>
+        <div id="launchersContainer" style="margin-top:12px"></div>
+        <div id="dataPreviewContainer" style="margin-top:12px"></div>
+
+        <details style="margin-top:14px">
+          <summary style="cursor:pointer;font-family:var(--font-mono);font-size:12px;color:var(--ink-secondary)">Worker Activity Log</summary>
+          <pre class="codebox" id="workerLogBox">No worker output yet.</pre>
+        </details>
+      </div>
+    </main>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let selectedRunDir = "";
+let sseSource = null;
+
+function showToast(msg, isErr = false) {
+  const box = $('actionToast');
+  box.style.display = 'block';
+  box.style.borderLeftColor = isErr ? 'var(--crimson)' : 'var(--cyan)';
+  box.style.color = isErr ? '#fecaca' : '#bae6fd';
+  box.textContent = msg;
+}
+
+async function api(path, body) {
+  const opts = body === undefined
+    ? { method: 'GET' }
+    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+  const res = await fetch(path, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function updateHardwareBar(hw) {
+  if (!hw) return;
+  $('hwDevice').textContent = `${hw.device_name} (${hw.accelerator.toUpperCase()})`;
+  const cgroupNote = hw.cgroup_limit_gb ? ` [cgroup ${hw.cgroup_limit_gb}G]` : '';
+  $('hwMem').textContent = `${hw.accelerator_free_gb}/${hw.accelerator_total_gb} GB${cgroupNote}`;
+  $('hwDisk').textContent = `${hw.disk_free_gb} GB`;
+}
+
+function renderLayerMap(plan) {
+  if (!plan) return;
+  $('planHeadline').textContent = `${plan.num_layers}-Layer Partition · Boundary K=${plan.boundary_layer} (${plan.trainable_layers} Suffix Layers)`;
+  $('backendTag').textContent = `Backend: ${plan.recommended_backend.toUpperCase()} · ${plan.quant_mode.toUpperCase()} (${plan.effective_bpw} bpw)`;
+  $('kpiPeak').textContent = `${plan.training_peak_gb} GB`;
+  $('kpiFullSub').textContent = `vs ${plan.full_model_bf16_gb} GB BF16 (${plan.full_model_quant_gb} GB quant)`;
+  $('kpiPrecache').textContent = `${plan.precache_peak_gb} GB`;
+  $('kpiCacheDisk').textContent = `${plan.cache_disk_gb} GB`;
+  $('kpiCacheComp').textContent = `${plan.cache_compression_ratio}x smaller (${plan.cache_dtype.toUpperCase()})`;
+  $('kpiStemRam').textContent = `${plan.stem_ram_cache_gb} GB`;
+  $('kpiQuantSub').textContent = `${plan.quant_mode} · ${plan.effective_bpw} bpw`;
+
+  const badge = $('fitBadge');
+  if (plan.fits_in_memory) {
+    badge.className = 'badge badge-ok';
+    badge.textContent = plan.two_tier_streaming ? `FITS IN ${plan.machine_budget_gb}G (2-TIER)` : `FITS IN ${plan.machine_budget_gb}G`;
+  } else {
+    badge.className = 'badge badge-err';
+    badge.textContent = `OVER ${plan.machine_budget_gb}G BUDGET`;
+  }
+
+  const obj = $('objectiveSelect').value;
+  const strip = $('layerStrip');
+  strip.replaceChildren();
+  const n = plan.num_layers;
+  const k = plan.boundary_layer;
+  const guardStart = n - (plan.freeze_readout_layers || 0);
+  const streamEnd = k + (plan.streamed_suffix_layers || 0);
+  const coreEnd = k + Math.max(1, Math.floor((guardStart - k) * 0.65));
+
+  for (let i = 0; i < n; i++) {
+    const cell = document.createElement('div');
+    cell.className = 'layer-cell';
+    if (i < k) {
+      cell.classList.add('frozen');
+      cell.title = `Layer ${i}: Frozen & Pre-Cached on Disk`;
+    } else if (i >= guardStart) {
+      cell.classList.add('readout-guard');
+      cell.title = `Layer ${i}: Frozen Readout Guard beneath lm_head`;
+    } else if (obj === 'looped_sft' && i < coreEnd) {
+      cell.classList.add('loop-core');
+      cell.title = `Layer ${i}: Recurrent Looped Core (T=2,3 passes)`;
+    } else if (i < streamEnd) {
+      cell.classList.add('streamed');
+      cell.title = `Layer ${i}: Two-Tier Streamed Trainable Suffix`;
+    } else {
+      cell.classList.add('trainable');
+      cell.title = `Layer ${i}: Resident Trainable Suffix`;
+    }
+    if (n <= 48 || i % 2 === 0 || i === n - 1 || i === k) cell.textContent = i;
+    strip.appendChild(cell);
+  }
+
+  $('layerSummaryText').textContent = `L0..${Math.max(0, k - 1)} Frozen Pre-Cached · L${k}..${n - 1} Suffix (${plan.pinned_suffix_layers} pinned${plan.streamed_suffix_layers ? ', ' + plan.streamed_suffix_layers + ' streamed' : ''})`;
+
+  const tot = Math.max(1, plan.machine_budget_gb);
+  const pinnedWeightGb = plan.suffix_weights_gb * (plan.pinned_suffix_layers / Math.max(1, plan.trainable_layers));
+  $('segWeights').style.width = `${Math.min(100, (pinnedWeightGb / tot) * 100)}%`;
+  $('segHead').style.width = `${Math.min(100, (plan.head_and_lora_gb / tot) * 100)}%`;
+  $('segAct').style.width = `${Math.min(100, (plan.activation_workspace_gb / tot) * 100)}%`;
+  $('segStem').style.width = `${Math.min(100, (plan.stem_ram_cache_gb / tot) * 100)}%`;
+  $('segReserve').style.width = `${Math.min(100, (plan.system_reserve_gb / tot) * 100)}%`;
+  $('memHeadroomText').textContent = `Active ${plan.training_peak_gb} GB + Reserve ${plan.system_reserve_gb} GB / ${plan.machine_budget_gb} GB Machine`;
+
+  const notes = $('planNotes');
+  notes.replaceChildren();
+  for (const note of plan.notes || []) {
+    const li = document.createElement('li');
+    li.textContent = note;
+    notes.appendChild(li);
+  }
+}
+
+async function refreshPlan() {
+  try {
+    const res = await api('/api/plan', {
+      model: $('modelInput').value,
+      target_memory_gb: $('simBudget').value ? Number($('simBudget').value) : null,
+      boundary_layer: $('boundaryInput').value !== '' ? Number($('boundaryInput').value) : null,
+      quant_mode: $('quantSelect').value,
+      rco_target_bpw: Number($('rcoBpwInput').value || 2.25),
+      cache_dtype: $('cacheDtypeSelect').value,
+      objective: $('objectiveSelect').value,
+      lora_rank: Number($('rankInput').value || 16),
+      max_seq_len: Number($('maxSeqInput').value || 4096),
+      purge_prefix_shards: $('purgeShardsCheck').checked,
+    });
+    renderLayerMap(res.plan);
+  } catch (e) {
+    showToast(e.message, true);
+  }
+}
+
+function drawSvgCurve(svgEl, seriesList, width, height) {
+  svgEl.replaceChildren();
+  const padL = 40, padR = 14, padT = 12, padB = 24;
+  const w = width - padL - padR;
+  const h = height - padT - padB;
+
+  const allPts = seriesList.flatMap(s => s.points);
+  if (!allPts.length) {
+    const txt = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    txt.setAttribute('x', width / 2);
+    txt.setAttribute('y', height / 2);
+    txt.setAttribute('text-anchor', 'middle');
+    txt.setAttribute('fill', '#627788');
+    txt.setAttribute('font-family', 'JetBrains Mono, monospace');
+    txt.setAttribute('font-size', '11.5');
+    txt.textContent = 'Telemetry curves appear live as steps stream in';
+    svgEl.appendChild(txt);
+    return;
+  }
+
+  const maxX = Math.max(1, ...allPts.map(p => p.x));
+  let minY = Math.min(...allPts.map(p => p.y));
+  let maxY = Math.max(...allPts.map(p => p.y));
+  if (Math.abs(maxY - minY) < 1e-6) { maxY += 0.5; minY = Math.max(0, minY - 0.5); }
+  const spanY = maxY - minY;
+
+  const mapX = x => padL + (x / maxX) * w;
+  const mapY = y => padT + h - ((y - minY) / spanY) * h;
+
+  for (let g = 0; g <= 3; g++) {
+    const gy = padT + (g / 3) * h;
+    const val = maxY - (g / 3) * spanY;
+    const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+    line.setAttribute('x1', padL);
+    line.setAttribute('x2', width - padR);
+    line.setAttribute('y1', gy);
+    line.setAttribute('y2', gy);
+    line.setAttribute('stroke', '#1f2c38');
+    line.setAttribute('stroke-dasharray', '3,3');
+    svgEl.appendChild(line);
+
+    const lbl = document.createElementNS('http://www.w3.org/2000/svg', 'text');
+    lbl.setAttribute('x', padL - 6);
+    lbl.setAttribute('y', gy + 4);
+    lbl.setAttribute('text-anchor', 'end');
+    lbl.setAttribute('fill', '#627788');
+    lbl.setAttribute('font-family', 'JetBrains Mono, monospace');
+    lbl.setAttribute('font-size', '10');
+    lbl.textContent = val.toFixed(val >= 10 ? 1 : 3);
+    svgEl.appendChild(lbl);
+  }
+
+  for (const s of seriesList) {
+    if (!s.points.length) continue;
+    const d = s.points.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${mapX(p.x).toFixed(1)},${mapY(p.y).toFixed(1)}`).join(' ');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', d);
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', s.color);
+    path.setAttribute('stroke-width', s.width || '2.2');
+    if (s.dashed) path.setAttribute('stroke-dasharray', '5,3');
+    svgEl.appendChild(path);
+
+    for (const p of s.points.slice(-1)) {
+      const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+      c.setAttribute('cx', mapX(p.x));
+      c.setAttribute('cy', mapY(p.y));
+      c.setAttribute('r', '3.8');
+      c.setAttribute('fill', s.color);
+      svgEl.appendChild(c);
+    }
+  }
+}
+
+function renderActiveRun(snap) {
+  if (!snap) return;
+  const st = snap.status || {};
+  $('liveRunTitle').textContent = `${snap.name} · ${st.model || ''}`;
+  const stateStr = (st.state || 'idle').toUpperCase();
+  const phaseStr = st.phase ? ` · ${st.phase}` : '';
+  const badge = $('runPhaseBadge');
+  badge.textContent = `${stateStr}${phaseStr}`;
+  badge.className = st.state === 'completed' ? 'badge badge-ok' : (st.state === 'failed' ? 'badge badge-err' : 'badge badge-warn');
+
+  if (snap.plan) renderLayerMap(snap.plan);
+
+  const pc = st.precache_progress;
+  if (st.phase === 'precaching_frozen_layers' && pc) {
+    $('precacheBanner').style.display = 'block';
+    const pct = Math.round((pc.completed_stages / Math.max(1, pc.total_stages)) * 100);
+    $('precacheStageText').textContent = `Pre-Caching ${pc.stage} (${pc.completed_stages}/${pc.total_stages}) · Active RAM ${pc.active_memory_gb} GB`;
+    $('precachePct').textContent = `${pct}%`;
+    $('precacheBarFill').style.width = `${pct}%`;
+  } else {
+    $('precacheBanner').style.display = 'none';
+  }
+
+  const trainPts = (snap.train_curve || []).map(e => ({ x: e.step, y: e.loss }));
+  const valPts = (snap.val_curve || []).map(e => ({ x: e.step, y: e.nll }));
+  drawSvgCurve($('lossSvg'), [
+    { points: trainPts, color: '#34d399', width: 2.3 },
+    { points: valPts, color: '#f59e0b', width: 2.2, dashed: true },
+  ], 520, 185);
+
+  const tpsPts = (snap.train_curve || []).map(e => ({ x: e.step, y: e.tok_per_sec || 0 }));
+  const gnPts = (snap.train_curve || []).map(e => ({ x: e.step, y: e.grad_norm || 0 }));
+  drawSvgCurve($('speedSvg'), [
+    { points: tpsPts, color: '#38bdf8', width: 2.0 },
+    { points: gnPts, color: '#818cf8', width: 1.8, dashed: true },
+  ], 380, 185);
+
+  if (trainPts.length) {
+    const last = snap.train_curve[snap.train_curve.length - 1];
+    $('lossLatestLabel').textContent = `Step ${last.step}/${last.total_steps} · Loss ${last.loss.toFixed(4)}${st.best_val_nll != null ? ' · Best Val ' + st.best_val_nll.toFixed(4) : ''}`;
+    const hitRate = last.stem_cache ? `${(last.stem_cache.hit_rate * 100).toFixed(0)}%` : '—';
+    $('speedLatestLabel').textContent = `${last.tok_per_sec} tok/s · L1 Hit: ${hitRate}`;
+  }
+
+  $('workerLogBox').textContent = snap.log_tail || 'No worker log output yet.';
+
+  if (snap.eval_report) renderEvalReport(snap.eval_report);
+}
+
+function renderEvalReport(rep) {
+  const b = rep.builtin;
+  if (b && b.base && b.adapter) {
+    const sign = b.nll_delta <= 0 ? '' : '+';
+    $('evalSummaryBox').innerHTML =
+      `<strong>Held-Out NLL:</strong> Base <code>${b.base.nll}</code> (PPL ${b.base.perplexity}) → ` +
+      `Adapter <code>${b.adapter.nll}</code> (PPL ${b.adapter.perplexity}) · ` +
+      `<strong style="color:${b.improved ? 'var(--jade-bright)' : 'var(--amber)'}">Δ ${sign}${b.nll_delta} (${b.improvement_pct}% improvement)</strong>`;
+
+    const compBox = $('comparisonsContainer');
+    compBox.replaceChildren();
+    for (const c of (b.comparisons || [])) {
+      const wrap = document.createElement('div');
+      wrap.style.marginTop = '12px';
+      const hdr = document.createElement('div');
+      hdr.style.fontFamily = 'var(--font-mono)';
+      hdr.style.fontSize = '11.5px';
+      hdr.style.color = 'var(--cyan)';
+      hdr.textContent = `Prompt: ${c.prompt.slice(0, 140)} (Δ ${c.token_delta >= 0 ? '+' : ''}${c.token_delta} tokens)`;
+      const grid = document.createElement('div');
+      grid.className = 'compare-grid';
+      for (const [title, txt] of [['Stock Base (T=1 / Adapter Off)', c.base_output], ['Trained Adapter', c.adapter_output]]) {
+        const col = document.createElement('div');
+        const lbl = document.createElement('div');
+        lbl.style.fontSize = '11px';
+        lbl.style.color = 'var(--ink-muted)';
+        lbl.textContent = title;
+        const pre = document.createElement('pre');
+        pre.className = 'codebox';
+        pre.textContent = txt || '(empty)';
+        col.append(lbl, pre);
+        grid.appendChild(col);
+      }
+      wrap.append(hdr, grid);
+      compBox.appendChild(wrap);
+    }
+  }
+
+  const cmds = (rep.exports && rep.exports.launch_commands) || rep.launch_commands;
+  if (cmds) {
+    const lbox = $('launchersContainer');
+    lbox.innerHTML = `<div class="eyebrow" style="margin-bottom:5px">Ready-to-Serve Multi-Engine Commands (PEFT + MLX-LM + Sushi Exported)</div>`;
+    const pre = document.createElement('pre');
+    pre.className = 'codebox';
+    pre.textContent = Object.entries(cmds).map(([k, v]) => `# ${k}\n${v}`).join('\n\n');
+    lbox.appendChild(pre);
+  }
+}
+
+function renderRunList(runs) {
+  const box = $('runList');
+  if (!runs || !runs.length) {
+    box.innerHTML = `<div style="color:var(--ink-muted);font-size:12px">No runs in workspace yet.</div>`;
+    return;
+  }
+  if (!selectedRunDir) {
+    selectedRunDir = runs[0].run_dir;
+    connectSSE();
+  }
+  box.replaceChildren();
+  for (const r of runs) {
+    const div = document.createElement('div');
+    div.className = 'run-item' + (r.run_dir === selectedRunDir ? ' selected' : '');
+    div.innerHTML = `
+      <div>
+        <strong>${r.name}</strong>
+        <div style="font-size:10.5px;color:var(--ink-muted)">${r.objective.toUpperCase()} · step ${r.step}/${r.total_steps}</div>
+      </div>
+      <span class="badge ${r.state === 'completed' ? 'badge-ok' : (r.state === 'failed' ? 'badge-err' : 'badge-warn')}">${r.state}</span>
+    `;
+    div.onclick = () => {
+      selectedRunDir = r.run_dir;
+      $('outInput').value = r.run_dir;
+      connectSSE();
+      renderRunList(runs);
+    };
+    box.appendChild(div);
+  }
+}
+
+async function refreshCaches() {
+  try {
+    const res = await api('/api/caches');
+    const box = $('cacheList');
+    if (!res.caches || !res.caches.length) {
+      box.textContent = 'No on-disk boundary caches yet.';
+      return;
+    }
+    box.replaceChildren();
+    for (const c of res.caches) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border-dim)';
+      const info = document.createElement('span');
+      info.textContent = `${c.cache_dir.split('/').slice(-2).join('/')} · ${c.num_entries} rows · ${c.disk_mb} MB (${c.cache_dtype})`;
+      const btn = document.createElement('button');
+      btn.className = 'btn-danger';
+      btn.style.cssText = 'padding:3px 8px;font-size:10.5px';
+      btn.textContent = 'Purge';
+      btn.onclick = async () => {
+        await api('/api/cache/purge', { cache_dir: c.cache_dir });
+        showToast(`Purged cache ${c.cache_dir}`);
+        refreshCaches();
+      };
+      row.append(info, btn);
+      box.appendChild(row);
+    }
+  } catch (e) {
+    $('cacheList').textContent = e.message;
+  }
+}
+
+function connectSSE() {
+  if (sseSource) sseSource.close();
+  const q = selectedRunDir ? `?run_dir=${encodeURIComponent(selectedRunDir)}` : '';
+  sseSource = new EventSource(`/api/events${q}`);
+  sseSource.onmessage = ev => {
+    const data = JSON.parse(ev.data);
+    updateHardwareBar(data.hardware);
+    renderRunList(data.runs);
+    if (data.active_run) renderActiveRun(data.active_run);
+  };
+}
+
+function collectRunConfig() {
+  const eng = $('evalEngineSelect').value;
+  const extra = $('evalExtraInput').value.trim();
+  return {
+    model: $('modelInput').value.trim(),
+    data: $('dataInput').value.trim(),
+    output_dir: $('outInput').value.trim() || 'runs/new-run',
+    objective: $('objectiveSelect').value,
+    quant_mode: $('quantSelect').value,
+    rco_target_bpw: Number($('rcoBpwInput').value || 2.25),
+    boundary_layer: $('boundaryInput').value !== '' ? Number($('boundaryInput').value) : null,
+    target_memory_gb: $('simBudget').value ? Number($('simBudget').value) : null,
+    steps: Number($('stepsInput').value || 100),
+    learning_rate: Number($('lrInput').value || 1e-4),
+    lora_rank: Number($('rankInput').value || 16),
+    max_seq_len: Number($('maxSeqInput').value || 4096),
+    cache: {
+      cache_dtype: $('cacheDtypeSelect').value,
+      purge_prefix_shards: $('purgeShardsCheck').checked,
+    },
+    eval: {
+      engine: eng,
+      server_url: ['sushi', 'vllm', 'llamacpp', 'openai_http'].includes(eng) && extra ? extra : null,
+      custom_command: eng === 'custom_cmd' && extra ? extra : null,
+    }
+  };
+}
+
+// Wire controls
+document.querySelectorAll('#presetChips .chip').forEach(chip => {
+  chip.onclick = () => {
+    document.querySelectorAll('#presetChips .chip').forEach(c => c.classList.remove('active'));
+    chip.classList.add('active');
+    $('modelInput').value = chip.dataset.model;
+    refreshPlan();
+  };
+});
+
+for (const id of ['modelInput', 'simBudget', 'objectiveSelect', 'quantSelect', 'boundaryInput', 'rcoBpwInput', 'cacheDtypeSelect', 'rankInput', 'maxSeqInput', 'purgeShardsCheck']) {
+  $(id).addEventListener('change', refreshPlan);
+}
+
+$('evalEngineSelect').onchange = () => {
+  const v = $('evalEngineSelect').value;
+  $('externalEvalRow').style.display = v === 'builtin' ? 'none' : 'block';
+};
+
+$('previewDataBtn').onclick = async () => {
+  try {
+    const res = await api('/api/preview-data', {
+      model: $('modelInput').value,
+      data: $('dataInput').value,
+      objective: $('objectiveSelect').value,
+      max_seq_len: Number($('maxSeqInput').value || 4096),
+    });
+    const d = res.dataset;
+    const box = $('dataPreviewContainer');
+    box.innerHTML = `<div class="eyebrow">Dataset Supervision Preview · ${d.train_count} Train / ${d.val_count} Val · Max ${d.max_observed_tokens} Tok</div>`;
+    for (const p of (d.previews || [])) {
+      const pre = document.createElement('pre');
+      pre.className = 'codebox';
+      pre.textContent = `[${p.split} · ${p.total_tokens} total / ${p.supervised_tokens} supervised tok]\nCONTEXT (FROZEN): ${p.context_preview}\nSUPERVISED TARGET: ${p.supervised_preview}`;
+      box.appendChild(pre);
+    }
+  } catch (e) { showToast(e.message, true); }
+};
+
+$('startTrainBtn').onclick = async () => {
+  try {
+    const cfg = collectRunConfig();
+    if (!cfg.data) throw new Error('Enter a dataset file or folder path first.');
+    const res = await api('/api/train', { config: cfg, resume: false });
+    selectedRunDir = res.run_dir;
+    showToast(`Launched worker PID ${res.pid} → ${res.run_dir}`);
+    connectSSE();
+    refreshCaches();
+  } catch (e) { showToast(e.message, true); }
+};
+
+$('resumeBtn').onclick = async () => {
+  try {
+    const target = selectedRunDir || $('outInput').value.trim();
+    const res = await api('/api/resume', { run_dir: target, steps: Number($('stepsInput').value) });
+    selectedRunDir = res.run_dir;
+    showToast(`Resumed worker PID ${res.pid}`);
+    connectSSE();
+  } catch (e) { showToast(e.message, true); }
+};
+
+$('stopBtn').onclick = async () => {
+  try {
+    const target = selectedRunDir || $('outInput').value.trim();
+    const res = await api('/api/stop', { run_dir: target });
+    showToast(res.message);
+  } catch (e) { showToast(e.message, true); }
+};
+
+$('runEvalNowBtn').onclick = async () => {
+  try {
+    const target = selectedRunDir || $('outInput').value.trim();
+    if (!target) throw new Error('Select a run first.');
+    const res = await api('/api/eval', {
+      run_dir: target,
+      engine: $('evalEngineSelect').value,
+      server_url: $('evalExtraInput').value.trim() || null,
+      custom_command: $('evalExtraInput').value.trim() || null,
+    });
+    renderEvalReport(res);
+    showToast(`Evaluation (${$('evalEngineSelect').value}) finished.`);
+  } catch (e) { showToast(e.message, true); }
+};
+
+$('refreshRunsBtn').onclick = () => { refreshCaches(); refreshPlan(); };
+
+(async function init() {
+  const hwRes = await api('/api/hardware');
+  updateHardwareBar(hwRes.hardware);
+  await refreshPlan();
+  await refreshCaches();
+  connectSSE();
+})();
+</script>
+</body>
+</html>

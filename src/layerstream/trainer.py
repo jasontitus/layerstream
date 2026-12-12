@@ -1,0 +1,635 @@
+"""End-to-end LayerStream Training, Pre-Caching, Safe-Stop, Resume, and Evaluation Orchestrator.
+
+Integrates all cross-repo training & evaluation optimizations:
+- Preflight schedule/readout/UMA-cache auditor (`audit_training_configuration`).
+- Decoupled prime-offset RNG streams & independent-cursor `TokenBudgetScheduler` (`--pass-tokens`).
+- `stock_t1_cache` + `evaluate_multi_depth_nll` (`final_states_multi` + `anchor_only` `state_gain`).
+- Structural `--resume` parity check, loud `--warmstart-from` tensor audit, final-step validation,
+  and full `MANIFEST.json` provenance recording (`REVIEW_2026-12-05.md` §5, §7, §8.5).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .backends import create_backend
+from .config import RunConfig, resolve_model_spec
+from .data import PreparedDataset, SimpleTokenizerAdapter, TokenizedExample, prepare_dataset
+from .evaluator import (
+    build_engine_launch_commands,
+    run_builtin_evaluation,
+    run_external_engine_evaluation,
+)
+from .hardware import FitPlan, detect_hardware, plan_training_fit
+from .optimizations import TokenBudgetScheduler, audit_training_configuration
+from .quant_cache import PackedBoundaryCache
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _structural_signature(cfg: RunConfig, boundary_k: int) -> dict[str, Any]:
+    """Structural invariants that must match across `--resume` (`REVIEW` §5.3 & §13.3)."""
+    return {
+        "objective": cfg.objective,
+        "boundary_layer": int(boundary_k),
+        "lora_rank": int(cfg.lora_rank),
+        "lora_alpha": float(cfg.lora_alpha),
+        "target_modules": sorted(cfg.target_modules),
+        "freeze_readout_layers": int(cfg.freeze_readout_layers),
+        "loop_core_span": cfg.loop_core_span,
+        "delta_rms_match": bool(cfg.delta_rms_match),
+        "train_full_suffix": bool(cfg.train_full_suffix),
+    }
+
+
+def _collect_provenance(cfg: RunConfig, dataset: PreparedDataset, out_dir: Path) -> dict[str, Any]:
+    git_sha = "unknown"
+    try:
+        git_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=str(out_dir), stderr=subprocess.DEVNULL, text=True, timeout=1.5
+        ).strip()
+    except Exception:
+        pass
+
+    row_keys_concat = "\n".join(ex.cache_key for ex in (dataset.train + dataset.val))
+    rows_sha256 = hashlib.sha256(row_keys_concat.encode()).hexdigest()
+
+    import importlib.metadata
+
+    versions: dict[str, str] = {"layerstream": __version__, "python": platform.python_version()}
+    for dist_name in ("torch", "transformers", "accelerate", "peft", "mlx", "mlx-lm", "safetensors"):
+        try:
+            versions[dist_name] = importlib.metadata.version(dist_name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+
+    return {
+        "git_commit": git_sha,
+        "argv": list(sys.argv),
+        "versions": versions,
+        "rows_digest_sha256": rows_sha256,
+        "train_rows": len(dataset.train),
+        "val_rows": len(dataset.val),
+        "config": cfg.to_dict(),
+    }
+
+
+class ExternalTrackerBridge:
+    """Zero-hard-dependency bridge for `trackio` (HuggingFace local dashboard) or `wandb`."""
+
+    def __init__(self, tracker_kind: str, project: str, config_dict: dict[str, Any]):
+        self.kind = tracker_kind.strip().lower()
+        self._mod: Any = None
+        if self.kind in ("trackio", "wandb"):
+            try:
+                self._mod = __import__(self.kind)
+                self._mod.init(project=project, config=config_dict)
+            except Exception:
+                self._mod = None
+
+    def log(self, data: dict[str, Any], step: int | None = None) -> None:
+        if self._mod is not None:
+            try:
+                if step is not None:
+                    self._mod.log(data, step=step)
+                else:
+                    self._mod.log(data)
+            except Exception:
+                pass
+
+    def finish(self) -> None:
+        if self._mod is not None and hasattr(self._mod, "finish"):
+            try:
+                self._mod.finish()
+            except Exception:
+                pass
+
+
+class LayerStreamTrainer:
+    """Manages the complete lifecycle of a larger-than-memory training run."""
+
+    def __init__(self, config: RunConfig):
+        config.validate()
+        self.config = config
+        self.out_dir = Path(config.output_dir).expanduser().resolve()
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.events_path = self.out_dir / "events.jsonl"
+        self.status_path = self.out_dir / "status.json"
+        self.stop_flag_path = self.out_dir / "stop.request"
+        self.ckpt_root = self.out_dir / "checkpoints"
+        self.export_root = self.out_dir / "exported_adapters"
+
+        self.hardware = detect_hardware(self.out_dir)
+        self.spec = resolve_model_spec(config.model)
+
+    def _emit_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        record = {"ts": round(time.time(), 3), "event": event_type, **payload}
+        with self.events_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+            f.flush()
+
+    def _update_status(self, **fields: Any) -> dict[str, Any]:
+        cur: dict[str, Any] = {}
+        if self.status_path.is_file():
+            try:
+                cur = json.loads(self.status_path.read_text())
+            except Exception:
+                cur = {}
+        cur.update(fields)
+        cur["updated_at"] = round(time.time(), 3)
+        cur["pid"] = os.getpid()
+        _atomic_write_json(self.status_path, cur)
+        return cur
+
+    def compute_plan(self, dataset: PreparedDataset | None = None) -> FitPlan:
+        est_n = len(dataset.train) + len(dataset.val) if dataset else 500
+        avg_tok = (
+            max(32, int(dataset.summary()["total_tokens"] / max(1, est_n)))
+            if dataset
+            else min(1024, self.config.max_seq_len // 2)
+        )
+        return plan_training_fit(
+            self.spec,
+            hardware=self.hardware,
+            target_memory_gb=self.config.target_memory_gb,
+            reserve_memory_gb=self.config.reserve_memory_gb,
+            boundary_layer=self.config.boundary_layer,
+            quant_mode=self.config.quant_mode,
+            rco_target_bpw=self.config.rco_target_bpw,
+            cache_dtype=self.config.cache.cache_dtype,
+            objective=self.config.objective,
+            lora_rank=self.config.lora_rank,
+            max_seq_len=self.config.max_seq_len,
+            batch_size=self.config.batch_size,
+            est_num_examples=max(1, est_n),
+            avg_tokens_per_example=avg_tok,
+            purge_prefix_shards=self.config.cache.purge_prefix_shards,
+        )
+
+    def _latest_checkpoint(self) -> Path | None:
+        if not self.ckpt_root.is_dir():
+            return None
+        ckpts = sorted(
+            [
+                d
+                for d in self.ckpt_root.iterdir()
+                if d.is_dir() and d.name.startswith("step-") and (d / "state.json").is_file()
+            ]
+        )
+        return ckpts[-1] if ckpts else None
+
+    def _prune_old_checkpoints(self, best_step: int | None) -> None:
+        if not self.ckpt_root.is_dir() or self.config.save_total_limit < 1:
+            return
+        ckpts = sorted([d for d in self.ckpt_root.iterdir() if d.is_dir() and d.name.startswith("step-")])
+        protected = set(ckpts[-self.config.save_total_limit :])
+        if best_step is not None:
+            protected.add(self.ckpt_root / f"step-{best_step:06d}")
+        for d in ckpts:
+            if d not in protected:
+                shutil.rmtree(d, ignore_errors=True)
+
+    def run(self, *, resume: bool = False) -> dict[str, Any]:
+        """Execute full pre-cached layer-streamed training, export, and evaluation."""
+        if resume:
+            latest_pre = self._latest_checkpoint()
+            if latest_pre is not None:
+                saved_pre = json.loads((latest_pre / "state.json").read_text())
+                saved_sig_pre = saved_pre.get("structural_signature")
+                if saved_sig_pre is not None:
+                    req_k = (
+                        int(self.config.boundary_layer)
+                        if self.config.boundary_layer is not None
+                        else int(saved_sig_pre["boundary_layer"])
+                    )
+                    req_sig_pre = _structural_signature(self.config, req_k)
+                    if saved_sig_pre != req_sig_pre:
+                        raise ValueError(
+                            f"Refusing --resume from {latest_pre}: structural config changed "
+                            f"(checkpoint={saved_sig_pre} vs requested={req_sig_pre}). "
+                            f"Use --warmstart-from to start a new surgical run."
+                        )
+
+        if self.stop_flag_path.exists():
+            self.stop_flag_path.unlink()
+
+        self.config.save(self.out_dir / "run_config.json")
+        self._update_status(
+            state="initializing",
+            phase="loading_tokenizer_and_data",
+            model=self.config.model,
+            objective=self.config.objective,
+            output_dir=str(self.out_dir),
+            hardware=self.hardware.to_dict(),
+        )
+
+        backend = create_backend(
+            self.config.backend,
+            self.config.model,
+            evict_page_cache=self.config.cache.evict_os_page_cache,
+            local_cache_dir=(
+                str(self.out_dir / "downloaded_model")
+                if not Path(self.config.model).expanduser().exists()
+                else None
+            ),
+        )
+        self.spec = backend.spec
+        tokenizer = SimpleTokenizerAdapter.load(backend.streamer.model_dir, vocab_size_hint=self.spec.vocab_size)
+        dataset = prepare_dataset(
+            self.config.data,
+            tokenizer,
+            val_data_path=self.config.val_data,
+            objective=self.config.objective,
+            max_seq_len=self.config.max_seq_len,
+            seed=self.config.seed,
+        )
+        data_summary = dataset.summary()
+        _atomic_write_json(self.out_dir / "dataset_summary.json", data_summary)
+
+        # Compute Fit Plan & Preflight Audit
+        plan = self.compute_plan(dataset)
+        if self.config.boundary_layer is None:
+            self.config.boundary_layer = plan.boundary_layer
+        if self.config.quant_mode == "auto":
+            self.config.quant_mode = plan.quant_mode
+        if self.config.pin_suffix_layers is None:
+            self.config.pin_suffix_layers = plan.pinned_suffix_layers
+        if self.config.freeze_readout_layers == 0 and plan.freeze_readout_layers > 0:
+            self.config.freeze_readout_layers = plan.freeze_readout_layers
+
+        boundary_k = int(self.config.boundary_layer)
+        requested_stem_gb = (
+            self.config.cache.stem_ram_cache_gb
+            if self.config.cache.stem_ram_cache_gb is not None
+            else plan.stem_ram_cache_gb
+        )
+        audit = audit_training_configuration(
+            num_layers=self.spec.num_layers,
+            boundary_layer=boundary_k,
+            objective=self.config.objective,
+            lora_rank=self.config.lora_rank,
+            freeze_readout_layers=self.config.freeze_readout_layers,
+            loop_core_span=self.config.loop_core_span,
+            steps=self.config.steps,
+            learning_rate=self.config.learning_rate,
+            gate_lr_mult=self.config.gate_lr_mult,
+            warmup_ratio=self.config.warmup_ratio,
+            freeze_lora_steps=self.config.freeze_lora_steps,
+            stem_ram_cache_gb=requested_stem_gb,
+            unified_memory=self.hardware.unified_memory,
+            total_ram_gb=self.hardware.host_ram_total_gb,
+        )
+        stem_ram_gb = audit.safe_stem_ram_cache_gb
+        plan.notes.extend(audit.warnings)
+
+        # Write full run MANIFEST.json provenance (`REVIEW` §8.5)
+        provenance = _collect_provenance(self.config, dataset, self.out_dir)
+        provenance["preflight_audit"] = {
+            "max_gate_sum_lr": audit.max_gate_sum_lr,
+            "max_possible_tanh_gs": audit.max_possible_tanh_gs,
+            "safe_stem_ram_cache_gb": stem_ram_gb,
+            "warnings": audit.warnings,
+        }
+        _atomic_write_json(self.out_dir / "MANIFEST.json", provenance)
+        _atomic_write_json(self.out_dir / "fit_plan.json", plan.to_dict())
+        self._emit_event("plan_ready", {"plan": plan.to_dict(), "dataset": data_summary, "audit": provenance["preflight_audit"]})
+
+        # Open Space-Efficient Packed Boundary Cache (.lscache) + clamped L1 StemHostCache
+        cache_dir = (
+            Path(self.config.cache.cache_dir).expanduser()
+            if self.config.cache.cache_dir
+            else (self.out_dir / "prefix_cache")
+        )
+        binding = {
+            "model_sha256": backend.streamer.identity_sha256(boundary_k),
+            "boundary_layer": boundary_k,
+            "hidden_size": self.spec.hidden_size,
+            "backend_family": "hf-causal-lm",
+        }
+        cache = PackedBoundaryCache(
+            cache_dir,
+            binding,
+            cache_dtype=self.config.cache.cache_dtype,
+            group_size=self.config.cache.group_size,
+            disk_quota_gb=self.config.cache.disk_quota_gb,
+            pack_shard_max_mb=self.config.cache.pack_shard_max_mb,
+            stem_ram_cache_gb=stem_ram_gb,
+        )
+
+        all_examples = dataset.train + dataset.val
+        self._update_status(
+            state="running",
+            phase="precaching_frozen_layers",
+            boundary_layer=boundary_k,
+            num_layers=self.spec.num_layers,
+            plan=plan.to_dict(),
+            dataset=data_summary,
+        )
+
+        t_cache0 = time.perf_counter()
+
+        def _on_cache_progress(p: dict[str, Any]) -> None:
+            self._update_status(phase="precaching_frozen_layers", precache_progress=p)
+            self._emit_event("precache_progress", p)
+
+        precache_stats = backend.precache_prefix(
+            all_examples, cache, boundary_k, on_progress=_on_cache_progress
+        )
+        precache_stats["elapsed_sec"] = round(time.perf_counter() - t_cache0, 3)
+
+        purge_stats = None
+        if self.config.cache.purge_prefix_shards:
+            purge_stats = backend.streamer.purge_prefix_shards(boundary_k)
+            self._emit_event("prefix_shards_purged", purge_stats)
+
+        cache_summary = cache.summary()
+        self._emit_event("precache_complete", {"stats": precache_stats, "cache": cache_summary, "purged": purge_stats})
+
+        # Materialize ONLY suffix layers K..N-1 + norm + lm_head
+        self._update_status(phase="loading_trainable_suffix", cache=cache_summary)
+        suffix_info = backend.setup_suffix(boundary_k, self.config)
+        self._emit_event("suffix_ready", suffix_info)
+
+        if self.config.warmstart_from and not resume:
+            ws_audit = backend.warmstart_weights(self.config.warmstart_from)
+            self._emit_event("warmstart_loaded", ws_audit)
+
+        if self.config.objective == "dpo":
+            self._update_status(phase="caching_dpo_reference_logprobs")
+            n_refs = backend.cache_reference_logprobs(
+                all_examples, cache, chunk_tokens=self.config.ce_chunk_tokens
+            )
+            self._emit_event("dpo_refs_cached", {"computed_rows": n_refs})
+
+        # Restore checkpoint with structural parity guard (`REVIEW` §5.3 & §13.3)
+        start_step = 0
+        best_val_nll: float | None = None
+        best_step: int | None = None
+        stock_t1_cache: dict[str, Any] | None = None
+        expected_sig = _structural_signature(self.config, boundary_k)
+
+        if resume:
+            latest = self._latest_checkpoint()
+            if latest is not None:
+                saved_state = json.loads((latest / "state.json").read_text())
+                saved_sig = saved_state.get("structural_signature")
+                if saved_sig is not None and saved_sig != expected_sig:
+                    raise ValueError(
+                        f"Refusing --resume from {latest}: structural config changed "
+                        f"(checkpoint={saved_sig} vs requested={expected_sig}). "
+                        f"Use --warmstart-from to start a new surgical run."
+                    )
+                ckpt_meta = backend.load_checkpoint(latest)
+                start_step = int(ckpt_meta.get("step", 0))
+                best_val_nll = ckpt_meta.get("best_val_nll")
+                best_step = ckpt_meta.get("best_step")
+                stock_t1_cache = ckpt_meta.get("stock_t1_cache")
+                self._emit_event("resumed_checkpoint", {"checkpoint": str(latest), "start_step": start_step})
+
+        tracker = ExternalTrackerBridge(
+            self.config.tracker, project=self.out_dir.name, config_dict=self.config.to_dict()
+        )
+
+        # Compute & cache Stock T=1 validation NLL once (`stock_t1_cache`, reused on every subsequent eval!)
+        val_subset = dataset.val[: self.config.eval.max_eval_samples] if dataset.val else []
+        if val_subset and stock_t1_cache is None:
+            stock_t1_cache = backend.evaluate_nll(
+                val_subset,
+                cache,
+                chunk_tokens=self.config.ce_chunk_tokens,
+                adapter_enabled=False,
+                loop_depth=1,
+            )
+            if start_step == 0:
+                best_val_nll = stock_t1_cache["nll"]
+                self._emit_event("validation", {"step": 0, "stock_t1": True, **stock_t1_cache})
+                tracker.log(
+                    {"val/nll": stock_t1_cache["nll"], "val/perplexity": stock_t1_cache["perplexity"]},
+                    step=0,
+                )
+
+        # Build independent-cursor TokenBudgetScheduler (`--pass-tokens`, `--long-row-tokens`)
+        if self.config.objective == "dpo":
+            pair_groups: dict[str, list[TokenizedExample]] = {}
+            for ex in dataset.train:
+                pair_groups.setdefault(ex.pair_id or ex.example_id, []).append(ex)
+            unit_list: list[list[TokenizedExample]] = list(pair_groups.values())
+        else:
+            unit_list = [[ex] for ex in dataset.train]
+
+        units_per_step = max(1, self.config.batch_size * self.config.grad_accum_steps)
+        scheduler = TokenBudgetScheduler(
+            unit_list,
+            seed=self.config.seed,
+            ret_frac=self.config.ret_frac,
+            pass_tokens=self.config.pass_tokens if self.config.objective != "dpo" else 0,
+            long_row_tokens=self.config.long_row_tokens,
+            long_row_max_passes=self.config.long_row_max_passes,
+        )
+        if start_step > 0:
+            scheduler.fast_forward(start_step, units_per_step)
+
+        self._update_status(
+            state="running",
+            phase="training",
+            step=start_step,
+            total_steps=self.config.steps,
+            suffix=suffix_info,
+        )
+
+        stopped_early = False
+        last_step = start_step
+
+        try:
+            for step in range(start_step + 1, self.config.steps + 1):
+                t_step0 = time.perf_counter()
+                microbatches, sampled_depth = scheduler.next_step_microbatches(
+                    step,
+                    units_per_step,
+                    max_train_passes=self.config.max_train_passes if self.config.objective == "looped_sft" else 1,
+                    t2_prob=self.config.t2_prob,
+                )
+                flat_step_examples = [ex for mb in microbatches for ex in mb]
+
+                step_metrics = backend.train_step(
+                    flat_step_examples,
+                    cache,
+                    step=step,
+                    total_steps=self.config.steps,
+                    config=self.config,
+                    sampled_depth=sampled_depth,
+                )
+                step_sec = max(1e-6, time.perf_counter() - t_step0)
+                tok_per_sec = round(step_metrics["supervised_tokens"] / step_sec, 1)
+                step_record = {
+                    "step": step,
+                    "total_steps": self.config.steps,
+                    "sampled_depth": sampled_depth,
+                    "microbatches": len(microbatches),
+                    "sup_epochs": scheduler.sup_epochs,
+                    "step_sec": round(step_sec, 3),
+                    "tok_per_sec": tok_per_sec,
+                    "stem_cache": cache.l1_cache.stats(),
+                    **step_metrics,
+                }
+                self._emit_event("train_step", step_record)
+                tracker.log(
+                    {
+                        "train/loss": step_metrics["loss"],
+                        "train/grad_norm": step_metrics["grad_norm"],
+                        "train/lr": step_metrics["lr"],
+                        "train/tok_per_sec": tok_per_sec,
+                    },
+                    step=step,
+                )
+                last_step = step
+
+                # Periodic + mandatory final-step validation (`final_states_multi` + `stock_t1_cache`)
+                val_record = None
+                if val_subset and (
+                    step % max(1, self.config.eval.eval_every_steps) == 0 or step == self.config.steps
+                ):
+                    if self.config.objective == "looped_sft":
+                        multi = backend.evaluate_multi_depth_nll(
+                            val_subset,
+                            cache,
+                            sorted(set([1] + list(self.config.eval.loop_eval_depths))),
+                            chunk_tokens=self.config.ce_chunk_tokens,
+                            cached_stock_t1=stock_t1_cache,
+                        )
+                        by_d = multi["by_depth"]
+                        primary_key = str(max(int(k) for k in by_d))
+                        val_record = {
+                            **by_d[primary_key],
+                            "nll_by_T": {k: v["nll"] for k, v in by_d.items()},
+                            "anchor_only_t2": multi.get("anchor_only_t2"),
+                            "loop_gain_t2": multi.get("loop_gain_t2"),
+                            "state_gain_t2": multi.get("state_gain_t2"),
+                        }
+                    else:
+                        val_record = backend.evaluate_nll(
+                            val_subset,
+                            cache,
+                            chunk_tokens=self.config.ce_chunk_tokens,
+                            adapter_enabled=True,
+                        )
+                    if best_val_nll is None or val_record["nll"] <= best_val_nll:
+                        best_val_nll = val_record["nll"]
+                        best_step = step
+                    self._emit_event("validation", {"step": step, "best_val_nll": best_val_nll, **val_record})
+                    tracker.log(
+                        {"val/nll": val_record["nll"], "val/perplexity": val_record["perplexity"]},
+                        step=step,
+                    )
+
+                stop_requested = self.stop_flag_path.exists()
+                if (
+                    stop_requested
+                    or step % max(1, self.config.save_every_steps) == 0
+                    or step == self.config.steps
+                ):
+                    ckpt_dir = self.ckpt_root / f"step-{step:06d}"
+                    backend.save_checkpoint(
+                        ckpt_dir,
+                        {
+                            "step": step,
+                            "total_steps": self.config.steps,
+                            "best_val_nll": best_val_nll,
+                            "best_step": best_step,
+                            "loss": step_metrics["loss"],
+                            "structural_signature": expected_sig,
+                            "stock_t1_cache": stock_t1_cache,
+                            "rows_digest_sha256": provenance["rows_digest_sha256"],
+                        },
+                    )
+                    self._prune_old_checkpoints(best_step)
+                    self._emit_event("checkpoint_saved", {"step": step, "path": str(ckpt_dir)})
+
+                self._update_status(
+                    state="running",
+                    phase="training",
+                    step=step,
+                    total_steps=self.config.steps,
+                    latest_metrics=step_record,
+                    latest_val=val_record
+                    or (self.status_path.is_file() and json.loads(self.status_path.read_text()).get("latest_val"))
+                    or None,
+                    best_val_nll=best_val_nll,
+                    best_step=best_step,
+                )
+
+                if stop_requested:
+                    stopped_early = True
+                    self.stop_flag_path.unlink(missing_ok=True)
+                    self._emit_event("safe_stop_completed", {"step": step})
+                    break
+
+            # Export Universal Adapters (PEFT + MLX-LM + Sushi + Fused BF16 Pairs) & Run Evaluation
+            self._update_status(phase="exporting_and_evaluating")
+            export_manifest = backend.export_adapters(self.export_root, self.config)
+            export_manifest["launch_commands"] = build_engine_launch_commands(self.config, export_manifest)
+            _atomic_write_json(self.out_dir / "export_manifest.json", export_manifest)
+
+            builtin_eval = run_builtin_evaluation(
+                backend,
+                tokenizer,
+                dataset.val or dataset.train[:2],
+                cache,
+                self.config,
+                include_generations=not stopped_early,
+                cached_stock_t1=stock_t1_cache,
+            )
+            ext_eval = None
+            if self.config.eval.engine != "builtin" and not stopped_early:
+                ext_eval = run_external_engine_evaluation(
+                    self.config, export_manifest, self.out_dir, val_examples=dataset.val
+                )
+
+            eval_report = {
+                "step": last_step,
+                "builtin": builtin_eval,
+                "external": ext_eval,
+                "exports": export_manifest,
+            }
+            _atomic_write_json(self.out_dir / "eval_report.json", eval_report)
+            self._emit_event("evaluation_complete", eval_report)
+
+            final_state = "stopped" if stopped_early else "completed"
+            return self._update_status(
+                state=final_state,
+                phase="idle",
+                step=last_step,
+                exports=export_manifest,
+                eval_report=eval_report,
+                cache=cache.summary(),
+            )
+        except Exception as exc:
+            self._emit_event("error", {"error": str(exc)})
+            self._update_status(state="failed", phase="error", error=str(exc))
+            raise
+        finally:
+            tracker.finish()

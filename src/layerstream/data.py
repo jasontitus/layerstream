@@ -1,0 +1,397 @@
+"""Multi-format Data Recipes, tokenization, context/supervision masking, and group-safe splitting.
+
+Supports:
+- Multi-turn `messages` chat (preserving `<think>...</think>` reasoning & tool results, supervising assistant responses)
+- `ShareGPT` (`conversations` with `from`/`value`)
+- `Alpaca` (`instruction`, `input`, `output`)
+- `prompt`/`completion` or `question`/`answer` (JSON, JSONL, CSV)
+- Raw text / Markdown files or folders (`.txt`, `.md`)
+- `DPO` preference pairs (`prompt` + `chosen` + `rejected`), paired cleanly for boundary caching
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .quant_cache import token_row_key
+
+IGNORE_INDEX = -100
+
+
+@dataclass
+class TokenizedExample:
+    """Single tokenized training/validation row with causal supervision mask (`labels`)."""
+
+    example_id: str
+    cache_key: str
+    group_id: str
+    input_ids: list[int]
+    labels: list[int]          # -100 on frozen prompt/context positions; token_id on supervised positions
+    prompt_text: str
+    response_text: str
+    pair_id: str | None = None  # Non-None for DPO pairs (links chosen & rejected examples)
+    is_chosen: bool = True
+
+    @property
+    def seq_len(self) -> int:
+        return len(self.input_ids)
+
+    @property
+    def supervised_tokens(self) -> int:
+        return sum(1 for y in self.labels if y != IGNORE_INDEX)
+
+
+class SimpleTokenizerAdapter:
+    """Unified wrapper over HuggingFace `tokenizers.Tokenizer`, `AutoTokenizer`, or byte fallback."""
+
+    def __init__(self, impl: Any, eos_token_id: int = 2, bos_token_id: int | None = 1):
+        self.impl = impl
+        self.eos_token_id = int(eos_token_id)
+        self.bos_token_id = int(bos_token_id) if bos_token_id is not None else None
+
+    @classmethod
+    def load(cls, model_path_or_id: str | Path, vocab_size_hint: int = 32000) -> "SimpleTokenizerAdapter":
+        p = Path(model_path_or_id).expanduser()
+        tok_json = p / "tokenizer.json"
+        cfg_json = p / "config.json"
+        eos_id = 2
+        bos_id: int | None = 1
+        if cfg_json.is_file():
+            raw = json.loads(cfg_json.read_text())
+            tc = raw.get("text_config", raw)
+            raw_eos = tc.get("eos_token_id", 2)
+            eos_id = int(raw_eos[0] if isinstance(raw_eos, list) else raw_eos)
+            raw_bos = tc.get("bos_token_id", None)
+            bos_id = int(raw_bos[0] if isinstance(raw_bos, list) else raw_bos) if raw_bos is not None else None
+
+        if tok_json.is_file():
+            from tokenizers import Tokenizer
+
+            tk = Tokenizer.from_file(str(tok_json))
+            return cls(tk, eos_token_id=eos_id, bos_token_id=bos_id)
+
+        try:
+            from transformers import AutoTokenizer
+
+            at = AutoTokenizer.from_pretrained(str(model_path_or_id), trust_remote_code=False)
+            return cls(
+                at,
+                eos_token_id=at.eos_token_id if at.eos_token_id is not None else eos_id,
+                bos_token_id=at.bos_token_id,
+            )
+        except Exception:
+            # Deterministic UTF-8 byte-level fallback for synthetic/unit-test models without remote download
+            return cls(_ByteFallbackTokenizer(vocab_size_hint), eos_token_id=eos_id, bos_token_id=bos_id)
+
+    def encode(self, text: str) -> list[int]:
+        if hasattr(self.impl, "encode"):
+            res = self.impl.encode(text)
+            if hasattr(res, "ids"):
+                return [int(i) for i in res.ids]
+            if isinstance(res, list):
+                return [int(i) for i in res]
+        raise TypeError(f"Unsupported tokenizer implementation: {type(self.impl)}")
+
+    def decode(self, ids: list[int]) -> str:
+        clean = [int(i) for i in ids if i >= 0]
+        if hasattr(self.impl, "decode"):
+            return str(self.impl.decode(clean))
+        return ""
+
+
+class _ByteFallbackTokenizer:
+    """Zero-dependency deterministic UTF-8 byte tokenizer used when a synthetic model folder has no tokenizer.json."""
+
+    def __init__(self, vocab_size: int = 1024):
+        self.vocab_size = max(260, int(vocab_size))
+
+    def encode(self, text: str) -> list[int]:
+        return [min(self.vocab_size - 1, b + 4) for b in text.encode("utf-8")]
+
+    def decode(self, ids: list[int]) -> str:
+        raw = bytes(max(0, min(255, i - 4)) for i in ids if i >= 4)
+        return raw.decode("utf-8", errors="replace")
+
+
+def _read_raw_records(path: Path) -> list[dict[str, Any]]:
+    if path.is_dir():
+        # Support split folder or Markdown/text document folder (Unsloth Data Recipe style!)
+        for candidate in ("train.jsonl", "train.json", "train.csv"):
+            if (path / candidate).is_file():
+                return _read_raw_records(path / candidate)
+        docs: list[dict[str, Any]] = []
+        for doc in sorted(path.glob("*")):
+            if doc.suffix.lower() in (".txt", ".md"):
+                content = doc.read_text(encoding="utf-8", errors="replace").strip()
+                if content:
+                    docs.append({"prompt": f"Document: {doc.stem}\n\n", "completion": content, "source_id": doc.stem})
+        if docs:
+            return docs
+        raise ValueError(f"No recognized dataset files in directory {path}")
+
+    suf = path.suffix.lower()
+    text = path.read_text(encoding="utf-8")
+    if suf == ".jsonl":
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    if suf == ".json":
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            return parsed
+        if isinstance(parsed, dict) and "data" in parsed and isinstance(parsed["data"], list):
+            return parsed["data"]
+        raise ValueError(f"JSON dataset {path} must contain a list of records")
+    if suf == ".csv":
+        with path.open("r", encoding="utf-8", newline="") as f:
+            return list(csv.DictReader(f))
+    if suf in (".txt", ".md"):
+        paragraphs = [blk.strip() for blk in text.split("\n\n") if blk.strip()]
+        return [{"prompt": "", "completion": p, "source_id": f"chunk_{i}"} for i, p in enumerate(paragraphs)]
+    raise ValueError(f"Unsupported dataset extension {suf!r} for {path}")
+
+
+def _normalize_chat_messages(messages: list[dict[str, Any]]) -> tuple[str, str]:
+    """Render chat messages into (context_prefix, final_supervised_assistant_turn) preserving <think>."""
+    role_map = {"human": "user", "gpt": "assistant", "bot": "assistant"}
+    norm: list[tuple[str, str]] = []
+    for m in messages:
+        role = str(m.get("role", m.get("from", "user"))).strip().lower()
+        role = role_map.get(role, role)
+        reasoning = str(m.get("reasoning_content", "") or "").strip()
+        content = str(m.get("content", m.get("value", "")) or "")
+        if reasoning and "<think>" not in content:
+            body = f"<think>\n{reasoning}\n</think>\n{content}"
+        else:
+            body = content
+        norm.append((role, body))
+
+    if not norm or norm[-1][0] != "assistant":
+        raise ValueError("Chat record must end with an assistant message to supervise")
+
+    ctx_parts: list[str] = []
+    for role, body in norm[:-1]:
+        ctx_parts.append(f"<|{role}|>\n{body}\n")
+    ctx_parts.append("<|assistant|>\n")
+    return "".join(ctx_parts), norm[-1][1]
+
+
+def _extract_sft_pair(rec: dict[str, Any]) -> tuple[str, str, str]:
+    """Return `(prompt_text, response_text, group_key)` from any supported SFT schema."""
+    group = str(rec.get("source_id") or rec.get("group_id") or rec.get("document_id") or "")
+    if "messages" in rec and isinstance(rec["messages"], list):
+        p, r = _normalize_chat_messages(rec["messages"])
+        return p, r, group or hashlib.sha1(p.encode()).hexdigest()[:12]
+    if "conversations" in rec and isinstance(rec["conversations"], list):
+        p, r = _normalize_chat_messages(rec["conversations"])
+        return p, r, group or hashlib.sha1(p.encode()).hexdigest()[:12]
+    if "instruction" in rec and "output" in rec:
+        inst = str(rec["instruction"]).strip()
+        inp = str(rec.get("input", "") or "").strip()
+        prompt = f"### Instruction:\n{inst}\n\n### Input:\n{inp}\n\n### Response:\n" if inp else f"### Instruction:\n{inst}\n\n### Response:\n"
+        return prompt, str(rec["output"]), group or hashlib.sha1(inst.encode()).hexdigest()[:12]
+    for pk, rk in (("prompt", "completion"), ("question", "answer"), ("input", "output"), ("text", "")):
+        if pk in rec and (not rk or rk in rec):
+            p = "" if not rk else str(rec[pk])
+            r = str(rec[pk]) if not rk else str(rec[rk])
+            if p and not p.endswith(("\n", " ")):
+                p = p + "\n"
+            return p, r, group or hashlib.sha1((p or r[:64]).encode()).hexdigest()[:12]
+    raise ValueError(f"Unrecognized SFT record keys: {sorted(rec.keys())}")
+
+
+def _tokenize_pair(
+    tokenizer: SimpleTokenizerAdapter,
+    prompt: str,
+    response: str,
+    *,
+    example_id: str,
+    group_id: str,
+    max_seq_len: int,
+    pair_id: str | None = None,
+    is_chosen: bool = True,
+) -> TokenizedExample | None:
+    p_ids = tokenizer.encode(prompt) if prompt else []
+    r_ids = tokenizer.encode(response)
+    if not r_ids:
+        return None
+    if tokenizer.bos_token_id is not None and (not p_ids or p_ids[0] != tokenizer.bos_token_id):
+        p_ids = [tokenizer.bos_token_id] + p_ids
+    if r_ids[-1] != tokenizer.eos_token_id:
+        r_ids = r_ids + [tokenizer.eos_token_id]
+
+    full_ids = p_ids + r_ids
+    if len(full_ids) > max_seq_len or len(full_ids) < 2:
+        # Mirror mlx-stq-trainer / Looped-Qwen v3 rule: drop over-long examples rather than corrupting mid-answer
+        return None
+
+    labels = [IGNORE_INDEX] * len(p_ids) + list(r_ids)
+    # Require at least 1 supervised target after causal shift (labels[1:])
+    if all(y == IGNORE_INDEX for y in labels[1:]):
+        labels[0] = IGNORE_INDEX
+        if len(labels) > 1:
+            labels[-1] = full_ids[-1]
+
+    ckey = token_row_key(full_ids)
+    return TokenizedExample(
+        example_id=example_id,
+        cache_key=ckey,
+        group_id=group_id,
+        input_ids=full_ids,
+        labels=labels,
+        prompt_text=prompt,
+        response_text=response,
+        pair_id=pair_id,
+        is_chosen=is_chosen,
+    )
+
+
+@dataclass
+class PreparedDataset:
+    train: list[TokenizedExample]
+    val: list[TokenizedExample]
+    dropped_overlong: int
+    objective: str
+
+    def summary(self) -> dict[str, Any]:
+        all_ex = self.train + self.val
+        max_tok = max((e.seq_len for e in all_ex), default=0)
+        total_tok = sum(e.seq_len for e in all_ex)
+        sup_tok = sum(e.supervised_tokens for e in all_ex)
+        previews = [
+            {
+                "split": "train" if i < len(self.train) else "val",
+                "example_id": ex.example_id,
+                "total_tokens": ex.seq_len,
+                "supervised_tokens": ex.supervised_tokens,
+                "context_preview": ex.prompt_text[:400],
+                "supervised_preview": ex.response_text[:400],
+                "is_chosen": ex.is_chosen,
+            }
+            for i, ex in enumerate((self.train[:3] + self.val[:1]))
+        ]
+        return {
+            "objective": self.objective,
+            "train_count": len(self.train),
+            "val_count": len(self.val),
+            "total_tokens": total_tok,
+            "supervised_tokens": sup_tok,
+            "max_observed_tokens": max_tok,
+            "dropped_overlong": self.dropped_overlong,
+            "previews": previews,
+        }
+
+
+def prepare_dataset(
+    data_path: str | Path,
+    tokenizer: SimpleTokenizerAdapter,
+    *,
+    val_data_path: str | Path | None = None,
+    objective: str = "sft",
+    max_seq_len: int = 4096,
+    val_fraction: float = 0.15,
+    seed: int = 42,
+) -> PreparedDataset:
+    """Load, normalize, tokenize, and group-split SFT / Looped-SFT / DPO datasets."""
+    raw_train = _read_raw_records(Path(data_path).expanduser())
+    raw_val = _read_raw_records(Path(val_data_path).expanduser()) if val_data_path else None
+
+    def build_examples(records: list[dict[str, Any]], prefix: str) -> tuple[list[TokenizedExample], int]:
+        out: list[TokenizedExample] = []
+        dropped = 0
+        for idx, rec in enumerate(records):
+            if objective == "dpo":
+                if "chosen" not in rec or "rejected" not in rec:
+                    raise ValueError(f"DPO objective requires 'chosen' and 'rejected' fields in row {idx}")
+                prompt = str(rec.get("prompt", "") or "")
+                if isinstance(rec["chosen"], list):
+                    p_c, r_c = _normalize_chat_messages(rec["chosen"])
+                    _, r_r = _normalize_chat_messages(rec["rejected"])
+                    prompt = p_c
+                else:
+                    if prompt and not prompt.endswith(("\n", " ")):
+                        prompt += "\n"
+                    r_c = str(rec["chosen"])
+                    r_r = str(rec["rejected"])
+                gid = str(rec.get("group_id") or hashlib.sha1(prompt.encode()).hexdigest()[:12])
+                pid = f"{prefix}_pair_{idx}"
+                ex_c = _tokenize_pair(
+                    tokenizer,
+                    prompt,
+                    r_c,
+                    example_id=f"{pid}_chosen",
+                    group_id=gid,
+                    max_seq_len=max_seq_len,
+                    pair_id=pid,
+                    is_chosen=True,
+                )
+                ex_r = _tokenize_pair(
+                    tokenizer,
+                    prompt,
+                    r_r,
+                    example_id=f"{pid}_rejected",
+                    group_id=gid,
+                    max_seq_len=max_seq_len,
+                    pair_id=pid,
+                    is_chosen=False,
+                )
+                if ex_c is None or ex_r is None:
+                    dropped += 1
+                else:
+                    out.extend([ex_c, ex_r])
+            else:
+                prompt, resp, gid = _extract_sft_pair(rec)
+                ex = _tokenize_pair(
+                    tokenizer,
+                    prompt,
+                    resp,
+                    example_id=f"{prefix}_{idx}",
+                    group_id=gid,
+                    max_seq_len=max_seq_len,
+                )
+                if ex is None:
+                    dropped += 1
+                else:
+                    out.append(ex)
+        return out, dropped
+
+    examples, dropped = build_examples(raw_train, "row")
+    if not examples:
+        raise ValueError(f"No valid examples remained within max_seq_len={max_seq_len} from {data_path}")
+
+    if raw_val is not None:
+        val_examples, val_dropped = build_examples(raw_val, "val")
+        return PreparedDataset(
+            train=examples,
+            val=val_examples,
+            dropped_overlong=dropped + val_dropped,
+            objective=objective,
+        )
+
+    # Deterministic group-preserving split (keeps identical prompts & DPO pairs together)
+    groups: dict[str, list[TokenizedExample]] = {}
+    for ex in examples:
+        groups.setdefault(ex.group_id, []).append(ex)
+
+    if len(groups) < 3:
+        # Tiny fitting / demo dataset: keep all in train and evaluate on train/demo subset
+        return PreparedDataset(train=examples, val=list(examples[: min(2, len(examples))]), dropped_overlong=dropped, objective=objective)
+
+    sorted_gids = sorted(
+        groups.keys(),
+        key=lambda g: hashlib.sha256(f"{seed}:{g}".encode()).hexdigest(),
+    )
+    n_val_groups = max(1, int(round(len(sorted_gids) * val_fraction)))
+    val_gids = set(sorted_gids[:n_val_groups])
+
+    train_split = [ex for g, items in groups.items() if g not in val_gids for ex in items]
+    val_split = [ex for g, items in groups.items() if g in val_gids for ex in items]
+    return PreparedDataset(
+        train=train_split,
+        val=val_split,
+        dropped_overlong=dropped,
+        objective=objective,
+    )

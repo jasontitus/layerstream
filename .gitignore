@@ -1,0 +1,21 @@
+# Virtual environments & packaging
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+
+# LayerStream runtime artifacts, caches, and model weights
+runs/
+caches/
+models/
+artifacts/
+*.lscache
+*.pack
+*.safetensors
+*.sqlite
+*.db
+.DS_Store

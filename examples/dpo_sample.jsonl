@@ -1,0 +1,2 @@
+{"prompt": "Write a safe integer division helper in Python.", "chosen": "```python\ndef safe_div(a: int, b: int) -> float | None:\n    return None if b == 0 else a / b\n```", "rejected": "def div(a, b): return a / b"}
+{"prompt": "Give the capital of Japan concisely.", "chosen": "Tokyo", "rejected": "I think it might be Osaka or Kyoto or maybe Tokyo depending on era."}

@@ -1,0 +1,215 @@
+"""Tests for DeepSeek-V4.1 / Qwen3.8-Next / Qwen4-35B hardware fit plans and cross-repo optimizations."""
+
+from __future__ import annotations
+
+import json
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from layerstream.config import RunConfig
+from layerstream.data import TokenizedExample
+from layerstream.evaluator import build_engine_launch_commands
+from layerstream.hardware import HardwareProfile, plan_training_fit
+from layerstream.optimizations import (
+    StepRNGStreams,
+    TokenBudgetScheduler,
+    audit_training_configuration,
+    extract_code_from_completion,
+    fuse_lora_pair_at_bind,
+    grade_python_stdin_cases,
+    lora_addmm,
+    mcnemar_paired_stats,
+    torch_chunked_seq_nll_and_topk,
+    torch_detached_chunked_head_backward,
+    values_strict_equal,
+)
+
+
+def _mock_mac_hw(ram_gb: float) -> HardwareProfile:
+    return HardwareProfile(
+        os_name="darwin",
+        arch="arm64",
+        accelerator="metal",
+        device_name="Apple M5 Max",
+        unified_memory=True,
+        accelerator_total_gb=ram_gb,
+        accelerator_free_gb=ram_gb * 0.85,
+        host_ram_total_gb=ram_gb,
+        host_ram_usable_gb=ram_gb * 0.85,
+        cgroup_limit_gb=None,
+        disk_free_gb=500.0,
+    )
+
+
+def test_deepseek_v41_and_qwen_fit_on_64gb_and_128gb() -> None:
+    # 1. DeepSeek-V4.1-Flash-1017 (552B MoE) on a 64 GB Mac!
+    plan_64 = plan_training_fit(
+        "deepseek-v4.1-1017",
+        hardware=_mock_mac_hw(64.0),
+        quant_mode="auto",
+        cache_dtype="fp8",
+        purge_prefix_shards=True,
+    )
+    assert plan_64.fits_in_memory is True
+    assert plan_64.training_peak_gb <= plan_64.usable_compute_gb + 0.25
+    assert plan_64.precache_peak_gb <= 15.0
+    assert plan_64.boundary_layer >= 20  # Respects shared compressed-KV boundary 20
+    assert plan_64.purged_prefix_shards_gb > 50.0
+
+    # 2. DeepSeek-V4.1 STQ-1.75bpw Looped-Depth on a 128 GB Mac!
+    plan_128 = plan_training_fit(
+        "deepseek-v4.1-stq-1.75bpw",
+        hardware=_mock_mac_hw(128.0),
+        objective="looped_sft",
+        cache_dtype="fp8",
+    )
+    assert plan_128.fits_in_memory is True
+    assert plan_128.boundary_layer == 20
+    assert plan_128.freeze_readout_layers == 2
+
+    # 3. Qwen4-35B-A3B & Qwen3.8-Flash-Next (180B) fit cleanly on 64 GB
+    q4_plan = plan_training_fit("qwen4-35b-a3b", hardware=_mock_mac_hw(64.0), objective="looped_sft")
+    assert q4_plan.fits_in_memory is True
+    qn_plan = plan_training_fit("qwen3.8-flash-next", hardware=_mock_mac_hw(64.0), quant_mode="gsq_rco")
+    assert qn_plan.fits_in_memory is True
+
+
+def test_seed_zero_decoupled_rng_and_scheduler() -> None:
+    # Verify seed=0 batch draws and dropout draws are NOT equal (fixing REVIEW §7.1 bug!)
+    streams = StepRNGStreams(0)
+    matches = sum(
+        1 for step in range(1, 200) if streams.batch_rng(step).random() == streams.dropout_rng(step).random()
+    )
+    assert matches == 0
+
+    sup = [
+        [
+            TokenizedExample(
+                example_id=f"s{i}",
+                cache_key=f"k{i}",
+                group_id=f"g{i}",
+                input_ids=[1] * (600 if i < 4 else 1600),
+                labels=[-100, 2] * (300 if i < 4 else 800),
+                prompt_text="p",
+                response_text="r",
+            )
+        ]
+        for i in range(6)
+    ]
+    ret = [[sup[0][0]]]
+    sched = TokenBudgetScheduler(
+        sup,
+        ret,
+        seed=0,
+        ret_frac=0.3,
+        pass_tokens=1000,
+        long_row_tokens=1200,
+        long_row_max_passes=2,
+    )
+    seen_sup: set[str] = set()
+    for step in range(1, 25):
+        mbs, depth = sched.next_step_microbatches(step, 2, max_train_passes=3, t2_prob=0.0)
+        for mb in mbs:
+            if any(ex.seq_len > 1200 for ex in mb):
+                assert depth <= 2
+            for ex in mb:
+                seen_sup.add(ex.example_id)
+    # Every single supervised row was visited without retention cursor starvation!
+    assert len(seen_sup) == 6
+
+
+def test_detached_chunked_head_exact_grad_and_fused_bf16_lora() -> None:
+    torch.manual_seed(0)
+    B, S, D, V = 1, 40, 32, 96
+    norm = nn.LayerNorm(D)
+    head = nn.Linear(D, V, bias=False)
+    for p in list(norm.parameters()) + list(head.parameters()):
+        p.requires_grad_(False)
+
+    # First 20 tokens pure prompt (-100), last 20 supervised
+    labels = torch.tensor([[-100] * 21 + list(range(5, 25))], dtype=torch.long)
+
+    h_ref = torch.randn((B, S + 1, D), requires_grad=True)
+    logits_ref = head(norm(h_ref[:, :-1])).float()
+    loss_ref = F.cross_entropy(logits_ref.reshape(-1, V), labels[:, 1:].reshape(-1), ignore_index=-100)
+    loss_ref.backward()
+
+    h_opt = h_ref.detach().clone().requires_grad_(True)
+    L_d1, tk_v, tk_i, _ = torch_chunked_seq_nll_and_topk(
+        (h_opt[:, :-1].detach() + 0.1), labels[:, 1:], head, norm, chunk_size=16, topk=16
+    )
+    stats = torch_detached_chunked_head_backward(
+        h_opt,
+        labels,
+        head,
+        norm,
+        chunk_size=16,
+        L_d1=L_d1,
+        tk_vals_d1=tk_v,
+        tk_idx_d1=tk_i,
+        kl_weight=0.0,
+        prog_margin_w=0.0,
+    )
+    assert abs(stats["ce_loss"] - float(loss_ref.item())) < 1e-5
+    assert torch.allclose(h_opt.grad, h_ref.grad, atol=1e-5)
+
+    # Fused BF16 lora_addmm & dual-projection concatenation parity
+    x = torch.randn((2, 8, 32), dtype=torch.float32)
+    base1 = torch.randn((2, 8, 16), dtype=torch.float32)
+    base2 = torch.randn((2, 8, 24), dtype=torch.float32)
+    a1, b1 = torch.randn((4, 32)), torch.randn((16, 4))
+    a2, b2 = torch.randn((4, 32)), torch.randn((24, 4))
+    scale = 2.0
+    a_cat, b_blk = fuse_lora_pair_at_bind(a1, b1, a2, b2, scale, "cpu", torch.float32)
+    fused_out = lora_addmm(torch.cat([base1, base2], dim=-1), x, a_cat, b_blk)
+    ref1 = base1 + F.linear(F.linear(x, a1), b1) * scale
+    ref2 = base2 + F.linear(F.linear(x, a2), b2) * scale
+    assert torch.allclose(fused_out, torch.cat([ref1, ref2], dim=-1), atol=1e-5)
+
+
+def test_preflight_auditor_launch_json_and_hardened_grader() -> None:
+    audit = audit_training_configuration(
+        num_layers=40,
+        boundary_layer=20,
+        objective="looped_sft",
+        lora_rank=16,
+        freeze_readout_layers=0,
+        loop_core_span="24-35",
+        steps=60,
+        learning_rate=1e-5,
+        gate_lr_mult=1.0,
+        warmup_ratio=0.2,
+        freeze_lora_steps=20,
+        stem_ram_cache_gb=180.0,
+        unified_memory=True,
+        total_ram_gb=512.0,
+    )
+    # Must clamp >96 GB StemHostCache on macOS UMA and warn on tiny gate LR & readout guard
+    assert audit.safe_stem_ram_cache_gb <= 96.0
+    assert len(audit.warnings) >= 2
+
+    cfg = RunConfig(model="deepseek-ai/DeepSeek-V4.1-Flash-1017", data="d.jsonl", output_dir="runs/x", objective="looped_sft")
+    cmds = build_engine_launch_commands(cfg, {"peft_dir": "/p", "mlx_adapter_dir": "/m", "sushi_adapter_dir": "/s"}, tp_size=4)
+    assert "unset PYTORCH_CUDA_ALLOC_CONF" in cmds["vllm"]
+    assert "FULL_DECODE_ONLY" in cmds["vllm"]
+    # Extract the single-quoted JSON passed to --compilation-config and verify valid JSON!
+    json_str = cmds["vllm"].split("--compilation-config '")[1].split("'")[0]
+    parsed_cc = json.loads(json_str)
+    assert parsed_cc == {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}
+
+    # Code fence extraction (`python3`, `PY`, skipping `<think>`) + strict bool/int + offline grading
+    reply = "<think>Let's solve</think>\n```PYTHON3\nimport sys\nn = int(sys.stdin.read().strip())\nprint(n * 2)\n```"
+    assert "n * 2" in extract_code_from_completion(reply)
+    assert values_strict_equal(True, 1) is False
+    assert values_strict_equal(1, 1) is True
+
+    g_ok = grade_python_stdin_cases(reply, [("21\n", "42\n")], finish_reason="stop")
+    assert g_ok["passed"] is True
+    g_cap = grade_python_stdin_cases(reply, [("21\n", "42\n")], finish_reason="length")
+    assert g_cap["passed"] is False and "non_stop_finish" in g_cap["reason"]
+
+    stats = mcnemar_paired_stats([False, False, False, False, True], [True, True, True, True, True])
+    assert stats["wins"] == 4 and stats["losses"] == 0
+    assert stats["mcnemar_exact_p"] == 0.125
