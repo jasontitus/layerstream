@@ -45,12 +45,218 @@ from ..quant_cache import LayerPingPongBuffer, PackedBoundaryCache
 from ..quants import (
     TensorSensitivitySpec,
     classify_tensor_sensitivity,
-    dequantize_gsq_tensor,
-    quantize_gsq_tensor,
     solve_rco_bit_allocation,
 )
-from ..shards import SafetensorsShardStreamer
+from ..shards import SafetensorsShardStreamer, bf16_u16_to_f32
 from .base import StreamingBackend
+
+
+def _pack_lowbit_weight_gpu(
+    w_f32: torch.Tensor,
+    bits: int,
+    group_size: int,
+    target_device: torch.device,
+    scale_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+    """Bit-pack a 2D `[out, in]` weight matrix into `{2, 4, 8}`-bit `uint8` storage on `target_device`."""
+    eff_bits = 2 if bits <= 2 else (4 if bits <= 4 else 8)
+    flat = w_f32.reshape(-1)
+    pad = (-flat.numel()) % group_size
+    if pad:
+        flat = F.pad(flat, (0, pad))
+    groups = flat.reshape(-1, group_size)
+    g_min = groups.amin(dim=1, keepdim=True)
+    g_max = groups.amax(dim=1, keepdim=True)
+    levels = float((1 << eff_bits) - 1)
+    scales = torch.clamp((g_max - g_min) / levels, min=1e-8)
+    q = torch.clamp(torch.round((groups - g_min) / scales), 0, int(levels)).to(torch.uint8)
+
+    if eff_bits == 2:
+        packed = (q[:, 0::4] & 0x03) | ((q[:, 1::4] & 0x03) << 2) | ((q[:, 2::4] & 0x03) << 4) | ((q[:, 3::4] & 0x03) << 6)
+    elif eff_bits == 4:
+        packed = (q[:, 0::2] & 0x0F) | ((q[:, 1::2] & 0x0F) << 4)
+    else:
+        packed = q
+
+    return (
+        packed.contiguous().to(target_device),
+        scales.squeeze(1).to(device=target_device, dtype=scale_dtype).contiguous(),
+        g_min.squeeze(1).to(device=target_device, dtype=scale_dtype).contiguous(),
+        eff_bits,
+    )
+
+
+def _unpack_lowbit_weight_gpu(
+    q_packed: torch.Tensor,
+    scales: torch.Tensor,
+    zeros: torch.Tensor,
+    eff_bits: int,
+    group_size: int,
+    out_features: int,
+    in_features: int,
+    compute_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Transiently unpack `{2, 4, 8}`-bit `uint8` weight blocks on-device without retaining in autograd."""
+    num_groups = q_packed.shape[0]
+    if eff_bits == 2:
+        q = torch.empty((num_groups, group_size), dtype=compute_dtype, device=q_packed.device)
+        q[:, 0::4] = (q_packed & 0x03).to(compute_dtype)
+        q[:, 1::4] = ((q_packed >> 2) & 0x03).to(compute_dtype)
+        q[:, 2::4] = ((q_packed >> 4) & 0x03).to(compute_dtype)
+        q[:, 3::4] = ((q_packed >> 6) & 0x03).to(compute_dtype)
+    elif eff_bits == 4:
+        q = torch.empty((num_groups, group_size), dtype=compute_dtype, device=q_packed.device)
+        q[:, 0::2] = (q_packed & 0x0F).to(compute_dtype)
+        q[:, 1::2] = ((q_packed >> 4) & 0x0F).to(compute_dtype)
+    else:
+        q = q_packed.to(compute_dtype)
+
+    w = (zeros.to(compute_dtype).unsqueeze(1) + scales.to(compute_dtype).unsqueeze(1) * q).reshape(-1)
+    return w[: out_features * in_features].reshape(out_features, in_features)
+
+
+class _PackedQuantLinearFn(torch.autograd.Function):
+    """Autograd Function saving ONLY bit-packed `uint8` weights (`0` unpacked 16-bit weight retention!)."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        x: torch.Tensor,
+        q_packed: torch.Tensor,
+        scales: torch.Tensor,
+        zeros: torch.Tensor,
+        bias: torch.Tensor | None,
+        eff_bits: int,
+        group_size: int,
+        out_features: int,
+        in_features: int,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(q_packed, scales, zeros)
+        ctx.eff_bits = eff_bits
+        ctx.group_size = group_size
+        ctx.out_features = out_features
+        ctx.in_features = in_features
+        w = _unpack_lowbit_weight_gpu(
+            q_packed, scales, zeros, eff_bits, group_size, out_features, in_features, x.dtype
+        )
+        return F.linear(x, w, bias)
+
+    @staticmethod
+    def backward(ctx: Any, grad_output: torch.Tensor) -> tuple[Any, ...]:
+        q_packed, scales, zeros = ctx.saved_tensors
+        w = _unpack_lowbit_weight_gpu(
+            q_packed,
+            scales,
+            zeros,
+            ctx.eff_bits,
+            ctx.group_size,
+            ctx.out_features,
+            ctx.in_features,
+            grad_output.dtype,
+        )
+        grad_x = grad_output.matmul(w)
+        return grad_x, None, None, None, None, None, None, None, None
+
+
+class TorchPackedQuantLinear(nn.Module):
+    """True bit-packed `{2, 4, 8}`-bit frozen linear module (`3.2x-5.3x` lower GPU VRAM than BF16)."""
+
+    def __init__(
+        self,
+        w_f32: torch.Tensor,
+        bias: torch.Tensor | None,
+        *,
+        bits: int,
+        group_size: int = 32,
+        target_device: torch.device,
+        compute_dtype: torch.dtype,
+    ):
+        super().__init__()
+        self.out_features, self.in_features = int(w_f32.shape[0]), int(w_f32.shape[1])
+        self.group_size = int(group_size)
+        scale_dt = torch.bfloat16 if compute_dtype == torch.bfloat16 else torch.float32
+        q_p, sc, zr, eff_b = _pack_lowbit_weight_gpu(w_f32, bits, group_size, target_device, scale_dt)
+        self.eff_bits = eff_b
+        self.register_buffer("q_packed", q_p)
+        self.register_buffer("scales", sc)
+        self.register_buffer("zeros", zr)
+        if bias is not None:
+            self.register_buffer("bias", bias.to(device=target_device, dtype=compute_dtype))
+        else:
+            self.bias = None
+
+    @property
+    def device(self) -> torch.device:
+        return self.q_packed.device
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return _PackedQuantLinearFn.apply(
+            x,
+            self.q_packed,
+            self.scales,
+            self.zeros,
+            self.bias,
+            self.eff_bits,
+            self.group_size,
+            self.out_features,
+            self.in_features,
+        )
+
+
+class _StreamedLayerAutogradFn(torch.autograd.Function):
+    """True $O(1)$-VRAM Two-Tier Layer Streamer: runs forward under `no_grad` + immediate `meta` eviction,
+    and recomputes + backpropagates + evicts to `meta` one layer at a time during `.backward()`.
+    """
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        h: torch.Tensor,
+        backend: Any,
+        lidx: int,
+        *trainable_params: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.backend = backend
+        ctx.lidx = lidx
+        ctx.num_params = len(trainable_params)
+        ctx.save_for_backward(h.detach(), *trainable_params)
+        layer = backend._layers_list()[lidx]
+        with torch.no_grad():
+            backend._materialize_unpinned_layer(lidx)
+            try:
+                out = backend._run_decoder_layer(layer, h.detach(), use_grad_ckpt=False)
+            finally:
+                backend._evict_unpinned_layer(lidx)
+        return out
+
+    @staticmethod
+    def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
+        saved = ctx.saved_tensors
+        h_saved = saved[0]
+        params = saved[1:]
+        backend = ctx.backend
+        lidx = ctx.lidx
+        layer = backend._layers_list()[lidx]
+
+        backend._materialize_unpinned_layer(lidx)
+        try:
+            with torch.enable_grad():
+                h_req = h_saved.detach().requires_grad_(True)
+                out = backend._run_decoder_layer(layer, h_req, use_grad_ckpt=False)
+                inputs_for_grad = [h_req] + [p for p in params if p.requires_grad]
+                grads = torch.autograd.grad(
+                    out,
+                    inputs_for_grad,
+                    grad_outputs=grad_out,
+                    allow_unused=True,
+                )
+        finally:
+            backend._evict_unpinned_layer(lidx)
+
+        grad_h = grads[0]
+        param_grads_iter = iter(grads[1:])
+        param_grads = [next(param_grads_iter) if p.requires_grad else None for p in params]
+        return (grad_h, None, None, *param_grads)
 
 
 class TorchLoRALinear(nn.Module):
@@ -80,7 +286,12 @@ class TorchLoRALinear(nn.Module):
         self.adapter_enabled = True
         self._eval_cache: tuple[torch.Tensor, torch.Tensor] | None = None
 
-        dev = next(base_linear.parameters()).device
+        dev = getattr(base_linear, "device", None)
+        if dev is None:
+            first_t = next(base_linear.parameters(), None)
+            if first_t is None:
+                first_t = next(base_linear.buffers(), None)
+            dev = first_t.device if first_t is not None else torch.device("cpu")
         gen = torch.Generator(device="cpu").manual_seed(int(seed))
         bound = 1.0 / math.sqrt(in_features)
         a_init = (torch.rand((self.rank, in_features), generator=gen, dtype=torch.float32) * 2.0 - 1.0) * bound
@@ -162,11 +373,12 @@ class TorchWorkspaceEntry(nn.Module):
             # Used for `state_gain = nll_anchor_only - nll_T` (`A2` under delta_rms_match: gates forced to 0)
             return anchor
 
+        orig_shape = anchor.shape
         p_slot = min(self.max_slots - 1, max(0, int(pass_idx) - 1))
         rem_slot = min(self.max_slots - 1, max(0, int(total_passes) - 1 - int(pass_idx)))
 
-        a = anchor.float()
-        s = prev_state.float()
+        a = anchor.reshape(orig_shape[0], orig_shape[1], -1).float()
+        s = prev_state.reshape(orig_shape[0], orig_shape[1], -1).float()
         a_rms = torch.sqrt(torch.mean(a * a, dim=-1, keepdim=True) + 1e-6)
         s_rms = torch.sqrt(torch.mean(s * s, dim=-1, keepdim=True) + 1e-6)
         s_matched = s * (a_rms / s_rms)
@@ -186,7 +398,7 @@ class TorchWorkspaceEntry(nn.Module):
             gs_eff = gs_eff * (1.0 - cm) + cm
 
         out = a + gs_eff * (s_matched - a) + gm_eff * delta
-        return out.to(anchor.dtype)
+        return out.to(anchor.dtype).reshape(orig_shape)
 
 
 def _select_torch_device() -> tuple[torch.device, torch.dtype]:
@@ -237,19 +449,34 @@ class TorchStreamingBackend(StreamingBackend):
         if hasattr(hf_cfg, "_attn_implementation"):
             hf_cfg._attn_implementation = "sdpa"
         hf_cfg.use_cache = False
+        self.hf_cfg = hf_cfg
+        self.text_cfg = getattr(hf_cfg, "text_config", hf_cfg)
 
         with init_empty_weights():
-            self.causal_lm = AutoModelForCausalLM.from_config(hf_cfg)
+            try:
+                self.causal_lm = AutoModelForCausalLM.from_config(hf_cfg)
+            except ValueError:
+                # Fallback to eager attention for architectures with custom sparse/compressed attention (`DeepseekV4`, etc.)
+                hf_cfg._attn_implementation = "eager"
+                if hasattr(self.text_cfg, "_attn_implementation"):
+                    self.text_cfg._attn_implementation = "eager"
+                self.causal_lm = AutoModelForCausalLM.from_config(hf_cfg)
 
         self.backbone = getattr(self.causal_lm, "model", getattr(self.causal_lm, "transformer", self.causal_lm))
+        self._rotary_takes_layer_type = False
         if hasattr(self.backbone, "rotary_emb"):
             rot_cls = type(self.backbone.rotary_emb)
-            text_cfg = getattr(hf_cfg, "text_config", hf_cfg)
             try:
-                self.rotary_emb = rot_cls(config=text_cfg, device=self.device)
+                self.rotary_emb = rot_cls(config=self.text_cfg, device=self.device)
             except TypeError:
-                self.rotary_emb = rot_cls(text_cfg).to(self.device)
+                self.rotary_emb = rot_cls(self.text_cfg).to(self.device)
             self.backbone.rotary_emb = self.rotary_emb
+            rot_sig = inspect.signature(self.rotary_emb.forward).parameters
+            self._rotary_takes_layer_type = "layer_type" in rot_sig
+
+        self._hc_mult = int(getattr(self.text_cfg, "hc_mult", 1) or 1)
+        self._hc_count = int(getattr(self.text_cfg, "hc_count", 1) or 1)
+        self._ple_layer_ids: set[int] = set(getattr(self.text_cfg, "ple_layer_ids", []) or [])
 
         layers = self._layers_list()
         if layers:
@@ -268,46 +495,140 @@ class TorchStreamingBackend(StreamingBackend):
         return self.causal_lm.get_input_embeddings()
 
     def _norm_module(self) -> nn.Module:
+        # Support DeepSeek-V4 (`hc_head` + `norm`), Qwen4-MoE (`hyper_connection_mixer`), and standard `norm`
+        if hasattr(self.backbone, "hc_head") and hasattr(self.backbone, "norm"):
+            if not hasattr(self, "_combined_hc_norm"):
+                class _CombinedHCNorm(nn.Module):
+                    def __init__(self, hc_head: nn.Module, norm: nn.Module):
+                        super().__init__()
+                        self.hc_head = hc_head
+                        self.norm = norm
+
+                    def forward(self, x: torch.Tensor) -> torch.Tensor:
+                        return self.norm(self.hc_head(x))
+
+                self._combined_hc_norm = _CombinedHCNorm(self.backbone.hc_head, self.backbone.norm)
+            return self._combined_hc_norm
+        if hasattr(self.backbone, "hyper_connection_mixer"):
+            return getattr(self.backbone, "hyper_connection_mixer")
         for attr in ("norm", "final_layernorm", "ln_f"):
             if hasattr(self.backbone, attr):
                 return getattr(self.backbone, attr)
         raise AttributeError(f"Could not locate final norm on {type(self.backbone)}")
 
+    def _u16_to_torch_f32(self, u16: np.ndarray) -> torch.Tensor:
+        return torch.from_numpy(bf16_u16_to_f32(u16))
+
     def _materialize_submodule_from_tensors(
         self,
         module: nn.Module,
         prefix_candidates: list[str],
-        loaded_f32: dict[str, np.ndarray],
+        loaded_tensors: dict[str, np.ndarray],
         *,
         target_device: torch.device,
         rco_bits_for_key: dict[str, int] | None = None,
     ) -> None:
         from accelerate.utils import set_module_tensor_to_device
 
-        for rel_name, _ in list(module.named_parameters(recurse=True)):
+        # First replace eligible frozen `nn.Linear` submodules with true bit-packed `TorchPackedQuantLinear`!
+        if rco_bits_for_key and target_device.type != "meta":
+            packed_replacements: list[tuple[nn.Module, str, TorchPackedQuantLinear]] = []
+            for sub_name, sub_mod in list(module.named_modules()):
+                # Only pack plain 2D `nn.Linear` (not custom subclasses like `DeepseekV4GroupedLinear` with 3D bmm)
+                if type(sub_mod) is not nn.Linear:
+                    continue
+                w_rel = f"{sub_name}.weight" if sub_name else "weight"
+                b_rel = f"{sub_name}.bias" if sub_name else "bias"
+                w_arr = None
+                w_full = None
+                b_arr = None
+                for pref in prefix_candidates:
+                    cand_w = f"{pref}.{w_rel}" if pref else w_rel
+                    if cand_w in loaded_tensors:
+                        w_arr = loaded_tensors[cand_w]
+                        w_full = cand_w
+                        cand_b = f"{pref}.{b_rel}" if pref else b_rel
+                        b_arr = loaded_tensors.get(cand_b)
+                        break
+                if w_arr is None or w_full not in rco_bits_for_key:
+                    continue
+                bits = int(rco_bits_for_key[w_full])
+                if bits >= 16:
+                    continue
+                w_f32 = self._u16_to_torch_f32(w_arr) if w_arr.dtype == np.uint16 else torch.from_numpy(w_arr.astype(np.float32))
+                b_t = (
+                    (self._u16_to_torch_f32(b_arr) if b_arr.dtype == np.uint16 else torch.from_numpy(b_arr.astype(np.float32)))
+                    if b_arr is not None
+                    else None
+                )
+                q_lin = TorchPackedQuantLinear(
+                    w_f32,
+                    b_t,
+                    bits=bits,
+                    group_size=32,
+                    target_device=target_device,
+                    compute_dtype=self.compute_dtype,
+                )
+                del w_f32
+                if sub_name:
+                    parts = sub_name.split(".")
+                    parent = module
+                    for p in parts[:-1]:
+                        parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
+                    packed_replacements.append((parent, parts[-1], q_lin))
+            for parent, attr, q_lin in packed_replacements:
+                if attr.isdigit():
+                    parent[int(attr)] = q_lin
+                else:
+                    setattr(parent, attr, q_lin)
+
+        for rel_name, old_param in list(module.named_parameters(recurse=True)):
             matched_arr = None
-            matched_full = None
             for pref in prefix_candidates:
                 cand = f"{pref}.{rel_name}" if pref else rel_name
-                if cand in loaded_f32:
-                    matched_arr = loaded_f32[cand]
-                    matched_full = cand
+                if cand in loaded_tensors:
+                    matched_arr = loaded_tensors[cand]
                     break
             if matched_arr is None:
                 raise KeyError(f"Missing checkpoint weight for {rel_name} (tried prefixes {prefix_candidates})")
-            if rco_bits_for_key and matched_full in rco_bits_for_key:
-                bits = rco_bits_for_key[matched_full]
-                if bits < 8:
-                    q_pack = quantize_gsq_tensor(matched_arr, bits=bits, group_size=32, steps=4)
-                    matched_arr = dequantize_gsq_tensor(q_pack, dtype=np.float32)
-
-            t = torch.from_numpy(matched_arr).to(device=target_device, dtype=self.compute_dtype)
-            set_module_tensor_to_device(module, rel_name, target_device, value=t)
+            t_f32 = (
+                self._u16_to_torch_f32(matched_arr)
+                if matched_arr.dtype == np.uint16
+                else torch.from_numpy(matched_arr)
+            )
+            # Explicitly pass `dtype=target_dt` so `accelerate` never upcasts `compute_dtype` back to `meta` float32!
+            target_dt = self.compute_dtype if old_param.is_floating_point() else old_param.dtype
+            t = t_f32.to(device=target_device, dtype=target_dt)
+            set_module_tensor_to_device(module, rel_name, target_device, value=t, dtype=target_dt)
 
         for bname, buf in list(module.named_buffers(recurse=True)):
-            if buf.is_meta:
-                zeros = torch.zeros(buf.shape, dtype=buf.dtype, device=target_device)
-                set_module_tensor_to_device(module, bname, target_device, value=zeros)
+            if bname in ("q_packed", "scales", "zeros") or bname.endswith((".q_packed", ".scales", ".zeros")):
+                continue
+            buf_dt = self.compute_dtype if buf.is_floating_point() else buf.dtype
+            matched_buf = None
+            for pref in prefix_candidates:
+                cand = f"{pref}.{bname}" if pref else bname
+                if cand in loaded_tensors:
+                    matched_buf = loaded_tensors[cand]
+                    break
+            if matched_buf is not None:
+                bt_f32 = (
+                    self._u16_to_torch_f32(matched_buf)
+                    if matched_buf.dtype == np.uint16
+                    else torch.from_numpy(matched_buf)
+                )
+                bt = bt_f32.to(device=target_device, dtype=buf_dt)
+                set_module_tensor_to_device(module, bname, target_device, value=bt, dtype=buf_dt)
+            elif buf.is_meta:
+                zeros = torch.zeros(buf.shape, dtype=buf_dt, device=target_device)
+                set_module_tensor_to_device(module, bname, target_device, value=zeros, dtype=buf_dt)
+            elif buf.device != target_device or buf.dtype != buf_dt:
+                moved = buf.to(device=target_device, dtype=buf_dt)
+                set_module_tensor_to_device(module, bname, target_device, value=moved, dtype=buf_dt)
+
+    def _load_compact_u16_dict(self, keys: list[str]) -> dict[str, np.ndarray]:
+        """Load tensors in compact 2-byte `uint16` BF16 (`2 B/param`, half the RAM of `float32`)."""
+        return dict(self.streamer.iter_tensors_bf16_u16(keys))
 
     def _evict_module_to_meta(self, module: nn.Module) -> None:
         module.to("meta")
@@ -320,20 +641,46 @@ class TorchStreamingBackend(StreamingBackend):
         hidden_states: torch.Tensor,
         *,
         use_grad_ckpt: bool = False,
+        input_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         seq_len = hidden_states.shape[1]
-        pos_ids = torch.arange(seq_len, device=self.device, dtype=torch.long).unsqueeze(0)
-        pos_emb = self.rotary_emb(hidden_states, pos_ids) if self.rotary_emb is not None else None
+        batch_sz = hidden_states.shape[0]
+        pos_ids_2d = torch.arange(seq_len, device=self.device, dtype=torch.long).unsqueeze(0)
+
+        # Handle DeepSeek-V4 dual RoPE (`layer_type="main"|"compress"`) and Qwen4-MoE 3D MRoPE `(3, B, S)`
+        pos_ids: torch.Tensor = pos_ids_2d
+        pos_emb: Any = None
+        if self.rotary_emb is not None:
+            ref_h = hidden_states[:, :, 0, :] if hidden_states.ndim == 4 else hidden_states
+            if self._rotary_takes_layer_type:
+                pos_emb = {
+                    "main": self.rotary_emb(ref_h, position_ids=pos_ids_2d, layer_type="main"),
+                    "compress": self.rotary_emb(ref_h, position_ids=pos_ids_2d, layer_type="compress"),
+                }
+            elif self._hc_count > 1 or "ple_input_ids" in self.layer_sig_params:
+                pos_ids = pos_ids_2d.unsqueeze(0).expand(3, batch_sz, -1)
+                pos_emb = self.rotary_emb(ref_h[..., : self.spec.hidden_size], pos_ids)
+            else:
+                pos_emb = self.rotary_emb(ref_h, pos_ids_2d)
 
         def _invoke(h: torch.Tensor) -> torch.Tensor:
             kwargs: dict[str, Any] = {}
             if "attention_mask" in self.layer_sig_params:
-                # Passing None on unpadded causal sequences triggers FlashAttention / native is_causal=True SDPA!
-                kwargs["attention_mask"] = None
+                if self._rotary_takes_layer_type:
+                    # DeepSeek-V4 expects `dict` causal_mask_mapping (`sliding_attention` / `compression`)
+                    kwargs["attention_mask"] = {"sliding_attention": None, "compression": None}
+                else:
+                    kwargs["attention_mask"] = None
+            if "conv_mask" in self.layer_sig_params:
+                kwargs["conv_mask"] = None
             if "position_ids" in self.layer_sig_params:
                 kwargs["position_ids"] = pos_ids
             if pos_emb is not None and "position_embeddings" in self.layer_sig_params:
                 kwargs["position_embeddings"] = pos_emb
+            if "input_ids" in self.layer_sig_params and input_ids is not None:
+                kwargs["input_ids"] = input_ids
+            if "ple_input_ids" in self.layer_sig_params:
+                kwargs["ple_input_ids"] = input_ids
             if "use_cache" in self.layer_sig_params:
                 kwargs["use_cache"] = False
             out = layer(h, **kwargs)
@@ -368,7 +715,7 @@ class TorchStreamingBackend(StreamingBackend):
         try:
             with torch.no_grad():
                 emb_mod = self._embed_module()
-                emb_tensors = self.streamer.load_tensors_f32(self.streamer.keys_for_non_layer("embed"))
+                emb_tensors = self._load_compact_u16_dict(self.streamer.keys_for_non_layer("embed"))
                 self._materialize_submodule_from_tensors(
                     emb_mod,
                     ["model.embed_tokens", "transformer.wte", "embed_tokens", ""],
@@ -379,8 +726,12 @@ class TorchStreamingBackend(StreamingBackend):
 
                 for ckey, ex in uncached.items():
                     ids = torch.tensor([ex.input_ids], dtype=torch.long, device=self.device)
-                    h0 = emb_mod(ids).squeeze(0).float().cpu().numpy()
-                    work_buf.write(ckey, h0)
+                    h0_t = emb_mod(ids)
+                    if self._hc_mult > 1 and hasattr(self.backbone, "hc_head"):
+                        h0_t = h0_t.unsqueeze(2).expand(-1, -1, self._hc_mult, -1).contiguous()
+                    elif self._hc_count > 1 and hasattr(self.backbone, "hyper_connection_mixer"):
+                        h0_t = h0_t.repeat(1, 1, self._hc_count)
+                    work_buf.write(ckey, h0_t.squeeze(0).float().cpu().numpy())
 
                 self._evict_module_to_meta(emb_mod)
                 if purge_during_stream:
@@ -400,7 +751,7 @@ class TorchStreamingBackend(StreamingBackend):
 
                 for lidx in range(boundary_layer):
                     layer = layers[lidx]
-                    ltensors = self.streamer.load_tensors_f32(self.streamer.keys_for_layer(lidx))
+                    ltensors = self._load_compact_u16_dict(self.streamer.keys_for_layer(lidx))
                     self._materialize_submodule_from_tensors(
                         layer,
                         [f"model.layers.{lidx}", f"transformer.h.{lidx}", f"layers.{lidx}", f"blocks.{lidx}"],
@@ -410,10 +761,11 @@ class TorchStreamingBackend(StreamingBackend):
                     del ltensors
                     layer.eval()
 
-                    for ckey in uncached:
+                    for ckey, ex in uncached.items():
                         h_np = work_buf.read(ckey)
                         h_t = torch.from_numpy(h_np).unsqueeze(0).to(device=self.device, dtype=self.compute_dtype)
-                        h_out = self._run_decoder_layer(layer, h_t, use_grad_ckpt=False)
+                        ids_t = torch.tensor([ex.input_ids], dtype=torch.long, device=self.device)
+                        h_out = self._run_decoder_layer(layer, h_t, use_grad_ckpt=False, input_ids=ids_t)
                         work_buf.write(ckey, h_out.squeeze(0).float().cpu().numpy())
 
                     self._evict_module_to_meta(layer)
@@ -455,13 +807,21 @@ class TorchStreamingBackend(StreamingBackend):
         suffix_ids = list(range(boundary_layer, n_layers))
 
         self.rco_bit_map = {}
-        if config.quant_mode == "gsq_rco":
+        if config.quant_mode in ("gsq_rco", "nf4", "mxfp4", "fp8", "int8") and not config.train_full_suffix:
+            if config.quant_mode == "gsq_rco":
+                target_bpw, max_b = config.rco_target_bpw, 8
+            elif config.quant_mode in ("fp8", "int8"):
+                target_bpw, max_b = 8.0, 8
+            else:
+                target_bpw, max_b = 4.25, 4
             specs: list[TensorSensitivitySpec] = []
             for lidx in suffix_ids:
                 for k in self.streamer.keys_for_layer(lidx):
                     if not k.endswith(".weight"):
                         continue
                     sens, min_b = classify_tensor_sensitivity(k)
+                    if config.quant_mode != "gsq_rco":
+                        min_b = max_b
                     shard_p = self.streamer.ensure_shard(self.streamer.weight_map[k])
                     hdr, _ = self.streamer._get_header(shard_p)
                     specs.append(
@@ -470,9 +830,11 @@ class TorchStreamingBackend(StreamingBackend):
                             num_params=int(np.prod(hdr[k]["shape"])),
                             sensitivity=sens,
                             min_bits=min_b,
+                            max_bits=max_b,
                         )
                     )
-            self.rco_bit_map = solve_rco_bit_allocation(specs, target_bpw=config.rco_target_bpw).per_tensor_bits
+            if specs:
+                self.rco_bit_map = solve_rco_bit_allocation(specs, target_bpw=target_bpw).per_tensor_bits
 
         pin_count = config.pin_suffix_layers if config.pin_suffix_layers is not None else len(suffix_ids)
         pin_count = max(1, min(len(suffix_ids), int(pin_count)))
@@ -480,7 +842,8 @@ class TorchStreamingBackend(StreamingBackend):
         self.streamed_layer_store.clear()
 
         for lidx in suffix_ids:
-            ltensors = self.streamer.load_tensors_f32(self.streamer.keys_for_layer(lidx))
+            # Load in compact 2-byte BF16 (`16 bpw`), never 4-byte float32 (`32 bpw`)!
+            ltensors = self._load_compact_u16_dict(self.streamer.keys_for_layer(lidx))
             if lidx in self.pinned_layer_ids:
                 self._materialize_submodule_from_tensors(
                     layers[lidx],
@@ -489,6 +852,7 @@ class TorchStreamingBackend(StreamingBackend):
                     target_device=self.device,
                     rco_bits_for_key=self.rco_bit_map or None,
                 )
+                del ltensors
             else:
                 self.streamed_layer_store[lidx] = ltensors
                 self._materialize_submodule_from_tensors(
@@ -496,27 +860,41 @@ class TorchStreamingBackend(StreamingBackend):
                     [f"model.layers.{lidx}", f"transformer.h.{lidx}", f"layers.{lidx}", f"blocks.{lidx}"],
                     ltensors,
                     target_device=torch.device("cpu"),
-                    rco_bits_for_key=self.rco_bit_map or None,
+                    rco_bits_for_key=None,
                 )
 
         norm_mod = self._norm_module()
-        norm_tensors = self.streamer.load_tensors_f32(self.streamer.keys_for_non_layer("norm"))
-        self._materialize_submodule_from_tensors(
-            norm_mod, ["model.norm", "transformer.ln_f", "norm", ""], norm_tensors, target_device=self.device
-        )
+        norm_tensors = self._load_compact_u16_dict(self.streamer.keys_for_non_layer("norm"))
+        if hasattr(self.backbone, "hc_head") and hasattr(self.backbone, "norm"):
+            self._materialize_submodule_from_tensors(
+                self.backbone.hc_head, ["model.hc_head", "hc_head", ""], norm_tensors, target_device=self.device
+            )
+            self._materialize_submodule_from_tensors(
+                self.backbone.norm, ["model.norm", "norm", ""], norm_tensors, target_device=self.device
+            )
+        else:
+            self._materialize_submodule_from_tensors(
+                norm_mod,
+                ["model.hyper_connection_mixer", "hyper_connection_mixer", "model.norm", "transformer.ln_f", "norm", ""],
+                norm_tensors,
+                target_device=self.device,
+            )
+        del norm_tensors
 
         head_keys = self.streamer.keys_for_non_layer("head")
         if head_keys:
-            head_tensors = self.streamer.load_tensors_f32(head_keys)
+            head_tensors = self._load_compact_u16_dict(head_keys)
             self._materialize_submodule_from_tensors(
                 self.causal_lm.lm_head, ["lm_head", "head", ""], head_tensors, target_device=self.device
             )
+            del head_tensors
         else:
-            emb_tensors = self.streamer.load_tensors_f32(self.streamer.keys_for_non_layer("embed"))
+            emb_tensors = self._load_compact_u16_dict(self.streamer.keys_for_non_layer("embed"))
             first_w = next(iter(emb_tensors.values()))
             self._materialize_submodule_from_tensors(
                 self.causal_lm.lm_head, [""], {"weight": first_w}, target_device=self.device
             )
+            del emb_tensors
 
         for p in self.causal_lm.parameters():
             p.requires_grad_(False)
@@ -543,7 +921,7 @@ class TorchStreamingBackend(StreamingBackend):
                 layer = layers[lidx]
                 replacements: list[tuple[nn.Module, str, TorchLoRALinear, str]] = []
                 for sub_name, sub_mod in layer.named_modules():
-                    if not isinstance(sub_mod, nn.Linear):
+                    if not isinstance(sub_mod, (nn.Linear, TorchPackedQuantLinear)):
                         continue
                     leaf = sub_name.split(".")[-1]
                     if targets and leaf not in targets and "all" not in targets:
@@ -551,7 +929,7 @@ class TorchStreamingBackend(StreamingBackend):
                     parent = layer
                     parts = sub_name.split(".")
                     for part in parts[:-1]:
-                        parent = getattr(parent, part)
+                        parent = parent[int(part)] if part.isdigit() else getattr(parent, part)
                     full_key = f"model.layers.{lidx}.{sub_name}"
                     wrapped = TorchLoRALinear(
                         sub_mod,
@@ -566,7 +944,10 @@ class TorchStreamingBackend(StreamingBackend):
                     replacements.append((parent, parts[-1], wrapped, full_key))
 
                 for parent, attr, wrapped, full_key in replacements:
-                    setattr(parent, attr, wrapped)
+                    if attr.isdigit():
+                        parent[int(attr)] = wrapped
+                    else:
+                        setattr(parent, attr, wrapped)
                     self.lora_modules[full_key] = wrapped
                     self._lora_params.extend([wrapped.lora_A, wrapped.lora_B])
 
@@ -575,7 +956,7 @@ class TorchStreamingBackend(StreamingBackend):
                     for sub_mod in layer.modules():
                         if isinstance(sub_mod, TorchLoRALinear):
                             sub_mod.base_layer.to("meta")
-                        elif isinstance(sub_mod, nn.Linear) and sub_mod not in wrapped_bases:
+                        elif isinstance(sub_mod, (nn.Linear, TorchPackedQuantLinear)) and sub_mod not in wrapped_bases:
                             sub_mod.to("meta")
                     for p in layer.parameters():
                         if not p.is_meta and p.device != self.device:
@@ -597,8 +978,9 @@ class TorchStreamingBackend(StreamingBackend):
                 c1 = min(n_layers - 1, boundary_layer + span - 1)
             self.loop_core_range = (max(boundary_layer, c0), min(n_layers - 1, c1))
             entry_r = max(32, config.lora_rank * 4) if config.lora_rank > 0 else 128
+            entry_width = self.spec.boundary_width
             self.workspace_entry = TorchWorkspaceEntry(
-                self.spec.hidden_size,
+                entry_width,
                 entry_rank=entry_r,
                 max_passes=max(4, config.max_train_passes + 1),
                 delta_rms_match=config.delta_rms_match,
@@ -693,11 +1075,8 @@ class TorchStreamingBackend(StreamingBackend):
         for mod in self.lora_modules.values():
             mod.adapter_enabled = enabled
 
-    def _forward_single_layer_suffix(self, lidx: int, h: torch.Tensor, *, use_ckpt: bool) -> torch.Tensor:
+    def _materialize_unpinned_layer(self, lidx: int) -> None:
         layer = self._layers_list()[lidx]
-        if lidx in self.pinned_layer_ids:
-            return self._run_decoder_layer(layer, h, use_grad_ckpt=use_ckpt)
-
         ltensors = self.streamed_layer_store[lidx]
         if self.lora_modules:
             wrapped_bases = {m.base_layer for m in layer.modules() if isinstance(m, TorchLoRALinear)}
@@ -708,7 +1087,7 @@ class TorchStreamingBackend(StreamingBackend):
                         [f"model.layers.{lidx}.{sub_name}", f"layers.{lidx}.{sub_name}"],
                         ltensors,
                         target_device=self.device,
-                        rco_bits_for_key=self.rco_bit_map or None,
+                        rco_bits_for_key=None,
                     )
                 elif isinstance(sub_mod, nn.Linear) and sub_mod not in wrapped_bases:
                     self._materialize_submodule_from_tensors(
@@ -716,7 +1095,7 @@ class TorchStreamingBackend(StreamingBackend):
                         [f"model.layers.{lidx}.{sub_name}", f"layers.{lidx}.{sub_name}"],
                         ltensors,
                         target_device=self.device,
-                        rco_bits_for_key=self.rco_bit_map or None,
+                        rco_bits_for_key=None,
                     )
         else:
             self._materialize_submodule_from_tensors(
@@ -724,9 +1103,11 @@ class TorchStreamingBackend(StreamingBackend):
                 [f"model.layers.{lidx}", f"transformer.h.{lidx}", f"layers.{lidx}", f"blocks.{lidx}"],
                 ltensors,
                 target_device=self.device,
-                rco_bits_for_key=self.rco_bit_map or None,
+                rco_bits_for_key=None,
             )
-        out = self._run_decoder_layer(layer, h, use_grad_ckpt=False)
+
+    def _evict_unpinned_layer(self, lidx: int) -> None:
+        layer = self._layers_list()[lidx]
         if self.lora_modules:
             wrapped_bases = {m.base_layer for m in layer.modules() if isinstance(m, TorchLoRALinear)}
             for sub_mod in layer.modules():
@@ -736,7 +1117,24 @@ class TorchStreamingBackend(StreamingBackend):
                     sub_mod.to("meta")
         else:
             layer.to("meta")
-        return out
+        if self.device.type == "cuda":
+            torch.cuda.empty_cache()
+
+    def _forward_single_layer_suffix(self, lidx: int, h: torch.Tensor, *, use_ckpt: bool) -> torch.Tensor:
+        layer = self._layers_list()[lidx]
+        if lidx in self.pinned_layer_ids:
+            return self._run_decoder_layer(layer, h, use_grad_ckpt=use_ckpt)
+
+        if torch.is_grad_enabled() and (h.requires_grad or any(p.requires_grad for p in layer.parameters())):
+            layer_trainable = [p for p in layer.parameters() if not p.is_meta and p.requires_grad]
+            h_in = h if h.requires_grad else h.detach().requires_grad_(True)
+            return _StreamedLayerAutogradFn.apply(h_in, self, lidx, *layer_trainable)
+
+        self._materialize_unpinned_layer(lidx)
+        try:
+            return self._run_decoder_layer(layer, h, use_grad_ckpt=False)
+        finally:
+            self._evict_unpinned_layer(lidx)
 
     def _forward_suffix_pre_norm(
         self,
@@ -765,14 +1163,18 @@ class TorchStreamingBackend(StreamingBackend):
         state = anchor
         for p in range(loop_passes):
             if p >= 1:
-                state = self.workspace_entry(
-                    anchor,
-                    state,
+                orig_shape = state.shape
+                a_flat = anchor.reshape(orig_shape[0], orig_shape[1], -1)
+                s_flat = state.reshape(orig_shape[0], orig_shape[1], -1)
+                mixed_flat = self.workspace_entry(
+                    a_flat,
+                    s_flat,
                     pass_idx=p,
                     total_passes=loop_passes,
                     anchor_only=anchor_only,
                     carry_mask=carry_mask,
                 )
+                state = mixed_flat.reshape(orig_shape)
             for lidx in range(c0, c1 + 1):
                 state = self._forward_single_layer_suffix(lidx, state, use_ckpt=use_ckpt)
         for lidx in range(c1 + 1, n_layers):
@@ -1154,6 +1556,9 @@ class TorchStreamingBackend(StreamingBackend):
         temperature: float = 0.0,
         adapter_enabled: bool = True,
     ) -> list[int]:
+        if not self.streamer.has_local_prefix_shards(self.boundary_layer):
+            return []
+
         norm_mod = self._norm_module()
         self._set_adapters_enabled(adapter_enabled)
         layers = self._layers_list()
@@ -1161,7 +1566,7 @@ class TorchStreamingBackend(StreamingBackend):
         passes = 2 if (self.workspace_entry is not None and adapter_enabled) else 1
 
         emb_mod = self._embed_module()
-        emb_tensors = self.streamer.load_tensors_f32(self.streamer.keys_for_non_layer("embed"))
+        emb_tensors = self._load_compact_u16_dict(self.streamer.keys_for_non_layer("embed"))
         self._materialize_submodule_from_tensors(
             emb_mod, ["model.embed_tokens", "transformer.wte", "embed_tokens", ""], emb_tensors, target_device=self.device
         )
@@ -1172,9 +1577,13 @@ class TorchStreamingBackend(StreamingBackend):
                 for _ in range(max_new_tokens):
                     t_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
                     h = emb_mod(t_ids)
+                    if self._hc_mult > 1 and hasattr(self.backbone, "hc_head"):
+                        h = h.unsqueeze(2).expand(-1, -1, self._hc_mult, -1).contiguous()
+                    elif self._hc_count > 1 and hasattr(self.backbone, "hyper_connection_mixer"):
+                        h = h.repeat(1, 1, self._hc_count)
                     for lidx in range(self.boundary_layer):
                         layer = layers[lidx]
-                        ltensors = self.streamer.load_tensors_f32(self.streamer.keys_for_layer(lidx))
+                        ltensors = self._load_compact_u16_dict(self.streamer.keys_for_layer(lidx))
                         self._materialize_submodule_from_tensors(
                             layer,
                             [f"model.layers.{lidx}", f"transformer.h.{lidx}", f"layers.{lidx}", f"blocks.{lidx}"],
@@ -1182,7 +1591,7 @@ class TorchStreamingBackend(StreamingBackend):
                             target_device=self.device,
                         )
                         del ltensors
-                        h = self._run_decoder_layer(layer, h, use_grad_ckpt=False)
+                        h = self._run_decoder_layer(layer, h, use_grad_ckpt=False, input_ids=t_ids)
                         self._evict_module_to_meta(layer)
 
                     h_final = norm_mod(self._forward_suffix_pre_norm(h, use_ckpt=False, loop_passes=passes))
@@ -1313,11 +1722,12 @@ class TorchStreamingBackend(StreamingBackend):
             "layers_to_transform": layers_transformed,
         }
         (peft_dir / "adapter_config.json").write_text(json.dumps(peft_cfg, indent=2))
+        mlx_num_layers = int(len(self._layers_list()) - self.boundary_layer)
         (mlx_dir / "adapter_config.json").write_text(
             json.dumps(
                 {
                     "fine_tune_type": "lora",
-                    "num_layers": len(layers_transformed),
+                    "num_layers": mlx_num_layers,
                     "lora_parameters": {
                         "rank": config.lora_rank,
                         "alpha": config.lora_alpha,

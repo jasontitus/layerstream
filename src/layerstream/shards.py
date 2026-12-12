@@ -1,17 +1,21 @@
-"""Zero-duplication HuggingFace safetensors shard index, single-layer streamer, and prefix shard purger.
+"""Zero-duplication HuggingFace safetensors shard index, single-tensor streamer, and prefix shard purger.
 
-Combines AirLLM's layer-by-layer execution model with `mlx-stq-trainer`'s header-offset slicing
-and `POSIX_FADV_DONTNEED` OS page-cache eviction—avoiding AirLLM's 2x disk duplication while
-optionally purging frozen prefix shards (`0..K-1`) once boundary `K` activations are cached.
+Combines AirLLM's layer-by-layer execution model with `mlx-stq-trainer`'s header-offset slicing,
+macOS `fcntl(F_NOCACHE)` + Linux `POSIX_FADV_DONTNEED` OS page-cache bypass, native IEEE `F8_E4M3` /
+`MXFP4` / `STQ` / pre-quantized MLX `U32` decoding, and tensor-by-tensor streaming (eliminating
+full-layer `float32` host RAM spikes).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import struct
+import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,8 +27,9 @@ _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)\.")
 _RAW_DTYPE_MAP: dict[str, Any] = {
     "F32": np.float32,
     "F16": np.float16,
-    "BF16": np.uint16,   # Raw IEEE BF16 16-bit pattern
+    "BF16": np.uint16,   # Raw IEEE BF16 16-bit pattern (zero-copy viewable as bfloat16!)
     "F8_E4M3": np.uint8,
+    "F8_E5M2": np.uint8,
     "F8_E8M0": np.uint8,
     "I8": np.int8,
     "U8": np.uint8,
@@ -35,6 +40,74 @@ _RAW_DTYPE_MAP: dict[str, Any] = {
     "I64": np.int64,
     "BOOL": np.bool_,
 }
+
+
+def _build_fp8_e4m3fn_lut() -> np.ndarray:
+    """Build exact 256-entry OCP E4M3FN (`F8_E4M3`) -> float32 lookup table."""
+    lut = np.empty(256, dtype=np.float32)
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 3) & 0x0F
+        mant = b & 0x07
+        if exp == 0:
+            val = sign * (2.0 ** -6) * (mant / 8.0)
+        elif exp == 15 and mant == 7:
+            val = float("nan")
+        else:
+            val = sign * (2.0 ** (exp - 7)) * (1.0 + mant / 8.0)
+        lut[b] = val
+    return lut
+
+
+def _build_fp8_e5m2_lut() -> np.ndarray:
+    """Build exact 256-entry IEEE-like E5M2 (`F8_E5M2`) -> float32 lookup table."""
+    lut = np.empty(256, dtype=np.float32)
+    for b in range(256):
+        sign = -1.0 if (b & 0x80) else 1.0
+        exp = (b >> 2) & 0x1F
+        mant = b & 0x03
+        if exp == 0:
+            val = sign * (2.0 ** -14) * (mant / 4.0)
+        elif exp == 31:
+            val = sign * float("inf") if mant == 0 else float("nan")
+        else:
+            val = sign * (2.0 ** (exp - 15)) * (1.0 + mant / 4.0)
+        lut[b] = val
+    return lut
+
+
+_FP8_E4M3_LUT = _build_fp8_e4m3fn_lut()
+_FP8_E5M2_LUT = _build_fp8_e5m2_lut()
+
+# Darwin XNU F_NOCACHE fcntl command (prevents Unified Buffer Cache fill during shard streaming)
+_DARWIN_F_NOCACHE = 48
+
+
+def decode_fp8_to_f32(raw_u8: np.ndarray, dt_str: str = "F8_E4M3", scale: np.ndarray | None = None) -> np.ndarray:
+    """Decode `F8_E4M3` or `F8_E5M2` raw bytes to float32, applying scalar, channel, or block-128 scales."""
+    lut = _FP8_E5M2_LUT if dt_str == "F8_E5M2" else _FP8_E4M3_LUT
+    out = lut[raw_u8.view(np.uint8)]
+    if scale is None:
+        return out
+    sc = np.asarray(scale, dtype=np.float32)
+    if sc.ndim == 0 or sc.size == 1:
+        return out * float(sc.reshape(-1)[0])
+    if sc.shape == out.shape:
+        return out * sc
+    if out.ndim == 2 and sc.ndim == 2:
+        # Block-wise FP8 scale (`[ceil(M/block_m), ceil(N/block_n)]`, e.g. 128x128 tiles on DeepSeek/Qwen4 FP8)
+        m, n = out.shape
+        bm = max(1, math.ceil(m / sc.shape[0]))
+        bn = max(1, math.ceil(n / sc.shape[1]))
+        sc_rep = np.repeat(np.repeat(sc, bm, axis=0)[:m, :], bn, axis=1)[:, :n]
+        return out * sc_rep
+    if out.ndim >= 2 and sc.ndim == 1:
+        if sc.shape[0] == out.shape[0]:
+            shape = [out.shape[0]] + [1] * (out.ndim - 1)
+            return out * sc.reshape(shape)
+        if sc.shape[0] == out.shape[-1]:
+            return out * sc
+    return out * sc
 
 
 def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
@@ -49,7 +122,6 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     u32 = f32.view(np.uint32)
     lsb = (u32 >> 16) & 1
     rounding_bias = np.uint32(0x7FFF) + lsb
-    # Preserve NaNs without overflowing into sign flip
     nan_mask = np.isnan(f32)
     rounded = ((u32 + rounding_bias) >> 16).astype(np.uint16)
     if np.any(nan_mask):
@@ -57,16 +129,29 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     return rounded
 
 
-def advise_drop_page_cache(path: Path) -> None:
-    """Advise the OS kernel to evict a shard's file pages from RAM (prevents cgroup page-cache OOM)."""
-    fadv = getattr(os, "posix_fadvise", None)
-    dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
-    if fadv is None or dontneed is None or not path.is_file():
+def _apply_fd_nocache_on_darwin(fd: int) -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        import fcntl
+
+        fcntl.fcntl(fd, _DARWIN_F_NOCACHE, 1)
+    except Exception:
+        pass
+
+
+def advise_drop_page_cache(path: Path, offset: int = 0, length: int = 0) -> None:
+    """Evict file pages from OS page cache (Linux `POSIX_FADV_DONTNEED` + macOS `F_NOCACHE`)."""
+    if not path.is_file():
         return
     try:
         fd = os.open(path, os.O_RDONLY)
         try:
-            fadv(fd, 0, 0, dontneed)
+            _apply_fd_nocache_on_darwin(fd)
+            fadv = getattr(os, "posix_fadvise", None)
+            dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+            if fadv is not None and dontneed is not None:
+                fadv(fd, offset, length, dontneed)
         finally:
             os.close(fd)
     except OSError:
@@ -84,8 +169,15 @@ def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
     return hdr, 8 + hlen
 
 
-def read_raw_tensor_slice(path: Path, name: str, header: dict[str, Any] | None = None, base_offset: int = 0) -> tuple[np.ndarray, str]:
-    """Read a single tensor's exact byte range from a `.safetensors` shard."""
+def read_raw_tensor_slice(
+    path: Path,
+    name: str,
+    header: dict[str, Any] | None = None,
+    base_offset: int = 0,
+    *,
+    evict_page_cache: bool = False,
+) -> tuple[np.ndarray, str]:
+    """Read a single tensor's exact byte range from a `.safetensors` shard (bypassing macOS UBC when requested)."""
     if header is None:
         header, base_offset = read_safetensors_header(path)
     meta = header[name]
@@ -96,15 +188,46 @@ def read_raw_tensor_slice(path: Path, name: str, header: dict[str, Any] | None =
     if np_dt is None:
         raise ValueError(f"Unsupported safetensors dtype {dt_str!r} for tensor {name}")
     nbytes = off1 - off0
-    itemsize = np.dtype(np_dt).itemsize
-    count = nbytes // itemsize
-    arr = np.fromfile(path, dtype=np_dt, count=count, offset=base_offset + off0)
-    return arr.reshape(shape), dt_str
+    file_off = base_offset + off0
+
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        if evict_page_cache:
+            _apply_fd_nocache_on_darwin(fd)
+        buf = bytearray(nbytes)
+        mv = memoryview(buf)
+        read_so_far = 0
+        while read_so_far < nbytes:
+            chunk = os.pread(fd, nbytes - read_so_far, file_off + read_so_far)
+            if not chunk:
+                raise EOFError(f"Unexpected EOF reading tensor {name} from {path}")
+            mv[read_so_far : read_so_far + len(chunk)] = chunk
+            read_so_far += len(chunk)
+        if evict_page_cache:
+            fadv = getattr(os, "posix_fadvise", None)
+            dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
+            if fadv is not None and dontneed is not None:
+                fadv(fd, file_off, nbytes, dontneed)
+    finally:
+        os.close(fd)
+
+    arr = np.frombuffer(buf, dtype=np_dt).reshape(shape)
+    return arr, dt_str
 
 
 def tensor_layer_index(tensor_name: str) -> int | None:
     m = _LAYER_RE.search(tensor_name)
     return int(m.group(1)) if m else None
+
+
+def _default_hf_hub_cache_root() -> Path:
+    env_cache = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if env_cache:
+        return Path(env_cache).expanduser().resolve()
+    hf_home = os.environ.get("HF_HOME")
+    if hf_home:
+        return (Path(hf_home).expanduser() / "hub").resolve()
+    return (Path.home() / ".cache" / "huggingface" / "hub").resolve()
 
 
 @dataclass
@@ -118,7 +241,7 @@ class ShardResolution:
 
 
 class SafetensorsShardStreamer:
-    """Zero-duplication layer-by-layer weight streamer over local or HuggingFace Hub checkpoints."""
+    """Zero-duplication single-tensor weight streamer over local or HuggingFace Hub checkpoints."""
 
     def __init__(
         self,
@@ -129,7 +252,7 @@ class SafetensorsShardStreamer:
     ):
         self.source = str(model_path_or_id)
         self.evict_page_cache = evict_page_cache
-        self.local_cache_dir = Path(local_cache_dir).expanduser() if local_cache_dir else None
+        self.local_cache_dir = Path(local_cache_dir).expanduser().resolve() if local_cache_dir else None
         self._header_cache: dict[Path, tuple[dict[str, Any], int]] = {}
         self.resolution = self._resolve()
 
@@ -145,7 +268,6 @@ class SafetensorsShardStreamer:
                 hdr, _ = read_safetensors_header(p / "model.safetensors")
                 wmap = {k: "model.safetensors" for k in hdr if k != "__metadata__"}
             else:
-                # Scan all *.safetensors in directory
                 wmap = {}
                 for sf in sorted(p.glob("*.safetensors")):
                     hdr, _ = read_safetensors_header(sf)
@@ -175,6 +297,7 @@ class SafetensorsShardStreamer:
                 "special_tokens_map.json",
                 "tokenizer.model",
                 "generation_config.json",
+                "stq_pack.json",
             }
         ]
         local_root: Path | None = target_dir
@@ -189,9 +312,11 @@ class SafetensorsShardStreamer:
             idx = json.loads((local_root / "model.safetensors.index.json").read_text())
             wmap = dict(idx["weight_map"])
         elif "model.safetensors" in repo_files:
-            # Single-shard model: fetch it when needed; list placeholder key
-            sf_path = Path(hf_hub_download(filename="model.safetensors", **dl_kwargs))
-            hdr, _ = read_safetensors_header(sf_path)
+            # Single-shard model: parse header if already present or fetch once when needed
+            sf_candidate = local_root / "model.safetensors"
+            if not sf_candidate.is_file():
+                sf_candidate = Path(hf_hub_download(filename="model.safetensors", **dl_kwargs))
+            hdr, _ = read_safetensors_header(sf_candidate)
             wmap = {k: "model.safetensors" for k in hdr if k != "__metadata__"}
         else:
             raise FileNotFoundError(f"No safetensors weights found in HF repo {self.source!r}")
@@ -215,11 +340,22 @@ class SafetensorsShardStreamer:
     def weight_map(self) -> dict[str, str]:
         return self.resolution.weight_map
 
+    def is_mlx_prequantized(self) -> tuple[bool, dict[str, Any]]:
+        """Detect native MLX pre-quantized checkpoints (`U32` packed `.weight` + `.scales`)."""
+        has_scales = any(k.endswith(".scales") for k in self.weight_map)
+        q_cfg = self.config.get("quantization") or self.config.get("quantization_config") or {}
+        if has_scales and isinstance(q_cfg, dict) and ("bits" in q_cfg or "group_size" in q_cfg):
+            return True, {
+                "bits": int(q_cfg.get("bits", 4)),
+                "group_size": int(q_cfg.get("group_size", 64)),
+                "mode": str(q_cfg.get("mode", "affine")),
+            }
+        return False, {}
+
     def identity_sha256(self, boundary_layer: int) -> str:
         """Compute cryptographic identity binding over config, weight map, and boundary layer."""
         h = hashlib.sha256()
         h.update(json.dumps(self.config, sort_keys=True).encode())
-        # Bind exact shard structure for prefix layers < boundary_layer
         prefix_map = {
             k: v
             for k, v in sorted(self.weight_map.items())
@@ -230,11 +366,27 @@ class SafetensorsShardStreamer:
         h.update(f":boundary={boundary_layer}".encode())
         return h.hexdigest()
 
+    def has_local_prefix_shards(self, boundary_layer: int) -> bool:
+        """Return True if all shards needed for `layers 0 .. boundary_layer-1` exist locally."""
+        needed: set[str] = set()
+        for k, s in self.weight_map.items():
+            lidx = tensor_layer_index(k)
+            low = k.lower()
+            if (lidx is not None and lidx < boundary_layer) or (
+                lidx is None and ("embed_tokens" in low or "wte" in low or low.startswith("embed."))
+            ):
+                needed.add(s)
+        return all((self.model_dir / s).is_file() for s in needed)
+
     def ensure_shard(self, shard_filename: str) -> Path:
         """Ensure a specific `.safetensors` shard exists locally, downloading only that shard if remote."""
         shard_path = self.model_dir / shard_filename
         if shard_path.is_file():
             return shard_path
+        if Path(self.source).expanduser().exists():
+            raise FileNotFoundError(
+                f"Local shard {shard_filename!r} is missing from {self.model_dir} (was it purged via --purge-prefix-shards?)"
+            )
         from huggingface_hub import hf_hub_download
 
         dl_kwargs: dict[str, Any] = {"repo_id": self.source, "filename": shard_filename}
@@ -253,7 +405,7 @@ class SafetensorsShardStreamer:
         return [k for k in self.weight_map if tensor_layer_index(k) == layer_idx]
 
     def keys_for_non_layer(self, kind: str) -> list[str]:
-        """Return tensor names for `'embed'`, `'norm'`, or `'head'`."""
+        """Return tensor names for `'embed'`, `'norm'`, or `'head'` (including HC / mixer modules)."""
         out: list[str] = []
         for k in self.weight_map:
             if tensor_layer_index(k) is not None:
@@ -261,79 +413,149 @@ class SafetensorsShardStreamer:
             low = k.lower()
             if kind == "embed" and ("embed_tokens" in low or "wte" in low or low.startswith("embed.")):
                 out.append(k)
-            elif kind == "norm" and ("norm" in low or "ln_f" in low) and "lm_head" not in low:
+            elif kind == "norm" and (
+                (("norm" in low or "ln_f" in low) and "lm_head" not in low)
+                or "hc_head" in low
+                or "hyper_connection_mixer" in low
+                or "final_input" in low
+            ):
                 out.append(k)
             elif kind == "head" and ("lm_head" in low or low.startswith("head.")):
                 out.append(k)
         return out
 
-    def load_tensors_f32(self, tensor_names: list[str]) -> dict[str, np.ndarray]:
-        """Load ONLY the specified tensors from disk as float32 numpy arrays (decoding BF16/FP8/MXFP4)."""
-        from .quants import dequantize_mxfp4_np
+    def _is_companion_scale_key(self, tname: str) -> bool:
+        if tname.endswith((".weight_scale_inv", "_scale_inv", ".weight_scale")):
+            return True
+        for suf in (".scale", ".suh", ".svh"):
+            if tname.endswith(suf):
+                stem_weight = f"{tname[: -len(suf)]}.weight"
+                if stem_weight not in self.weight_map:
+                    return False
+                # Only treat `.scale` as a quantization companion if the paired `.weight` is actually quantized
+                w_shard = self.ensure_shard(self.weight_map[stem_weight])
+                hdr, _ = self._get_header(w_shard)
+                w_dt = hdr.get(stem_weight, {}).get("dtype", "BF16")
+                return w_dt in ("F8_E4M3", "F8_E5M2", "I8", "U8", "I32", "U32")
+        return False
 
-        by_shard: dict[str, list[str]] = {}
-        for name in tensor_names:
-            if name in self.weight_map:
-                by_shard.setdefault(self.weight_map[name], []).append(name)
+    def _load_single_raw(self, tname: str) -> tuple[np.ndarray, str]:
+        shard_name = self.weight_map[tname]
+        shard_path = self.ensure_shard(shard_name)
+        hdr, base_off = self._get_header(shard_path)
+        return read_raw_tensor_slice(
+            shard_path, tname, hdr, base_off, evict_page_cache=self.evict_page_cache
+        )
 
-        raw_loaded: dict[str, tuple[np.ndarray, str]] = {}
-        touched_shards: list[Path] = []
-        for shard_name, names in by_shard.items():
-            shard_path = self.ensure_shard(shard_name)
-            touched_shards.append(shard_path)
-            hdr, base_off = self._get_header(shard_path)
-            for tname in names:
-                raw_loaded[tname] = read_raw_tensor_slice(shard_path, tname, hdr, base_off)
-                # Also grab companion `.scale` / `.scales` tensor if present in same shard
-                scale_key = f"{tname[:-7]}.scale" if tname.endswith(".weight") else ""
-                if scale_key and scale_key in hdr and scale_key not in raw_loaded:
-                    raw_loaded[scale_key] = read_raw_tensor_slice(shard_path, scale_key, hdr, base_off)
+    def _find_companion_scale(self, tname: str) -> tuple[np.ndarray, str] | None:
+        if not tname.endswith(".weight"):
+            return None
+        stem = tname[: -len(".weight")]
+        candidates = (
+            f"{tname}_scale_inv",
+            f"{stem}.weight_scale_inv",
+            f"{stem}.weight_scale",
+            f"{stem}.scale",
+            f"{stem}.scales",
+        )
+        for cand in candidates:
+            if cand in self.weight_map:
+                return self._load_single_raw(cand)
+        return None
 
-        if self.evict_page_cache:
-            for sp in touched_shards:
-                advise_drop_page_cache(sp)
+    def _decode_raw_to_f32(self, tname: str, arr: np.ndarray, dt: str) -> np.ndarray:
+        """Decode a single raw tensor slice to float32 (supporting BF16, F16, FP8 E4M3/E5M2, MXFP4, STQ)."""
+        from .quants import decode_hadamard_scaled, dequantize_mxfp4_np
 
-        out: dict[str, np.ndarray] = {}
+        if dt == "F32":
+            return arr
+        if dt == "BF16":
+            return bf16_u16_to_f32(arr)
+        if dt == "F16":
+            return arr.astype(np.float32)
+
+        if dt in ("F8_E4M3", "F8_E5M2"):
+            comp = self._find_companion_scale(tname)
+            sc_f32: np.ndarray | None = None
+            if comp is not None:
+                sc_arr, sc_dt = comp
+                if sc_dt == "BF16":
+                    sc_f32 = bf16_u16_to_f32(sc_arr)
+                elif sc_dt == "F8_E8M0":
+                    sc_f32 = np.ldexp(np.ones_like(sc_arr, dtype=np.float32), sc_arr.astype(np.int32) - 127)
+                else:
+                    sc_f32 = sc_arr.astype(np.float32)
+            return decode_fp8_to_f32(arr, dt_str=dt, scale=sc_f32)
+
+        if dt in ("I8", "U8"):
+            comp = self._find_companion_scale(tname)
+            if comp is not None and comp[1] == "F8_E8M0":
+                return dequantize_mxfp4_np(arr.view(np.uint8), comp[0].view(np.uint8))
+            # Check STQ / EXL3 Hadamard pre/post diagonal scales (`.suh` / `.svh`)
+            if tname.endswith(".weight"):
+                stem = tname[: -len(".weight")]
+                suh_k, svh_k = f"{stem}.suh", f"{stem}.svh"
+                if suh_k in self.weight_map or svh_k in self.weight_map:
+                    suh = self._decode_raw_to_f32(suh_k, *self._load_single_raw(suh_k)) if suh_k in self.weight_map else None
+                    svh = self._decode_raw_to_f32(svh_k, *self._load_single_raw(svh_k)) if svh_k in self.weight_map else None
+                    sc = self._decode_raw_to_f32(f"{stem}.scale", *comp) if comp is not None else 1.0
+                    q_f = arr.astype(np.float32) * sc
+                    return decode_hadamard_scaled(q_f, suh=suh, svh=svh)
+            if comp is not None:
+                sc_f32 = bf16_u16_to_f32(comp[0]) if comp[1] == "BF16" else comp[0].astype(np.float32)
+                return decode_fp8_to_f32(arr, dt_str="F8_E4M3", scale=sc_f32)
+
+        return arr.astype(np.float32)
+
+    def iter_tensors_f32(self, tensor_names: list[str]) -> Iterator[tuple[str, np.ndarray]]:
+        """Stream decoded float32 tensors ONE AT A TIME (preventing 55+ GB full-layer RAM spikes)."""
         for tname in tensor_names:
-            if tname not in raw_loaded:
+            if tname not in self.weight_map or self._is_companion_scale_key(tname):
                 continue
-            arr, dt = raw_loaded[tname]
-            scale_key = f"{tname[:-7]}.scale" if tname.endswith(".weight") else ""
+            arr, dt = self._load_single_raw(tname)
+            yield tname, self._decode_raw_to_f32(tname, arr, dt)
+
+    def iter_tensors_bf16_u16(self, tensor_names: list[str]) -> Iterator[tuple[str, np.ndarray]]:
+        """Stream compact 2-byte IEEE BF16 (`uint16` bit-pattern) tensors ONE AT A TIME (`0` float32 expansion on BF16!)."""
+        for tname in tensor_names:
+            if tname not in self.weight_map or self._is_companion_scale_key(tname):
+                continue
+            arr, dt = self._load_single_raw(tname)
             if dt == "BF16":
-                out[tname] = bf16_u16_to_f32(arr)
-            elif dt == "F16":
-                out[tname] = arr.astype(np.float32)
-            elif dt in ("I8", "U8") and scale_key in raw_loaded and raw_loaded[scale_key][1] == "F8_E8M0":
-                # Official OCP MXFP4 weight + E8M0 scale
-                out[tname] = dequantize_mxfp4_np(arr.view(np.uint8), raw_loaded[scale_key][0].view(np.uint8))
+                yield tname, arr
             else:
-                out[tname] = arr.astype(np.float32)
-        return out
+                f32 = self._decode_raw_to_f32(tname, arr, dt)
+                u16 = f32_to_bf16_u16(f32)
+                del f32
+                yield tname, u16
+
+    def iter_tensors_raw(self, tensor_names: list[str]) -> Iterator[tuple[str, np.ndarray, str]]:
+        """Stream raw `(name, np_array, dtype_str)` slices one tensor at a time (e.g. MLX `U32` pre-quantized)."""
+        for tname in tensor_names:
+            if tname not in self.weight_map:
+                continue
+            arr, dt = self._load_single_raw(tname)
+            yield tname, arr, dt
+
+    def load_tensors_f32(self, tensor_names: list[str]) -> dict[str, np.ndarray]:
+        """Load the specified tensors as float32 numpy arrays (prefer `iter_tensors_*` for large layers)."""
+        return dict(self.iter_tensors_f32(tensor_names))
 
     def load_tensors_raw(self, tensor_names: list[str]) -> dict[str, tuple[np.ndarray, str]]:
         """Load exact raw numpy buffers + safetensors dtype tags without float32 expansion."""
-        by_shard: dict[str, list[str]] = {}
-        for name in tensor_names:
-            if name in self.weight_map:
-                by_shard.setdefault(self.weight_map[name], []).append(name)
+        return {tname: (arr, dt) for tname, arr, dt in self.iter_tensors_raw(tensor_names)}
 
-        out: dict[str, tuple[np.ndarray, str]] = {}
-        for shard_name, names in by_shard.items():
-            shard_path = self.ensure_shard(shard_name)
-            hdr, base_off = self._get_header(shard_path)
-            for tname in names:
-                out[tname] = read_raw_tensor_slice(shard_path, tname, hdr, base_off)
-            if self.evict_page_cache:
-                advise_drop_page_cache(shard_path)
-        return out
+    def _is_inside_global_hf_cache(self) -> bool:
+        if self.local_cache_dir is not None:
+            return False
+        hub_root = _default_hf_hub_cache_root()
+        try:
+            return self.model_dir.resolve().is_relative_to(hub_root)
+        except ValueError:
+            return False
 
     def exclusive_prefix_shards(self, boundary_layer: int, up_to_layer: int | None = None) -> list[Path]:
-        """Identify shard files whose tensors ALL lie strictly inside the completed frozen prefix.
-
-        When `up_to_layer` is provided (e.g., during layer-by-layer streaming on a laptop SSD),
-        returns only shards whose highest layer index is `<= up_to_layer` and `< boundary_layer`,
-        allowing each 4-8 GB frozen shard to be deleted immediately before downloading the next shard!
-        """
+        """Identify shard files whose tensors ALL lie strictly inside the completed frozen prefix."""
         cfg = self.config.get("text_config", self.config)
         has_explicit_head = bool(self.keys_for_non_layer("head"))
         tied = bool(cfg.get("tie_word_embeddings", not has_explicit_head)) or (not has_explicit_head)
@@ -359,8 +581,23 @@ class SafetensorsShardStreamer:
         removable = sorted(candidate_shards - still_needed)
         return [self.model_dir / s for s in removable if (self.model_dir / s).is_file()]
 
-    def purge_prefix_shards(self, boundary_layer: int, up_to_layer: int | None = None) -> dict[str, Any]:
-        """Delete completed exclusive frozen prefix shard files (including HF cache backing blobs)."""
+    def purge_prefix_shards(
+        self,
+        boundary_layer: int,
+        up_to_layer: int | None = None,
+        *,
+        allow_global_hf_cache: bool = False,
+    ) -> dict[str, Any]:
+        """Delete completed exclusive frozen prefix shard files inside isolated staging or local model directories.
+
+        Refuses to mutate the user's shared global `~/.cache/huggingface/hub` unless `allow_global_hf_cache=True`.
+        """
+        if not allow_global_hf_cache and self._is_inside_global_hf_cache():
+            raise PermissionError(
+                f"Refusing to delete shared global HuggingFace cache shards in {self.model_dir}. "
+                f"Stage downloads via local_cache_dir when using --purge-prefix-shards."
+            )
+
         purged_files: list[str] = []
         freed_bytes = 0
         for sp in self.exclusive_prefix_shards(boundary_layer, up_to_layer=up_to_layer):

@@ -11,6 +11,7 @@ build/
 # LayerStream runtime artifacts, caches, and model weights
 runs/
 caches/
+.layerstream_staging/
 models/
 artifacts/
 *.lscache

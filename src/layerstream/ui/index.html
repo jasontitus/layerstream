@@ -838,10 +838,16 @@ function showToast(msg, isErr = false) {
   box.textContent = msg;
 }
 
+const CSRF_TOKEN = (document.querySelector('meta[name="layerstream-token"]') || {}).content || "";
+
 async function api(path, body) {
   const opts = body === undefined
     ? { method: 'GET' }
-    : { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
+    : {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-LayerStream-Token': CSRF_TOKEN },
+        body: JSON.stringify(body),
+      };
   const res = await fetch(path, opts);
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);

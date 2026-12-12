@@ -26,10 +26,10 @@ Determine from the user's request (asking briefly only if model or dataset is mi
   - `sft` (default: suffix LoRA/QLoRA on `K..N-1`)
   - `looped_sft` (recurrent depth over core layers + horizon-conditioned gated workspace entry + readout guard `--freeze-readout-layers 2..4` + `T=1` KL anchor & Dual Progressive Margin; supports `--lora-rank 0` pure zero-LoRA bridge)
   - `dpo` (paired `chosen`/`rejected` preference optimization with one-time cached reference logprobs)
-- **Quantization & Space Efficiency**:
-  - `--quant-mode auto` (or `gsq_rco`, `stq_175`, `stq_270`, `exl3`, `mxfp4`, `nf4`, `bf16`)
-  - `--cache-dtype fp8` (`1.06 B/elem`, ~1.9× smaller than BF16; use `int4` for ~3.6× smaller or `bf16` for bit-exact)
-  - `--purge-prefix-shards` when disk space is tight (deletes frozen prefix weight shards once cached!)
+- **Quantization & Multi-Round Space Efficiency**:
+  - `--quant-mode auto` (or `gsq_rco`, `stq_175`, `stq_270`, `exl3`, `mxfp4`, `nf4`, `fp8`, `bf16`)
+  - `--cache-dtype fp8` (`1.06 B/elem`, `1.88×` smaller than BF16; use `int4` for `3.2×` smaller or `bf16` for bit-exact, all using overflow-proof `BF16` block scales)
+  - **Keep shards by default** (base shards stay in HuggingFace Hub cache and `.lscache` shares `<workspace>/caches/<binding>` across rounds so Round 2+ skips Phase 1 in `0.0s`). Pass `--purge-prefix-shards` (`PURGE_SHARDS=1`) only on low-disk or ephemeral/distributed workers to stage and delete frozen prefix shards per layer.
 - **Evaluation Engine**: `builtin` (fast cached NLL + generation diff), `sushi` (Mac STQ), `vllm` (CUDA `FULL_DECODE_ONLY` CUDA Graphs), `llamacpp` (GSQ-RCO GGUF), `openai_http`, `lm_eval`, or `custom_cmd`.
 
 Always verify memory and disk fit before launching:

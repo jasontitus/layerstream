@@ -156,15 +156,15 @@ class JobSupervisor:
             if resume:
                 cmd.append("--resume")
 
-            log_fh = log_path.open("a", encoding="utf-8")
-            proc = subprocess.Popen(
-                cmd,
-                stdout=log_fh,
-                stderr=subprocess.STDOUT,
-                text=True,
-                cwd=str(self.workspace_dir),
-                start_new_session=True,
-            )
+            with log_path.open("a", encoding="utf-8") as log_fh:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_fh,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    cwd=str(self.workspace_dir),
+                    start_new_session=True,
+                )
             self._children[str(out_dir)] = proc
             time.sleep(0.15)
             return {

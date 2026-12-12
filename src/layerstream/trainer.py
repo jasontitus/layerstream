@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,7 @@ from .evaluator import (
 )
 from .hardware import FitPlan, detect_hardware, plan_training_fit
 from .optimizations import TokenBudgetScheduler, audit_training_configuration
-from .quant_cache import PackedBoundaryCache
+from .quant_cache import PackedBoundaryCache, default_shared_cache_dir
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -137,6 +138,9 @@ class LayerStreamTrainer:
         self.config = config
         self.out_dir = Path(config.output_dir).expanduser().resolve()
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.workspace_root = (
+            self.out_dir.parent.parent if self.out_dir.parent.name == "runs" else self.out_dir.parent
+        )
         self.events_path = self.out_dir / "events.jsonl"
         self.status_path = self.out_dir / "status.json"
         self.stop_flag_path = self.out_dir / "stop.request"
@@ -247,15 +251,19 @@ class LayerStreamTrainer:
             hardware=self.hardware.to_dict(),
         )
 
+        # Keep shards in shared HuggingFace Hub cache by default for zero-rework multi-round training!
+        # Only stage into an isolated workspace scratch folder when `--purge-prefix-shards` is explicitly enabled.
+        is_local_model = Path(self.config.model).expanduser().exists()
+        staging_dir: str | None = None
+        if not is_local_model and self.config.cache.purge_prefix_shards:
+            slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", self.config.model).strip("-")[:60] or "model"
+            staging_dir = str(self.workspace_root / ".layerstream_staging" / slug)
+
         backend = create_backend(
             self.config.backend,
             self.config.model,
             evict_page_cache=self.config.cache.evict_os_page_cache,
-            local_cache_dir=(
-                str(self.out_dir / "downloaded_model")
-                if not Path(self.config.model).expanduser().exists()
-                else None
-            ),
+            local_cache_dir=staging_dir,
         )
         self.spec = backend.spec
         tokenizer = SimpleTokenizerAdapter.load(backend.streamer.model_dir, vocab_size_hint=self.spec.vocab_size)
@@ -318,14 +326,23 @@ class LayerStreamTrainer:
         _atomic_write_json(self.out_dir / "fit_plan.json", plan.to_dict())
         self._emit_event("plan_ready", {"plan": plan.to_dict(), "dataset": data_summary, "audit": provenance["preflight_audit"]})
 
-        # Open Space-Efficient Packed Boundary Cache (.lscache) + clamped L1 StemHostCache
+        # Open Space-Efficient Packed Boundary Cache (.lscache) — shared across multi-round runs by default!
+        model_sha = backend.streamer.identity_sha256(boundary_k)
         cache_dir = (
             Path(self.config.cache.cache_dir).expanduser()
             if self.config.cache.cache_dir
-            else (self.out_dir / "prefix_cache")
+            else default_shared_cache_dir(
+                self.workspace_root,
+                self.config.model,
+                model_sha,
+                boundary_k,
+                self.config.cache.cache_dtype,
+            )
         )
+        self.config.cache.cache_dir = str(cache_dir)
+        self.config.save(self.out_dir / "run_config.json")
         binding = {
-            "model_sha256": backend.streamer.identity_sha256(boundary_k),
+            "model_sha256": model_sha,
             "boundary_layer": boundary_k,
             "hidden_size": self.spec.hidden_size,
             "backend_family": "hf-causal-lm",

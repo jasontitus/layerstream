@@ -20,6 +20,7 @@ VALID_QUANTS = (
     "gsq_rco",
     "mxfp4",
     "nf4",
+    "fp8",
     "int8",
     "bf16",
 )
@@ -42,6 +43,7 @@ QUANT_EFFECTIVE_BPW: dict[str, float] = {
     "exl3": 2.80,
     "mxfp4": 4.25,
     "nf4": 4.50,
+    "fp8": 8.50,
     "int8": 8.50,
     "bf16": 16.00,
 }
@@ -290,23 +292,24 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
 
 def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
     """Inspect a local model folder, preset key, or HF-style ID and return a normalized ModelSpec."""
-    key = model_path_or_id.strip().lower()
-    for preset_key, spec in MODEL_PRESETS.items():
-        if key == preset_key or key == spec.model_id.lower():
-            return dataclasses.replace(spec, model_id=model_path_or_id)
-    if "deepseek-v4.1" in key or "dsv41" in key:
-        base = (
-            MODEL_PRESETS["deepseek-v4.1-stq-1.75bpw"]
-            if "stq" in key or "1.75" in key
-            else MODEL_PRESETS["deepseek-v4.1-1017"]
-        )
-        native_q = "exl3" if "exl3" in key else ("gsq_rco" if "rco" in key else base.native_quant)
-        return dataclasses.replace(base, model_id=model_path_or_id, native_quant=native_q)
-    if "qwen3.8" in key and "next" in key:
-        return dataclasses.replace(MODEL_PRESETS["qwen3.8-flash-next"], model_id=model_path_or_id)
-
     p = Path(model_path_or_id).expanduser()
     cfg_path = p / "config.json"
+    if not cfg_path.is_file():
+        key = model_path_or_id.strip().lower()
+        for preset_key, spec in MODEL_PRESETS.items():
+            if key == preset_key or key == spec.model_id.lower():
+                return dataclasses.replace(spec, model_id=model_path_or_id)
+        if "deepseek-v4" in key or "deepseek_v4" in key or "dsv41" in key:
+            base = (
+                MODEL_PRESETS["deepseek-v4.1-stq-1.75bpw"]
+                if "stq" in key or "1.75" in key
+                else MODEL_PRESETS["deepseek-v4.1-1017"]
+            )
+            native_q = "exl3" if "exl3" in key else ("gsq_rco" if "rco" in key else base.native_quant)
+            return dataclasses.replace(base, model_id=model_path_or_id, native_quant=native_q)
+        if "qwen3.8" in key and "next" in key:
+            return dataclasses.replace(MODEL_PRESETS["qwen3.8-flash-next"], model_id=model_path_or_id)
+
     if cfg_path.is_file():
         raw = json.loads(cfg_path.read_text())
         cfg = raw.get("text_config", raw)
@@ -322,17 +325,20 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
         )
         top_k = int(cfg.get("num_experts_per_tok", 0) or 0)
         exp_inter = int(cfg.get("moe_intermediate_size", inter))
-        hc_streams = int(cfg.get("hc_mult", cfg.get("num_streams", 1)) or 1)
+        hc_streams = int(cfg.get("hc_mult", cfg.get("hc_count", cfg.get("num_streams", 1))) or 1)
 
         # Estimate total parameter count accurately from index or dimensions
         idx_path = p / "model.safetensors.index.json"
         native_quant = None
         q_cfg = raw.get("quantization", raw.get("quantization_config", {})) or {}
         if isinstance(q_cfg, dict):
-            if q_cfg.get("quant_method") == "rco" or "per_layer_bits" in q_cfg:
+            q_method = str(q_cfg.get("quant_method", "")).lower()
+            if q_method == "rco" or "per_layer_bits" in q_cfg:
                 native_quant = "gsq_rco"
-            elif q_cfg.get("bits") == 4:
-                native_quant = "mxfp4" if q_cfg.get("mode") == "mxfp4" else "nf4"
+            elif q_method in ("fp8", "f8_e4m3", "compressed-tensors-fp8"):
+                native_quant = "fp8"
+            elif q_cfg.get("bits") == 4 or q_method == "mxfp4":
+                native_quant = "mxfp4" if (q_cfg.get("mode") == "mxfp4" or q_method == "mxfp4") else "nf4"
             elif q_cfg.get("bits") == 8:
                 native_quant = "int8"
 
@@ -388,8 +394,8 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
 class CacheConfig:
     """Space-efficient frozen-prefix pre-caching configuration."""
 
-    cache_dir: str | None = None  # Defaults to <output_dir>/prefix_cache
-    cache_dtype: str = "fp8"      # 'fp8' (1.06 B/elem), 'int4' (0.56 B/elem), or 'bf16' (2.0 B/elem)
+    cache_dir: str | None = None  # Defaults to shared content-addressed <workspace>/caches/<binding>
+    cache_dtype: str = "fp8"      # 'fp8' (1.06 B/elem), 'int4' (0.625 B/elem), or 'bf16' (2.0 B/elem)
     group_size: int = 32          # Block quantization group size along hidden dimension
     stem_ram_cache_gb: float | None = None  # None = auto-size safe L1 Host-RAM LRU (StemHostCache)
     disk_quota_gb: float = 256.0  # Maximum on-disk boundary cache budget
@@ -405,7 +411,7 @@ class EvalConfig:
     engine: str = "builtin"  # builtin | sushi | vllm | llamacpp | openai_http | lm_eval | custom_cmd
     eval_every_steps: int = 25
     max_eval_samples: int = 32
-    compare_generations: bool = True
+    compare_generations: bool = False  # Instant pre-cached NLL/state_gain by default; opt-in --gen-compare
     compare_prompts: list[str] = field(default_factory=list)
     max_new_tokens: int = 256
     temperature: float = 0.0

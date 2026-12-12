@@ -137,7 +137,7 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
                 server_url=args.eval_url,
                 lm_eval_tasks=[t.strip() for t in args.eval_tasks.split(",") if t.strip()] if args.eval_tasks else [],
                 custom_command=args.eval_cmd,
-                compare_generations=not args.no_gen_compare,
+                compare_generations=bool(args.gen_compare and not args.no_gen_compare),
             ),
         )
     return cfg
@@ -337,6 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--eval-url", default=None)
     sp_train.add_argument("--eval-tasks", default=None)
     sp_train.add_argument("--eval-cmd", default=None)
+    sp_train.add_argument("--gen-compare", action="store_true", help="Opt into layer-streamed sample generations after training")
     sp_train.add_argument("--no-gen-compare", action="store_true")
     sp_train.add_argument("--resume", action="store_true")
     sp_train.add_argument("--detach", action="store_true", help="Run in background supervised worker")

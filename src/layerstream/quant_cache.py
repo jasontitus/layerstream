@@ -1,21 +1,23 @@
 """Space-efficient Packed Boundary Activation Cache (`.lscache`) + L1 `StemHostCache`.
 
 Replaces thousands of uncompressed BF16 per-row files (`~45 KB/tok`) with:
-- Unpadded variable-length storage (zero bytes wasted on pad tokens).
+- Unpadded variable-length storage (zero bytes wasted on pad tokens, supporting 2D `[S, D]` and 3D `[S, HC, D]`).
 - Single-file append-only `mmap`-able binary pack shards (`pack_0000.bin`, ...).
-- Selectable quantization modes:
-  * `fp8`: Group-32 Block-Scaled 8-bit (`int8` + `fp16` block scale = `1.0625 bytes/elem`, ~1.9x smaller than BF16).
-  * `int4`: Group-32 Block-Scaled 4-bit (`uint8` packed nibbles + `fp16` scale & zero = `0.5625 bytes/elem`, ~3.6x smaller).
+- Selectable quantization modes with overflow-proof `BF16` (`±3.4e38`) block scales/zeros:
+  * `fp8`: Group-32 Block-Scaled 8-bit (`int8` + `bf16` block scale = `1.0625 bytes/elem`, ~1.88x smaller than BF16).
+  * `int4`: Group-32 Block-Scaled 4-bit (`uint8` packed nibbles + `bf16` scale & zero = `0.625 bytes/elem`, 3.2x smaller).
   * `bf16`: Bit-exact IEEE BF16 (`uint16` bit patterns = `2.0 bytes/elem`, `0.000e+00` drift).
 - Cryptographic SHA-256 `binding.json` so model/boundary/tokenizer mismatches fail closed.
-- Cgroup- and Unified-Memory-safe L1 `StemHostCache` LRU for zero-disk-I/O multi-epoch hits.
+- Cgroup- and Unified-Memory-safe `BF16` L1 `StemHostCache` LRU (`2 B/elem`, 2x denser than `float32`).
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import tempfile
 from collections import OrderedDict
@@ -24,10 +26,25 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import psutil
 
 from .shards import bf16_u16_to_f32, f32_to_bf16_u16
 
 CACHE_FORMAT_VERSION = "layerstream-packed-boundary-v1"
+
+
+def default_shared_cache_dir(
+    workspace_dir: str | Path,
+    model_name: str,
+    model_sha256: str,
+    boundary_layer: int,
+    cache_dtype: str,
+) -> Path:
+    """Compute a deterministic shared workspace `.lscache` directory for zero-rework multi-round training."""
+    raw_slug = Path(model_name).name or model_name
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_slug).strip("-")[:40] or "model"
+    folder = f"{slug}_K{int(boundary_layer)}_{cache_dtype}_{model_sha256[:10]}"
+    return Path(workspace_dir).expanduser().resolve() / "caches" / folder
 
 
 def quantize_activation_block(
@@ -35,18 +52,18 @@ def quantize_activation_block(
     mode: str = "fp8",
     group_size: int = 32,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Pack a `[seq_len, width]` float32 boundary state into compact bytes."""
+    """Pack a `[seq_len, ...]` (`>=2D`) float32 boundary state into compact overflow-proof bytes."""
     arr = np.asarray(hidden_f32, dtype=np.float32)
-    if arr.ndim != 2:
-        raise ValueError(f"Boundary hidden state must be 2D [seq_len, width], got {arr.shape}")
-    seq_len, width = int(arr.shape[0]), int(arr.shape[1])
+    if arr.ndim < 2:
+        raise ValueError(f"Boundary hidden state must be >=2D [seq_len, ...], got {arr.shape}")
+    shape = [int(d) for d in arr.shape]
 
     if mode == "bf16":
         u16 = np.ascontiguousarray(f32_to_bf16_u16(arr))
         payload = u16.tobytes()
-        return payload, {"mode": "bf16", "shape": [seq_len, width], "group_size": 0, "pad": 0}
+        return payload, {"mode": "bf16", "shape": shape, "group_size": 0, "pad": 0}
 
-    flat = arr.reshape(-1)
+    flat = np.nan_to_num(arr.reshape(-1), nan=0.0, posinf=3.0e38, neginf=-3.0e38)
     pad = (-len(flat)) % group_size
     if pad:
         flat = np.pad(flat, (0, pad))
@@ -54,38 +71,42 @@ def quantize_activation_block(
     num_groups = groups.shape[0]
 
     if mode == "fp8":
-        # Symmetric high-dynamic-range Group-32 Block-8 (absmax / 127 -> int8 + fp16 scale)
+        # Symmetric high-dynamic-range Group-32 Block-8 with BF16 scale (immune to >65,504 FP16 overflow!)
         absmax = np.max(np.abs(groups), axis=1, keepdims=True)
-        scale = np.maximum(absmax / 127.0, 1e-8).astype(np.float16)  # [G, 1]
-        scale_f32 = np.maximum(scale.astype(np.float32), 1e-8)
+        scale_u16 = f32_to_bf16_u16(np.maximum(absmax / 127.0, 1e-12))  # [G, 1] uint16 BF16
+        scale_f32 = np.maximum(bf16_u16_to_f32(scale_u16), 1e-12)
         q_i8 = np.clip(np.rint(groups / scale_f32), -127, 127).astype(np.int8)
-        payload = scale.squeeze(-1).tobytes() + q_i8.tobytes()
+        payload = np.ascontiguousarray(scale_u16.squeeze(-1)).tobytes() + q_i8.tobytes()
         return payload, {
             "mode": "fp8",
-            "shape": [seq_len, width],
+            "scale_dtype": "bf16",
+            "shape": shape,
             "group_size": group_size,
             "num_groups": int(num_groups),
             "pad": int(pad),
         }
 
     if mode == "int4":
-        # Asymmetric Group-32 4-bit (2 nibbles per uint8 + fp16 scale & zero)
+        # Asymmetric Group-32 4-bit (2 nibbles per uint8 + BF16 scale & zero, immune to >65,504 FP16 overflow!)
         if group_size % 2 != 0:
             raise ValueError("int4 group_size must be even")
         g_min = groups.min(axis=1, keepdims=True)
         g_max = groups.max(axis=1, keepdims=True)
-        scale = np.maximum((g_max - g_min) / 15.0, 1e-8).astype(np.float16)
-        zero = g_min.astype(np.float16)
-        q_u8 = np.clip(
-            np.rint((groups - zero.astype(np.float32)) / np.maximum(scale.astype(np.float32), 1e-8)),
-            0,
-            15,
-        ).astype(np.uint8)
+        scale_u16 = f32_to_bf16_u16(np.maximum((g_max - g_min) / 15.0, 1e-12))
+        zero_u16 = f32_to_bf16_u16(g_min)
+        scale_f32 = np.maximum(bf16_u16_to_f32(scale_u16), 1e-12)
+        zero_f32 = bf16_u16_to_f32(zero_u16)
+        q_u8 = np.clip(np.rint((groups - zero_f32) / scale_f32), 0, 15).astype(np.uint8)
         packed = (q_u8[:, 0::2] & 0x0F) | ((q_u8[:, 1::2] & 0x0F) << 4)
-        payload = scale.squeeze(-1).tobytes() + zero.squeeze(-1).tobytes() + packed.tobytes()
+        payload = (
+            np.ascontiguousarray(scale_u16.squeeze(-1)).tobytes()
+            + np.ascontiguousarray(zero_u16.squeeze(-1)).tobytes()
+            + packed.tobytes()
+        )
         return payload, {
             "mode": "int4",
-            "shape": [seq_len, width],
+            "scale_dtype": "bf16",
+            "shape": shape,
             "group_size": group_size,
             "num_groups": int(num_groups),
             "pad": int(pad),
@@ -94,33 +115,40 @@ def quantize_activation_block(
     raise ValueError(f"Unknown boundary cache mode: {mode!r}")
 
 
+def _decode_scales_slice(buf: memoryview, scale_dtype: str) -> np.ndarray:
+    if scale_dtype == "bf16":
+        return bf16_u16_to_f32(np.frombuffer(buf, dtype=np.uint16))[:, None]
+    return np.frombuffer(buf, dtype=np.float16).astype(np.float32)[:, None]
+
+
 def dequantize_activation_block(raw_bytes: bytes | memoryview, meta: dict[str, Any]) -> np.ndarray:
-    """Unpack compact boundary state bytes back to `[seq_len, width]` float32."""
+    """Unpack compact boundary state bytes back to `[seq_len, ...]` float32."""
     mode = meta["mode"]
-    seq_len, width = int(meta["shape"][0]), int(meta["shape"][1])
-    total_elems = seq_len * width
+    shape = tuple(int(d) for d in meta["shape"])
+    total_elems = int(math.prod(shape))
 
     if mode == "bf16":
         u16 = np.frombuffer(raw_bytes, dtype=np.uint16, count=total_elems)
-        return bf16_u16_to_f32(u16).reshape(seq_len, width)
+        return bf16_u16_to_f32(u16).reshape(shape)
 
     gs = int(meta["group_size"])
     num_groups = int(meta["num_groups"])
+    sc_dt = str(meta.get("scale_dtype", "fp16"))
     mv = memoryview(raw_bytes)
 
     if mode == "fp8":
         scale_bytes = num_groups * 2
-        scales = np.frombuffer(mv[:scale_bytes], dtype=np.float16).astype(np.float32)[:, None]
+        scales = _decode_scales_slice(mv[:scale_bytes], sc_dt)
         q_i8 = np.frombuffer(mv[scale_bytes : scale_bytes + num_groups * gs], dtype=np.int8).reshape(
             num_groups, gs
         )
         rec = (q_i8.astype(np.float32) * scales).reshape(-1)[:total_elems]
-        return rec.reshape(seq_len, width)
+        return rec.reshape(shape)
 
     if mode == "int4":
         scale_bytes = num_groups * 2
-        scales = np.frombuffer(mv[:scale_bytes], dtype=np.float16).astype(np.float32)[:, None]
-        zeros = np.frombuffer(mv[scale_bytes : 2 * scale_bytes], dtype=np.float16).astype(np.float32)[:, None]
+        scales = _decode_scales_slice(mv[:scale_bytes], sc_dt)
+        zeros = _decode_scales_slice(mv[scale_bytes : 2 * scale_bytes], sc_dt)
         packed_len = num_groups * (gs // 2)
         packed = np.frombuffer(mv[2 * scale_bytes : 2 * scale_bytes + packed_len], dtype=np.uint8).reshape(
             num_groups, gs // 2
@@ -129,13 +157,13 @@ def dequantize_activation_block(raw_bytes: bytes | memoryview, meta: dict[str, A
         q[:, 0::2] = (packed & 0x0F).astype(np.float32)
         q[:, 1::2] = ((packed >> 4) & 0x0F).astype(np.float32)
         rec = (zeros + scales * q).reshape(-1)[:total_elems]
-        return rec.reshape(seq_len, width)
+        return rec.reshape(shape)
 
     raise ValueError(f"Unknown boundary cache mode: {mode!r}")
 
 
 class StemHostCache:
-    """Cgroup/UMA-safe L1 Host-RAM LRU cache of unpacked/packed boundary activations."""
+    """Cgroup/UMA-safe L1 Host-RAM LRU cache storing compact 2-byte `BF16` (`uint16`) boundary states."""
 
     def __init__(self, max_gb: float):
         self.max_bytes = max(0, int(float(max_gb) * (1024**3)))
@@ -143,9 +171,9 @@ class StemHostCache:
         self.hits = 0
         self.misses = 0
         self.evictions = 0
-        self._store: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._store: OrderedDict[str, np.ndarray] = OrderedDict()  # uint16 BF16 arrays
 
-    def get(self, key: str) -> np.ndarray | None:
+    def get_u16(self, key: str) -> np.ndarray | None:
         arr = self._store.get(key)
         if arr is None:
             self.misses += 1
@@ -154,10 +182,15 @@ class StemHostCache:
         self._store.move_to_end(key)
         return arr
 
-    def put(self, key: str, arr: np.ndarray) -> None:
+    def get(self, key: str) -> np.ndarray | None:
+        u16 = self.get_u16(key)
+        return bf16_u16_to_f32(u16) if u16 is not None else None
+
+    def put_u16(self, key: str, u16_arr: np.ndarray) -> None:
         if self.max_bytes <= 0:
             return
-        nbytes = int(arr.nbytes)
+        u16 = np.ascontiguousarray(u16_arr, dtype=np.uint16)
+        nbytes = int(u16.nbytes)
         if nbytes > self.max_bytes:
             return
         if key in self._store:
@@ -167,8 +200,13 @@ class StemHostCache:
             _, evicted = self._store.popitem(last=False)
             self.used_bytes -= int(evicted.nbytes)
             self.evictions += 1
-        self._store[key] = arr
+        self._store[key] = u16
         self.used_bytes += nbytes
+
+    def put(self, key: str, arr_f32: np.ndarray) -> None:
+        if self.max_bytes <= 0:
+            return
+        self.put_u16(key, f32_to_bf16_u16(arr_f32))
 
     def stats(self) -> dict[str, Any]:
         total = self.hits + self.misses
@@ -313,7 +351,6 @@ class PackedBoundaryCache:
             pack_path = self.dir / pack_name
             cur_size = 0
 
-        # Invalidate open mmap for this pack file before appending
         self._mmaps.pop(pack_name, None)
         digest = hashlib.sha256(raw_bytes).hexdigest()
         with pack_path.open("ab") as f:
@@ -336,28 +373,43 @@ class PackedBoundaryCache:
             self.flush_index()
         return entry
 
-    def get(self, key: str, *, verify_checksum: bool = False) -> np.ndarray:
-        """Read and dequantize a boundary activation `[seq_len, width]` float32 (via L1 LRU -> L2 mmap)."""
-        hit = self.l1_cache.get(key)
-        if hit is not None:
-            return hit
-
+    def _read_raw_slice(self, key: str, *, verify_checksum: bool = False) -> tuple[memoryview, CacheEntryMeta]:
         meta = self.entries.get(key)
         if meta is None:
             raise KeyError(f"Missing boundary cache key {key[:16]}... in {self.dir}")
-
         mm = self._mmaps.get(meta.pack_file)
         if mm is None:
             pack_path = self.dir / meta.pack_file
             mm = np.memmap(pack_path, dtype=np.uint8, mode="r")
             self._mmaps[meta.pack_file] = mm
-
         raw_slice = memoryview(mm[meta.offset : meta.offset + meta.length])
         if verify_checksum:
             obs = hashlib.sha256(raw_slice).hexdigest()
             if obs != meta.sha256:
                 raise RuntimeError(f"Corrupted boundary cache entry {key[:16]}: sha256 mismatch")
+        return raw_slice, meta
 
+    def get_bf16_u16(self, key: str, *, verify_checksum: bool = False) -> np.ndarray:
+        """Read boundary activation directly as compact 2-byte `uint16` BF16 bit-patterns (`0` float32 retention)."""
+        hit = self.l1_cache.get_u16(key)
+        if hit is not None:
+            return hit
+        raw_slice, meta = self._read_raw_slice(key, verify_checksum=verify_checksum)
+        if meta.quant_meta["mode"] == "bf16":
+            shape = tuple(int(d) for d in meta.quant_meta["shape"])
+            u16 = np.frombuffer(raw_slice, dtype=np.uint16, count=int(math.prod(shape))).reshape(shape).copy()
+        else:
+            u16 = f32_to_bf16_u16(dequantize_activation_block(raw_slice, meta.quant_meta))
+        self.l1_cache.put_u16(key, u16)
+        return u16
+
+    def get(self, key: str, *, verify_checksum: bool = False) -> np.ndarray:
+        """Read and dequantize a boundary activation `[seq_len, ...]` float32 (via BF16 L1 LRU -> L2 mmap)."""
+        hit = self.l1_cache.get_u16(key)
+        if hit is not None:
+            return bf16_u16_to_f32(hit)
+
+        raw_slice, meta = self._read_raw_slice(key, verify_checksum=verify_checksum)
         arr = dequantize_activation_block(raw_slice, meta.quant_meta)
         self.l1_cache.put(key, arr)
         return arr
@@ -374,7 +426,7 @@ class PackedBoundaryCache:
     def summary(self) -> dict[str, Any]:
         total_tokens = sum(int(m.quant_meta["shape"][0]) for m in self.entries.values())
         width = next(
-            (int(m.quant_meta["shape"][1]) for m in self.entries.values()),
+            (int(math.prod(m.quant_meta["shape"][1:])) for m in self.entries.values()),
             0,
         )
         bf16_equiv = total_tokens * width * 2
@@ -393,44 +445,60 @@ class PackedBoundaryCache:
         }
 
 
-class LayerPingPongBuffer:
-    """Disk-backed double buffer for layer-major prefix streaming when dataset activations exceed RAM."""
+def _auto_pingpong_ram_limit_bytes() -> int:
+    try:
+        ram_gb = psutil.virtual_memory().total / (1024**3)
+    except Exception:
+        ram_gb = 32.0
+    if ram_gb <= 36.0:
+        return 256 << 20   # 256 MiB cap on 24/32 GB MacBooks
+    if ram_gb <= 80.0:
+        return 512 << 20   # 512 MiB cap on 64 GB machines
+    return 2 << 30         # 2 GiB on >=96 GB machines
 
-    def __init__(self, work_dir: str | Path, in_memory_max_bytes: int = 2 << 30):
+
+class LayerPingPongBuffer:
+    """RAM-bounded BF16 (`2 B/elem`) + disk-spill double buffer for layer-major prefix streaming."""
+
+    def __init__(self, work_dir: str | Path, in_memory_max_bytes: int | None = None):
         self.work_dir = Path(work_dir)
         self.work_dir.mkdir(parents=True, exist_ok=True)
-        self.in_memory_max_bytes = in_memory_max_bytes
-        self._ram: dict[str, np.ndarray] = {}
+        self.in_memory_max_bytes = (
+            _auto_pingpong_ram_limit_bytes() if in_memory_max_bytes is None else int(in_memory_max_bytes)
+        )
+        self._ram: dict[str, np.ndarray] = {}  # Stored in 2-byte uint16 BF16!
         self._disk_mode = False
         self._total_bytes = 0
 
     def write(self, key: str, arr: np.ndarray) -> None:
-        f32 = np.ascontiguousarray(arr, dtype=np.float32)
-        if not self._disk_mode and (self._total_bytes + f32.nbytes <= self.in_memory_max_bytes):
+        u16 = arr if arr.dtype == np.uint16 else np.ascontiguousarray(f32_to_bf16_u16(arr))
+        if not self._disk_mode and (self._total_bytes + u16.nbytes <= self.in_memory_max_bytes):
             old = self._ram.get(key)
             if old is not None:
                 self._total_bytes -= old.nbytes
-            self._ram[key] = f32
-            self._total_bytes += f32.nbytes
+            self._ram[key] = u16
+            self._total_bytes += u16.nbytes
             return
-        # Spill cleanly to BF16 temp files on disk so arbitrarily large datasets never OOM RAM
         if not self._disk_mode:
             self._disk_mode = True
             for k_mem, v_mem in list(self._ram.items()):
-                self._save_bf16(k_mem, v_mem)
+                self._save_u16(k_mem, v_mem)
             self._ram.clear()
             self._total_bytes = 0
-        self._save_bf16(key, f32)
+        self._save_u16(key, u16)
 
-    def _save_bf16(self, key: str, f32: np.ndarray) -> None:
+    def _save_u16(self, key: str, u16: np.ndarray) -> None:
         p = self.work_dir / f"{key}.npz"
-        np.savez(p, u16=f32_to_bf16_u16(f32), shape=np.array(f32.shape, dtype=np.int64))
+        np.savez(p, u16=u16, shape=np.array(u16.shape, dtype=np.int64))
 
-    def read(self, key: str) -> np.ndarray:
+    def read_u16(self, key: str) -> np.ndarray:
         if not self._disk_mode and key in self._ram:
             return self._ram[key]
         with np.load(self.work_dir / f"{key}.npz") as z:
-            return bf16_u16_to_f32(z["u16"]).reshape(tuple(int(x) for x in z["shape"]))
+            return z["u16"].reshape(tuple(int(x) for x in z["shape"]))
+
+    def read(self, key: str) -> np.ndarray:
+        return bf16_u16_to_f32(self.read_u16(key))
 
     def cleanup(self) -> None:
         self._ram.clear()

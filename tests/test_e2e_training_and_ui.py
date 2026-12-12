@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -207,10 +209,26 @@ def test_observatory_web_ui_http_and_sse_endpoints(tmp_path: Path) -> None:
     th.start()
 
     try:
-        # 1. Serve Observatory HTML UI
+        # 1. Serve Observatory HTML UI (extract injected CSRF token!)
         with urllib.request.urlopen(f"{base}/", timeout=5) as r:
             html = r.read().decode("utf-8")
             assert "LayerStream Observatory" in html
+            m_tok = re.search(r'<meta name="layerstream-token" content="([^"]+)">', html)
+            assert m_tok is not None
+            csrf_tok = m_tok.group(1)
+
+        # 1b. Adversarial CSRF / Drive-By Browser RCE block: text/plain or missing token -> 403 Forbidden!
+        req_forbid = urllib.request.Request(
+            f"{base}/api/plan",
+            data=json.dumps({"model": "deepseek-v4.1-1017"}).encode(),
+            headers={"Content-Type": "text/plain", "Origin": "https://evil.example"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(req_forbid, timeout=5)
+        assert exc_info.value.code == 403
+
+        auth_headers = {"Content-Type": "application/json", "X-LayerStream-Token": csrf_tok}
 
         # 2. Hardware + presets API
         with urllib.request.urlopen(f"{base}/api/hardware", timeout=5) as r:
@@ -221,7 +239,7 @@ def test_observatory_web_ui_http_and_sse_endpoints(tmp_path: Path) -> None:
         req_plan = urllib.request.Request(
             f"{base}/api/plan",
             data=json.dumps({"model": "deepseek-v4.1-1017", "target_memory_gb": 64, "cache_dtype": "fp8"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(req_plan, timeout=5) as r:
@@ -232,7 +250,7 @@ def test_observatory_web_ui_http_and_sse_endpoints(tmp_path: Path) -> None:
         req_prev = urllib.request.Request(
             f"{base}/api/preview-data",
             data=json.dumps({"data": str(sample_data), "objective": "sft"}).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=auth_headers,
             method="POST",
         )
         with urllib.request.urlopen(req_prev, timeout=5) as r:

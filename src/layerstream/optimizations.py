@@ -306,7 +306,7 @@ def torch_chunked_seq_nll_and_topk(
     import torch
 
     with torch.no_grad():
-        B, S, _ = h_pre_norm_shifted.shape
+        B, S = h_pre_norm_shifted.shape[:2]
         dev = h_pre_norm_shifted.device
         valid = targets != IGNORE_INDEX
         n_sup_total = int(valid.sum().item())
@@ -371,7 +371,7 @@ def torch_detached_chunked_head_backward(
 
     targets = labels[:, 1:]
     h_fin_s = h_pre_norm[:, :-1]
-    B, S, _ = h_fin_s.shape
+    B, S = h_fin_s.shape[:2]
 
     valid_mask = (targets != IGNORE_INDEX).float()
     sup_counts = valid_mask.sum(dim=-1)

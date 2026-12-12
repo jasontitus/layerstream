@@ -175,7 +175,13 @@ def run_builtin_evaluation(
     )
 
     comparisons: list[dict[str, Any]] = []
-    if include_generations and config.eval.compare_generations:
+    generations_skipped_reason: str | None = None
+    has_prefix = True
+    if hasattr(backend, "streamer") and hasattr(backend, "boundary_layer"):
+        has_prefix = backend.streamer.has_local_prefix_shards(int(backend.boundary_layer))
+    if include_generations and config.eval.compare_generations and not has_prefix:
+        generations_skipped_reason = "prefix_shards_purged"
+    elif include_generations and config.eval.compare_generations:
         prompts = list(config.eval.compare_prompts)
         if not prompts and eval_subset:
             prompts = [ex.prompt_text for ex in eval_subset[:2] if ex.prompt_text.strip()]
@@ -216,6 +222,7 @@ def run_builtin_evaluation(
         "state_gain_t2": state_gain_t2,
         "depth_sweep": depth_sweep or None,
         "comparisons": comparisons,
+        "generations_skipped_reason": generations_skipped_reason,
     }
 
 
@@ -316,15 +323,21 @@ def run_external_engine_evaluation(
     if engine == "custom_cmd":
         if not config.eval.custom_command:
             raise ValueError("eval.engine='custom_cmd' requires eval.custom_command template")
-        formatted = config.eval.custom_command.format(
-            model=config.model,
-            adapter=export_manifest.get("peft_dir", ""),
-            peft_dir=export_manifest.get("peft_dir", ""),
-            mlx_dir=export_manifest.get("mlx_adapter_dir", ""),
-            sushi_dir=export_manifest.get("sushi_adapter_dir", ""),
-            project=str(output_dir),
-            out=str(eval_out),
-        )
+        # Safe literal token substitution so shell JSON braces (e.g. --compilation-config '{"mode":0}') never raise KeyError!
+        replacements = {
+            "{model}": str(config.model),
+            "{adapter}": str(export_manifest.get("peft_dir", "")),
+            "{peft_dir}": str(export_manifest.get("peft_dir", "")),
+            "{mlx_dir}": str(export_manifest.get("mlx_adapter_dir", "")),
+            "{sushi_dir}": str(export_manifest.get("sushi_adapter_dir", "")),
+            "{project}": str(output_dir),
+            "{out}": str(eval_out),
+        }
+        formatted = config.eval.custom_command
+        for token_k, token_v in replacements.items():
+            formatted = formatted.replace(token_k, token_v)
+        if "{{" in formatted and "}}" in formatted:
+            formatted = formatted.replace("{{", "{").replace("}}", "}")
         proc = subprocess.run(formatted, shell=True, capture_output=True, text=True, timeout=7200)
         parsed_scorecard = None
         for cand in ("scorecard.json", "summary.json", "results.json"):

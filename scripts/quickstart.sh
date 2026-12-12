@@ -4,13 +4,10 @@
 # Usage (from an authenticated gh/git shell):
 #   gh repo clone jasontitus/layerstream && cd layerstream && ./scripts/quickstart.sh
 #
-# Customize via environment variables:
-#   MODEL="Qwen/Qwen2.5-3B-Instruct" \
-#   DATA="examples/sft_sample.jsonl" \
-#   OBJECTIVE="sft" \
-#   STEPS="30" \
-#   PURGE_SHARDS="1" \
-#   ./scripts/quickstart.sh
+# Multi-round reuse is enabled by default:
+#   - Base model shards stay cached in HuggingFace Hub cache across rounds.
+#   - Boundary activations (.lscache) stay cached in ./caches/<binding> (Round 2+ skips Phase 1 in 0.0s!).
+#   - Optional: set PURGE_SHARDS=1 on ephemeral/distributed nodes to delete frozen prefix shards as they stream.
 
 set -euo pipefail
 
@@ -44,9 +41,15 @@ QUANT_MODE="${QUANT_MODE:-auto}"
 UI_PORT="${UI_PORT:-8765}"
 RUN_NAME="${RUN_NAME:-quickstart-$(date +%Y%m%d-%H%M%S)}"
 OUT_DIR="${OUT_DIR:-$REPO_DIR/runs/$RUN_NAME}"
-PURGE_FLAG=""
+
+PURGE_ARGS=()
 if [ "${PURGE_SHARDS:-0}" = "1" ]; then
-  PURGE_FLAG="--purge-prefix-shards"
+  PURGE_ARGS+=("--purge-prefix-shards")
+fi
+
+CACHE_ARGS=()
+if [ -n "${CACHE_DIR:-}" ]; then
+  CACHE_ARGS+=("--cache-dir" "$CACHE_DIR")
 fi
 
 echo "==> [3/4] Computing Hardware & Memory Fit Plan for $MODEL..."
@@ -55,7 +58,7 @@ uv run layerstream plan \
   --objective "$OBJECTIVE" \
   --quant-mode "$QUANT_MODE" \
   --cache-dtype "$CACHE_DTYPE" \
-  $PURGE_FLAG
+  "${PURGE_ARGS[@]+"${PURGE_ARGS[@]}"}"
 
 echo "==> [4/4] Launching detached training worker ($OUT_DIR) + LayerStream Observatory UI (http://127.0.0.1:$UI_PORT)..."
 uv run layerstream train \
@@ -66,23 +69,25 @@ uv run layerstream train \
   --quant-mode "$QUANT_MODE" \
   --cache-dtype "$CACHE_DTYPE" \
   --steps "$STEPS" \
-  $PURGE_FLAG \
+  "${CACHE_ARGS[@]+"${CACHE_ARGS[@]}"}" \
+  "${PURGE_ARGS[@]+"${PURGE_ARGS[@]}"}" \
   --detach
 
 echo ""
 echo "=================================================================="
 echo "  Training running in background: $OUT_DIR"
+echo "  Shared multi-round cache root:  $REPO_DIR/caches/"
 echo "  Watch live progress in browser: http://127.0.0.1:$UI_PORT"
 echo "  CLI commands:"
-echo "    uv run layerstream status $OUT_DIR"
-echo "    uv run layerstream stop   $OUT_DIR"
-echo "    uv run layerstream resume $OUT_DIR --steps 100 --detach"
+echo "    uv run layerstream status \"$OUT_DIR\""
+echo "    uv run layerstream stop   \"$OUT_DIR\""
+echo "    uv run layerstream resume \"$OUT_DIR\" --steps 100 --detach"
 echo "=================================================================="
 echo ""
 
-OPEN_FLAG=""
+UI_ARGS=(--workspace "$REPO_DIR" --port "$UI_PORT")
 if [ "${NO_BROWSER:-0}" = "1" ]; then
-  OPEN_FLAG="--no-open"
+  UI_ARGS+=("--no-open")
 fi
 
-exec uv run layerstream ui --workspace "$REPO_DIR" --port "$UI_PORT" $OPEN_FLAG
+exec uv run layerstream ui "${UI_ARGS[@]}"

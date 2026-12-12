@@ -1,56 +1,60 @@
 # LayerStream
 
-**Fine-tune models larger than device memory (`26B–975B`, including `DeepSeek-V4.1-Flash-1017 552B`, `Qwen4-35B-A3B`, `Inkling-975B`, `Inkling-2-Mini`, `Qwen3.8-Flash-Next 180B`, and `Llama-3.3-70B`) on `24 GB–128 GB` Apple Silicon Macs (`MLX`) and Linux NVIDIA GPUs (`CUDA`)** through space-efficient frozen-prefix pre-caching, ultra-low-bit quantization (`GSQ-RCO`, `STQ`, `EXL3`, `MXFP4`, `NF4`), a live Web Observatory UI, an Antigravity agent skill, and pluggable multi-engine evaluation (`builtin`, `sushi`, `vllm`, `llamacpp`, `openai_http`, `lm_eval`, `custom_cmd`).
+**Fine-tune models larger than device memory (`26B–975B`, including `DeepSeek-V4.1-Flash-1017 552B`, `Qwen4-35B-A3B`, `Inkling-975B`, `Inkling-2-Mini`, `Qwen3.8-Flash-Next 180B`, and `Llama-3.3-70B`) on `24 GB–128 GB` Apple Silicon Macs (`MLX`) and Linux NVIDIA GPUs (`CUDA`)** through space-efficient frozen-prefix pre-caching, ultra-low-bit quantization (`GSQ-RCO`, `STQ`, `EXL3`, `MXFP4`, `NF4`, `FP8`), a live Web Observatory UI, an Antigravity agent skill, and pluggable multi-engine evaluation (`builtin`, `sushi`, `vllm`, `llamacpp`, `openai_http`, `lm_eval`, `custom_cmd`).
 
 ---
 
 ## Copy-Paste One-Liners (Start Training + Open Live UI Immediately)
 
-> **Prerequisites:** Logged into `gh` (`gh auth login`) or SSH/HTTPS access to `jasontitus/layerstream`. `quickstart.sh` auto-installs `uv` if needed, syncs `.venv`, installs the `~/.agents/skills/layerstream` Antigravity skill, runs the hardware fit planner, starts detached training, and opens **LayerStream Observatory** at `http://127.0.0.1:8765`.
+> **Multi-Round Ready by Default:** Base `.safetensors` shards stay cached in your shared HuggingFace Hub cache and frozen-prefix activations (`.lscache`) automatically share `./caches/<model>_K<k>_<dtype>_<hash>/` across runs—so **Round 2+ skips Phase 1 pre-caching in `0.0s`** (or pre-caches only newly added dataset rows). Set `PURGE_SHARDS=1` (`--purge-prefix-shards`) on ephemeral or distributed nodes when you want frozen prefix shards deleted from an isolated staging folder as each layer finishes streaming.
 
-### 1. Instant 60-Second Smoke Run + Live UI (Works on Any `24 GB+` M5 MacBook or Linux GPU)
+### 1. Instant 30-Second Smoke Run + Live UI (Works on Any `24 GB+` M5 MacBook or Linux GPU)
 ```bash
 gh repo clone jasontitus/layerstream && cd layerstream && ./scripts/quickstart.sh
 ```
 
-### 2. `24 GB` M5 MacBook — Fine-Tune Oversized Models (`Inkling-2-Mini 26B`, `Qwen4-35B-A3B`, `Llama-3.3-70B`, or `DeepSeek-V4.1`)
-`PURGE_SHARDS=1` enables **incremental per-layer shard eviction** (deletes each `4–7 GB` frozen prefix `.safetensors` shard immediately after its layer streams into the `Block-FP8` boundary cache, keeping peak laptop SSD usage tiny):
-
+### 2. `24 GB` M5 MacBook — Fine-Tune Oversized Models Across Multiple Rounds
 ```bash
 # Qwen4-35B-A3B Looped-Depth SFT (~15.0 GB active on a 24 GB M5 MacBook):
 gh repo clone jasontitus/layerstream && cd layerstream && \
-  MODEL="Qwen/Qwen4-35B-A3B-FP8" DATA="examples/sft_sample.jsonl" OBJECTIVE="looped_sft" PURGE_SHARDS=1 STEPS=100 ./scripts/quickstart.sh
+  MODEL="Qwen/Qwen4-35B-A3B-FP8" DATA="examples/sft_sample.jsonl" OBJECTIVE="looped_sft" STEPS=100 ./scripts/quickstart.sh
+
+# Round 2 on the same machine (reuses shards + ./caches/* in 0.0s, jumps straight to Phase 2 training!):
+MODEL="Qwen/Qwen4-35B-A3B-FP8" DATA="/path/to/round2.jsonl" OBJECTIVE="looped_sft" STEPS=300 ./scripts/quickstart.sh
 
 # Llama-3.3-70B Suffix LoRA SFT via GSQ-RCO 2.25-bpw (~13.7 GB active on a 24 GB M5 MacBook):
-MODEL="meta-llama/Llama-3.3-70B-Instruct" DATA="/path/to/data.jsonl" PURGE_SHARDS=1 STEPS=100 ./scripts/quickstart.sh
+MODEL="meta-llama/Llama-3.3-70B-Instruct" DATA="/path/to/data.jsonl" STEPS=100 ./scripts/quickstart.sh
 
 # DeepSeek-V4.1-Flash-1017 (552B) Top-4 Coda SFT (K=36..39, ~16.3-17.7 GB active on a 24 GB M5 MacBook):
-MODEL="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw" DATA="/path/to/data.jsonl" PURGE_SHARDS=1 STEPS=100 ./scripts/quickstart.sh
+MODEL="beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw" DATA="/path/to/data.jsonl" STEPS=100 ./scripts/quickstart.sh
 ```
 
-### 3. `64 GB / 128 GB` Mac or Linux NVIDIA CUDA (`RTX PRO 6000 / H100 / H200`)
+### 3. `64 GB / 128 GB` Mac, Linux NVIDIA CUDA, or Ephemeral Distributed Workers
 ```bash
-# Linux CUDA one-liner (auto-installs CUDA PyTorch + PEFT + Accelerate):
+# Linux CUDA one-liner:
 git clone https://github.com/jasontitus/layerstream.git && cd layerstream && \
   MODEL="deepseek-ai/DeepSeek-V4.1-Flash-1017" DATA="/path/to/traces.jsonl" STEPS=300 NO_BROWSER=1 ./scripts/quickstart.sh
+
+# Optional ephemeral / distributed low-disk mode (stages & deletes frozen prefix shards per layer):
+PURGE_SHARDS=1 MODEL="meta-llama/Llama-3.3-70B-Instruct" DATA="/path/to/data.jsonl" STEPS=200 NO_BROWSER=1 ./scripts/quickstart.sh
 ```
 
 ---
 
-## How the `24 GB` M5 MacBook Flow Works Step-by-Step
+## How Peak RAM Stays Tight on a `24 GB` M5 MacBook
 
-On a **`24 GB` Unified Memory M5 MacBook** (`~4.0 GB` reserved for macOS/WindowServer, **`~20.0 GB` usable compute memory** + `512 MiB` tight Metal buffer cache ceiling):
+On a **`24 GB` Unified Memory M5 MacBook** (`~4.0 GB` reserved for macOS/WindowServer, **`~20.0 GB` usable compute memory** + `512 MiB` Metal buffer cache cap):
 
-1. **Auto-Plan (`layerstream plan`):** Detects `24 GB` Unified Memory + free SSD space, picks the optimal quantization (`MXFP4 4.25-bpw` for `26B–35B` MoEs, `GSQ-RCO 2.25-bpw` or `STQ-1.75bpw` for `70B–975B`), and chooses boundary layer `K` so Phase 2 stays safely within **`12.7–18.3 GB`** (zero macOS SSD swap!).
-2. **Incremental Shard-Streamed Pre-Cache (`layers 0 .. K-1`):**
-   - Fetches **1 `.safetensors` shard at a time**, loads **1 frozen layer (`1.0–4.4 GB` peak RAM)** onto the M5 GPU, advances the dataset's hidden states, frees the layer (`mx.clear_cache()`), and—with `--purge-prefix-shards`—**immediately deletes the completed frozen shard from the laptop SSD** before fetching the next shard.
-   - Packs boundary-`K` hidden states into a single `mmap` `.lscache` file in **Group-32 Block-FP8 (`1.06 B/elem`, `1.88×` smaller than BF16)** or **Block-INT4 (`0.625 B/elem`, `3.2×` smaller)**.
-3. **Fast Resident Suffix / Looped Training (`layers K .. N-1`):**
-   - Keeps `layers 0 .. K-1`, `embed_tokens`, and `20.5–189 GB` PLE/Engram lookup banks at **`0 GB` RAM**.
-   - Trains LoRA / QLoRA (or `--lora-rank 0` pure zero-LoRA recurrence bridges) with **256-token chunked Cross-Entropy (`<150 MB` logit memory)** while streaming live loss, validation NLL, `state_gain`, and memory gauges to `http://127.0.0.1:8765`.
-4. **Universal Multi-Engine Export & Eval:**
-   - Atomically checkpoints every `N` steps (safe pause via `layerstream stop` when closing your laptop lid, exact resume via `layerstream resume`).
-   - Exports simultaneously to **HuggingFace `peft/`** (`vLLM`, `Transformers`, `llama.cpp`), **`mlx_adapter/`** (`mlx_lm.generate`, `mlx_lm.server`), and **`sushi_adapter/`** (`sushi serve` + pre-fused BF16 dual-projection LoRA pairs).
+1. **Zero Full-Layer `float32` Spikes & Single-Layer Factory:**
+   - Streams `.safetensors` **one tensor / expert projection at a time** in 2-byte `BF16` or pre-packed `U32` / `FP8` / `STQ` (`fcntl(F_NOCACHE)` bypasses macOS Unified Buffer Cache fill; `POSIX_FADV_DONTNEED` on Linux) and instantiates **1 `DecoderLayer`** at a time instead of an `N`-layer full-model skeleton.
+   - Quantizes **both** standard `nn.Linear` and MoE `SwitchLinear` (`QuantizedSwitchLinear` on Metal; bit-packed `TorchPackedQuantLinear` on PyTorch) across `{2, 3, 4, 6, 8}` bits via `GSQ-RCO`.
+2. **Shared Overflow-Proof Packed Cache (`.lscache`):**
+   - Stores boundary-`K` hidden states (2D `[S, D]` or 3D `[S, HC, D]`) in single-file `mmap` packs using **Group-32 Block-FP8 (`1.06 B/elem`, `1.88×` smaller than BF16)** or **Block-INT4 (`0.625 B/elem`, `3.2×` smaller)** with overflow-proof `BF16` (`±3.4e38`) scales/zeros and a `BF16` L1 `StemHostCache`.
+3. **Checkpointed Suffix & Looped-Depth Training (`layers K .. N-1`):**
+   - Per-block activation checkpointing (`mlx.nn.checkpoint` on Apple Silicon; `torch.utils.checkpoint` + autograd-safe two-tier `meta` eviction on PyTorch) plus **256-token chunked Cross-Entropy (`<150 MB` logit memory)**.
+   - Full `sft`, `looped_sft` (Horizon-Conditioned `(pass_idx, rem_idx)` `WorkspaceEntry`, `--lora-rank 0` pure zero-LoRA bridges, `state_gain`), and `dpo` parity across both MLX and PyTorch, with CSRF-authenticated live telemetry at `http://127.0.0.1:8765`.
+4. **Exact Optimizer Resume & Multi-Engine Export:**
+   - Checkpoints persist trainable weights + `AdamW` moment states (`--resume` without loss spikes) and export simultaneously to **`peft/`**, **`mlx_adapter/`**, and **`sushi_adapter/`** (+ fused BF16 LoRA pairs).
 
 ---
 
@@ -78,8 +82,3 @@ uv run layerstream eval   runs/exp1 --engine builtin|sushi|vllm|llamacpp|openai_
 uv run layerstream cache  list|purge [path]
 uv run layerstream ui     --port 8765
 ```
-
-## Antigravity Agent Skill
-
-Installed automatically by `./scripts/quickstart.sh` into `~/.agents/skills/layerstream/SKILL.md` (source in [`.agents/skills/layerstream/`](.agents/skills/layerstream/)). Once installed, ask your agent from any directory:
-> *"Start LayerStream training on `Qwen/Qwen4-35B-A3B-FP8` with `my_data.jsonl`, open the Observatory UI, and evaluate with `sushi`."*

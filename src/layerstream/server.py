@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
+import secrets
 import threading
 import time
 import webbrowser
@@ -26,6 +28,7 @@ class StudioHTTPServer(ThreadingHTTPServer):
     def __init__(self, server_address: tuple[str, int], workspace_dir: str | Path = "."):
         self.supervisor = JobSupervisor(workspace_dir)
         self.ui_dir = Path(__file__).resolve().parent / "ui"
+        self.csrf_token = secrets.token_urlsafe(32)
         super().__init__(server_address, StudioRequestHandler)
 
 
@@ -52,6 +55,24 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
 
+    def _verify_post_csrf(self) -> tuple[bool, str]:
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if not ctype.startswith("application/json"):
+            return False, "POST requests require Content-Type: application/json"
+        sec_site = (self.headers.get("Sec-Fetch-Site") or "").lower()
+        if sec_site == "cross-site":
+            return False, "Rejected cross-site browser request"
+        origin = self.headers.get("Origin")
+        if origin:
+            o_host = (urlparse(origin).hostname or "").lower()
+            allowed_hosts = {"127.0.0.1", "localhost", "::1", str(self.server.server_address[0]).lower()}
+            if o_host not in allowed_hosts:
+                return False, f"Rejected untrusted Origin {origin!r}"
+        supplied_tok = self.headers.get("X-LayerStream-Token") or ""
+        if not supplied_tok or not hmac.compare_digest(supplied_tok, self.server.csrf_token):
+            return False, "Missing or invalid X-LayerStream-Token header"
+        return True, ""
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -60,10 +81,16 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             if path in ("/", "/index.html"):
                 html_path = self.server.ui_dir / "index.html"
-                body = html_path.read_bytes()
+                html_text = html_path.read_text(encoding="utf-8")
+                meta_tag = f'<meta name="layerstream-token" content="{self.server.csrf_token}">'
+                html_text = html_text.replace("<head>", f"<head>\n{meta_tag}", 1)
+                body = html_text.encode("utf-8")
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+                self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -153,6 +180,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
+        ok_csrf, reason = self._verify_post_csrf()
+        if not ok_csrf:
+            self._send_json({"error": f"Forbidden: {reason}"}, 403)
+            return
         try:
             body = self._read_json_body()
 

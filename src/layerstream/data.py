@@ -64,10 +64,15 @@ class SimpleTokenizerAdapter:
         if cfg_json.is_file():
             raw = json.loads(cfg_json.read_text())
             tc = raw.get("text_config", raw)
-            raw_eos = tc.get("eos_token_id", 2)
-            eos_id = int(raw_eos[0] if isinstance(raw_eos, list) else raw_eos)
-            raw_bos = tc.get("bos_token_id", None)
-            bos_id = int(raw_bos[0] if isinstance(raw_bos, list) else raw_bos) if raw_bos is not None else None
+            raw_eos = tc.get("eos_token_id")
+            if raw_eos is not None:
+                eos_val = raw_eos[0] if (isinstance(raw_eos, list) and raw_eos) else raw_eos
+                if eos_val is not None:
+                    eos_id = int(eos_val)
+            raw_bos = tc.get("bos_token_id")
+            if raw_bos is not None:
+                bos_val = raw_bos[0] if (isinstance(raw_bos, list) and raw_bos) else raw_bos
+                bos_id = int(bos_val) if bos_val is not None else None
 
         if tok_json.is_file():
             from tokenizers import Tokenizer
@@ -75,18 +80,32 @@ class SimpleTokenizerAdapter:
             tk = Tokenizer.from_file(str(tok_json))
             return cls(tk, eos_token_id=eos_id, bos_token_id=bos_id)
 
-        try:
-            from transformers import AutoTokenizer
-
-            at = AutoTokenizer.from_pretrained(str(model_path_or_id), trust_remote_code=False)
-            return cls(
-                at,
-                eos_token_id=at.eos_token_id if at.eos_token_id is not None else eos_id,
-                bos_token_id=at.bos_token_id,
+        has_local_tok_files = (not p.is_dir()) or any(
+            (p / fname).is_file()
+            for fname in (
+                "tokenizer.json",
+                "tokenizer.model",
+                "vocab.json",
+                "merges.txt",
+                "spiece.model",
+                "tiktoken.model",
             )
-        except Exception:
-            # Deterministic UTF-8 byte-level fallback for synthetic/unit-test models without remote download
-            return cls(_ByteFallbackTokenizer(vocab_size_hint), eos_token_id=eos_id, bos_token_id=bos_id)
+        )
+        if has_local_tok_files:
+            try:
+                from transformers import AutoTokenizer
+
+                at = AutoTokenizer.from_pretrained(str(model_path_or_id), trust_remote_code=False)
+                if at.encode("a"):
+                    return cls(
+                        at,
+                        eos_token_id=at.eos_token_id if at.eos_token_id is not None else eos_id,
+                        bos_token_id=at.bos_token_id,
+                    )
+            except Exception:
+                pass
+        # Deterministic UTF-8 byte-level fallback for synthetic/unit-test models without remote download
+        return cls(_ByteFallbackTokenizer(vocab_size_hint), eos_token_id=eos_id, bos_token_id=bos_id)
 
     def encode(self, text: str) -> list[int]:
         if hasattr(self.impl, "encode"):
@@ -108,10 +127,11 @@ class _ByteFallbackTokenizer:
     """Zero-dependency deterministic UTF-8 byte tokenizer used when a synthetic model folder has no tokenizer.json."""
 
     def __init__(self, vocab_size: int = 1024):
-        self.vocab_size = max(260, int(vocab_size))
+        self.vocab_size = max(16, int(vocab_size))
 
     def encode(self, text: str) -> list[int]:
-        return [min(self.vocab_size - 1, b + 4) for b in text.encode("utf-8")]
+        span = max(1, self.vocab_size - 4)
+        return [4 + (b % span) for b in text.encode("utf-8")]
 
     def decode(self, ids: list[int]) -> str:
         raw = bytes(max(0, min(255, i - 4)) for i in ids if i >= 4)
