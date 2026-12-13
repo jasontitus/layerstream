@@ -216,3 +216,13 @@ def test_speculative_counters_and_overlap():
     ) == {"attempts": 3, "accepts": 4, "drafted": 7, "plain": 1}
     overlap = runpy.run_path("scripts/probe-speculation.py")["overlap"]
     assert overlap([0, 1, 2, 3, 4, 5], [0, 9, 2, 3, 4, 5], 2) == {"tokens": 6, "hits": 2}
+
+
+def test_agreement_records_only_prefix_lengths_and_aggregate_matches():
+    report = runpy.run_path("scripts/probe-speculation.py")["agreement"]
+    same = report([1, 2, 3], [1, 2, 3])
+    assert same["prefix"] == 3 and same["identical"]
+    changed = report([1, 2, 3], [1, 2, 4, 5])
+    assert changed["prefix"] == 2 and not changed["identical"]
+    assert changed["old_length"] == 3 and changed["new_length"] == 4
+    assert set(changed) == {"prefix", "old_length", "new_length", "identical", "lookup"}

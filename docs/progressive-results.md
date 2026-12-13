@@ -33,3 +33,22 @@ The four stages took 1 h 51 min in total. The highest reported MLX peak was 16.9
 - **Reasoning.** Preserve native reasoning spans so the trainer can apply its stopping guard. Balance supervision between the long context and final program. Raise both arms to 32,768 completion tokens, including up to 28,672 reasoning tokens.
 - **Evaluation.** Prompt processing consumed approximately 146 seconds of 25,615 server seconds across the 16 answers, based on logged prefill rates. Full response reuse for unchanged controls and verified speculative decoding are higher priorities than prompt caching alone. On the first seven pairs, a 16-token suffix lookup from stock predicted 282 of 9,785 retokenized T=6 final-answer tokens. This measures neither reasoning overlap nor reuse between adjacent tuned checkpoints.
 - **Attribution.** Generate both arms again when the runner or budget changes. Compare LoopCD on and off at fixed T=6. Compare three and six passes with the same weights on separately authored single-file and multi-file repairs. Keep these diagnostics separate from model selection. This study uses one quantization and cannot determine whether a higher precision pack would perform better.
+
+### Where the time went
+
+Of the 9 h 01 min recorded across training and evaluation, training took 20.5% and evaluation took 79.5%. This excludes constructing the data and external experiments. If the same stock answers could be used again, removing only stock generation would leave 6 h 25 min of work. Evaluation would still account for about 71%. The next run changes both the engine and token budget so the control must be regenerated.
+
+## Sushi upgrade and speculative decoding probes
+
+Two independent coding prompts used high effort with a deliberately short cap of 341 reasoning tokens and 512 completion tokens. The 36,864 context and 46 GiB memory budget matched between arms. Each process booted once per prompt and setting. These are short diagnostic runs, one observation per cell. The numbers are server-reported decode rates, excluding startup, prompt processing and test execution.
+
+| Prompt and model | 0b32741d serial | 81f6adee serial | 81f6adee with DSpark | Same output with drafting on the new build |
+|---|---:|---:|---:|---|
+| 1 · stock | 9.0 | 10.5 | 10.8 | Yes |
+| 1 · T=6 | 5.8 | 5.8 | 6.3 | Yes |
+| 2 · stock | 9.3 | 9.7 | 10.0 | No |
+| 2 · T=6 | 5.8 | 6.0 | 6.4 | No |
+
+All four serial outputs changed across builds. This small sample suggests very little improvement from the engine update alone at T=6. With drafting on the newer build, both first-prompt digests matched. Both second-prompt digests differed and the T=6 answer ran out of tokens with DSpark. A separate check kept DSpark loaded and switched drafting per request. The stock reasoning matched for the first 270 retokenized tokens and the final code matched. At T=6 the reasoning matched for 330 tokens and the program for only three. The disagreement began before the reasoning limit. The one-token difference in the old forced-close log message also appeared on matched outputs. That log included different amounts of forced text and cannot identify the cause. Use serial decoding for the scored comparison.
+
+Run `scripts/probe-speculation.py` with `--serial-only` on the older binary, then with the default settings on the new binary, then with `--loaded --start 1` for the final diagnostic. Use different output files. These are separate from the scored development and holdout sets.

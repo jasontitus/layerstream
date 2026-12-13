@@ -67,10 +67,13 @@ A fourth arm runs T=6 with LoopCD explicitly disabled. This isolates the decodin
 
 ### Matched rerun after an engine change
 
-For the upstream Sushi 6ce24273 study, add `--binary /path/to/zig-out/bin/sushi --long-budget` to the preparation command. This disables stock reuse, pins the selected binary and its Metal library, and runs both arms at 36,864 context with 32,768 completion tokens including up to 28,672 reasoning tokens. The primary comparison is within this new round. Earlier scores have a different runner and budget.
+For the upstream Sushi 81f6adee study, add `--binary /path/to/zig-out/bin/sushi --long-budget` to the preparation command. This disables stock reuse, pins the selected binary and its Metal library, and runs both arms at 36,864 context with 32,768 completion tokens including up to 28,672 reasoning tokens. The primary comparison is within this new round. Earlier scores have a different runner and budget.
 
 ### Checking speculative decoding
 
 Use `scripts/probe-speculation.py PARENT BINARY OUTPUT.json` after a completed study. It runs two non-benchmark prompts with alternating order and fresh servers at stock and T=6. It compares the full returned reasoning and answer bytes, finish reason and token count by digest, requires actual DSpark attempts for a positive result, and records response and wall times. A short probe cannot guarantee agreement on long answers. Pass `--dspark` to the **preparation** command to lock native MTP on for both study arms. This always forces new stock generations.
 
 Use `--candidate NEW_STUDY` with the probe to compare two trained T=6 checkpoints with identical inference settings. The report includes exact prefix lengths and matches obtained by looking up the most recent suffix of length 4, 8 or 16 in the earlier tokenized response. This diagnostic uses retokenized returned text and stores aggregate counts and digests. It measures reuse potential, not accepted draft tokens or a measured speedup. Do not substitute a cached draft for fresh verification. The layer-39 replay path does not support a changed recurrent core.
+
+
+Pass `--loaded` to the speculation probe to keep the DSpark weights resident in both processes and change only `enable_mtp` on each request. The default compares a load without DSpark to a load with DSpark. Those two load configurations can use different numerical kernels. Compare the channel digests and first divergent positions before attributing an answer change to speculation. Use `--start 1` to repeat just the second prompt.

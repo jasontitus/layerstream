@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import runpy
 import time
 from pathlib import Path
@@ -23,11 +24,26 @@ def overlap(prior, now, width):
     return dict(tokens=len(now), hits=hits)
 
 
-def trial(folder, config, depth, enabled, i, encoder):
-    p = dict(config, dspark=enabled)
+def agreement(a, b):
+    prefix = next((k for k, (u, v) in enumerate(zip(a, b)) if u != v), min(len(a), len(b)))
+    return dict(
+        prefix=prefix,
+        old_length=len(a),
+        new_length=len(b),
+        identical=a == b,
+        lookup={str(n): overlap(a, b, n) for n in (4, 8, 16)},
+    )
+
+
+def trial(folder, config, depth, enabled, i, encoder, loaded=False):
+    p = dict(config, dspark=enabled or loaded)
     body = payload(p, dict(starter_code="", question_content=""))
+    if loaded:
+        body["enable_mtp"] = enabled
     body["messages"][0]["content"] = PROMPTS[i]
     label = f"probe-{i}-t{depth}-spec{int(enabled)}"
+    if loaded:
+        label += "-loaded"
     started = time.monotonic()
     with api["sushi"](folder, p, depth > 1, label, depth=depth) as (port, log):
         begin = time.monotonic()
@@ -48,6 +64,9 @@ def trial(folder, config, depth, enabled, i, encoder):
         spec = api["speculation"](text)
         if not enabled and spec and spec["attempts"]:
             raise ValueError("Unexpected speculation")
+    timing = re.findall(
+        r"prefill: ([\d.]+) tok/s, decode: ([\d.]+) tok/s", log.read_text(errors="replace")
+    )
     rec = dict(
         label=label,
         tokens=item["tokens"],
@@ -55,7 +74,10 @@ def trial(folder, config, depth, enabled, i, encoder):
         wall_s=time.monotonic() - started,
         tps=item["tokens"] / secs,
         spec=spec,
+        decode_tps=float(timing[-1][1]) if timing else None,
         finish=item["finish_reason"],
+        reasoning_sha=digest(internal),
+        answer_sha=digest(item["text"]),
         digest=digest([internal, item["text"], item["finish_reason"], item["tokens"]]),
     )
     print(label, rec["tokens"], round(rec["tps"], 2), spec, flush=True)
@@ -73,8 +95,12 @@ def main(args):
     )
     enc = Encoder(Path(p["model"])).encoder
     rows = []
-    for i in range(args.prompts):
-        if args.candidate:
+    for i in range(args.start, args.prompts):
+        if args.serial_only:
+            for depth in (1, 6):
+                rec, _ = trial(args.parent, p, depth, False, i, enc)
+                rows.append(rec)
+        elif args.candidate:
             results = [
                 trial(folder, p, 6, args.dspark, i, enc) for folder in (args.parent, args.candidate)
             ]
@@ -82,21 +108,21 @@ def main(args):
             comparison = {}
             for j, channel in enumerate(["reasoning", "answer"]):
                 a, b = [ids[j] for _, ids in results]
-                prefix = next(
-                    (k for k, (u, v) in enumerate(zip(a, b)) if u != v), min(len(a), len(b))
-                )
-                comparison[channel] = dict(
-                    prefix=prefix, lookup={str(n): overlap(a, b, n) for n in (4, 8, 16)}
-                )
+                comparison[channel] = agreement(a, b)
             rows.append(dict(records=records, overlap=comparison))
         else:
             for d in [1, 6]:
                 order = [False, True] if (i + (d == 6)) % 2 == 0 else [True, False]
-                pair = {on: trial(args.parent, p, d, on, i, enc)[0] for on in order}
+                runs = {on: trial(args.parent, p, d, on, i, enc, args.loaded) for on in order}
+                pair = {on: runs[on][0] for on in order}
                 matched = pair[True]["digest"] == pair[False]["digest"]
                 engaged = bool(pair[True]["spec"] and pair[True]["spec"].get("attempts"))
                 result = dict(
                     depth=d,
+                    channels={
+                        name: agreement(runs[False][1][j], runs[True][1][j])
+                        for j, name in enumerate(["reasoning", "answer"])
+                    },
                     off=pair[False],
                     on=pair[True],
                     matched=matched,
@@ -122,6 +148,13 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--candidate", type=Path)
+    parser.add_argument(
+        "--serial-only", action="store_true", help="Measure a reference build with DSpark disabled"
+    )
+    parser.add_argument(
+        "--loaded", action="store_true", help="Load DSpark on both arms and switch it per request"
+    )
+    parser.add_argument("--start", type=int, choices=[0, 1], default=0)
     parser.add_argument("--dspark", action="store_true")
     parser.add_argument("--tokens", type=int, default=512)
     parser.add_argument("--prompts", type=int, choices=[1, 2], default=2)
