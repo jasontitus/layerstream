@@ -456,7 +456,13 @@ def test_mlx_stq_decoded_head_uses_both_rotations_and_scales(monkeypatch):
 
     head = Projection()
     monkeypatch.setattr(stq, "STQLinear", Projection)
-    monkeypatch.setattr(decoder, "decode", lambda tile, _: tile.reshape(128, -1))
+
+    def decode_tile(trellis, _, *, tn_off, tn_count, out_dtype):
+        assert trellis is head.trellis
+        assert out_dtype == mx.float32
+        return trellis[:, tn_off : tn_off + tn_count].reshape(128, -1)
+
+    monkeypatch.setattr(decoder, "decode", decode_tile)
     tiles = list(native_head.weight_tiles(head, mx))
     assert [t.shape for t in tiles] == [(4096, 128), (128, 128)]
     x = mx.array(rng.normal(size=(2, 128)).astype(np.float32))
