@@ -62,6 +62,17 @@ class StepRNGStreams:
         return random.Random((self.seed * 3_000_017) ^ (0x85EBCA6B + int(step) * 0xC2B2AE35))
 
 
+def sample_loop_depth(rng: random.Random, maximum: int, t2_prob: float, minimum: int = 2) -> int:
+    """Keep the T2 share fixed and spread the rest evenly across deeper passes."""
+    if maximum <= 1:
+        return 1
+    if minimum > 2:
+        return rng.randint(minimum, maximum)
+    if maximum == 2 or rng.random() < t2_prob:
+        return 2
+    return 3 if maximum == 3 else rng.randint(3, maximum)
+
+
 class TokenBudgetScheduler:
     """Independent `sup`/`ret` epoch cursors + dynamic `--pass-tokens` packing + long-row depth cap.
 
@@ -128,6 +139,7 @@ class TokenBudgetScheduler:
         *,
         max_train_passes: int = 3,
         t2_prob: float = 0.5,
+        min_train_passes: int = 2,
     ) -> tuple[list[list[TokenizedExample]], int]:
         """Return `(microbatches, sampled_depth)` respecting `pass_tokens` and `long_row_tokens`."""
         srng = self.rng_streams.batch_rng(step)
@@ -139,12 +151,7 @@ class TokenBudgetScheduler:
                 drawn_examples.extend(self._draw_sup(srng))
 
         # Sample loop depth T in {2..max_train_passes}
-        if max_train_passes <= 1:
-            depth = 1
-        elif max_train_passes == 2 or srng.random() < t2_prob:
-            depth = 2
-        else:
-            depth = min(3, max_train_passes)
+        depth = sample_loop_depth(srng, max_train_passes, t2_prob, min_train_passes)
 
         # Cap depth if any row exceeds long_row_tokens
         max_obs_tok = max((ex.seq_len for ex in drawn_examples), default=0)

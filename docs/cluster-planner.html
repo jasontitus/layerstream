@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LayerStream · Independent trial planner</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f1;color:#172e2a;font:16px/1.5 system-ui,sans-serif}main{margin:auto;max-width:975px;padding:42px 22px}header{max-width:760px}h1{font-size:clamp(27px,4.8vw,43px);letter-spacing:-.045em;line-height:1.1;margin:10px 0 14px}h2{font-size:19px;margin:0 0 14px}p{margin:8px 0 16px}.eyebrow{font-size:12px;font-weight:750;letter-spacing:.14em;color:#20675b}.box{border:1px solid #d7dfdb;background:white;border-radius:17px;padding:clamp(16px,3vw,26px);margin:20px 0}.grid,.numbers{display:grid;grid-template-columns:repeat(3,1fr);gap:20px}.numbers{margin:16px 0 28px}.numbers b{display:block;letter-spacing:-.045em;font-size:clamp(23px,3.6vw,34px);font-variant-numeric:tabular-nums}.numbers div:last-child b{color:#08705b}label,summary{font-weight:620;font-size:15px}input:not([type=checkbox]),select{display:block;border:1px solid #b1c4bc;border-radius:8px;width:100%;font:inherit;font-weight:450;margin-top:6px;padding:9px 10px;background:#fafbf9;color:inherit}summary{cursor:pointer;color:#166458}details{margin-top:20px}details .grid{margin-top:12px}input[type=checkbox]{accent-color:#146b5a;width:17px;height:17px;vertical-align:middle}small,.note,.numbers span{font-size:14px;color:#475d57}#message{color:#235950;background:#edf7f1;border-radius:9px;padding:13px;margin:22px 0 0}.lane{margin:15px 0}.label{display:flex;justify-content:space-between;gap:10px;align-items:baseline;margin-bottom:5px;font-size:14px}.label b{font-weight:650}.track{height:25px;background:#edf1ef;border-radius:6px;overflow:hidden;display:flex;gap:0}.job{background:#186956;box-shadow:inset -1px 0 0 #fff}.setup{background:repeating-linear-gradient(135deg,#d1dad6 0 4px,#e4ebe8 4px 8px)}.mini{background:#3e68b1}.extra{background:#a45315}.solo{background:#82908c}.axis{display:flex;justify-content:space-between;color:#53665f;font-size:12px;border-top:1px solid #ccd7d1;margin:14px 0 0;padding-top:5px}a{color:#136650}#error{color:#9f2c18}button{font:inherit;font-size:14px;border:1px solid #bfd1c9;border-radius:7px;background:#fff;color:#185342;padding:6px 10px;cursor:pointer;float:right}button:hover{background:#edf7f1}footer{max-width:830px}
+@media(max-width:630px){.grid{grid-template-columns:1fr;gap:12px}.numbers{gap:8px}.numbers span{font-size:12px}.label{font-size:13px}.numbers b{font-size:21px}main{padding:24px 12px}.label small{font-size:12px}}
+</style>
+<main>
+<header><div class="eyebrow">LAYERSTREAM &nbsp; / &nbsp; DEEPSEEK V4.1 FLASH 1017</div>
+<h1>How soon could the trials finish?</h1>
+<p>Compare independent versions of your training data. Each trial starts from the same base, runs ten updates and exports its own adapter.</p></header>
+<form class="box" id="settings"><button type="reset">Reset</button><h2>Plan the queue</h2>
+<div class="grid">
+<label>Data variants<input id="count" type="number" min="1" max="500" required value="8"></label>
+<label>M1 mini<select id="mini"><option value="warm">Already staged</option><option value="cold">Copy model first</option><option value="off">Offline</option></select></label>
+<label>Remote overhead per trial (s)<input id="overhead" type="number" value="0" step="any" min="0" max="3600" required></label>
+</div>
+<details><summary>Adjust timings or add a worker</summary>
+<div class="grid">
+<label>M2 Max seconds per trial<input id="mac" type="number" value="11.77" min="0.01" max="86400" step="any" required></label>
+<label>Mini seconds per trial<input id="miniTime" type="number" value="32.60" min="0.01" max="86400" step="any" required></label>
+<label>Mini initial copy (s)<input id="copy" type="number" value="198.79" min="0" max="86400" step="any" required></label>
+</div>
+<p><label><input type="checkbox" id="extra"> Add another compatible worker</label></p>
+<div class="grid" id="extraFields" hidden style="display:none">
+<label>Seconds per trial<input id="extraTime" type="number" value="11.77" min="0.01" max="86400" step="any" required disabled></label>
+<label>Initial setup (s)<input id="extraSetup" type="number" value="0" min="0" max="86400" step="any" required disabled></label>
+</div><small>Extra worker values are hypothetical. Enter your measured process time for the same job.</small>
+</details>
+<div id="error" role="alert"></div></form>
+<section class="box" id="forecast" aria-live="polite">
+<div class="eyebrow">ESTIMATED TRAINING TIME</div>
+<div class="numbers"><div><span>M2 Max alone</span><b id="baseline"></b></div><div><span>With helpers</span><b id="total"></b></div><div><span>Time saved</span><b id="saved"></b></div></div>
+<div id="lanes"></div><div class="axis"><span>Start</span><span id="end"></span></div>
+<small>Each colored segment is one trial. Stripes show initial setup. Gray space is idle time.</small>
+<p id="message"></p>
+</section>
+<footer class="note">
+<p><strong>Based on measured process times.</strong> The M2 Max used a 4 GB expert cache and the 8 GB mini used 1 GB. The default workload has four short training prompts and four validation prompts at layer 39, rank 4. Timing includes loading, validation and export. It excludes generating new answers, creating missing frozen states and scheduling overhead unless entered above.</p>
+<p>All variants must be ready at the start. Each machine runs one trial at a time. It can start a copy while another machine trains. No resource contention, retries or extra model loads beyond those timed are assumed. The planner chooses the next available finish time. No devices are contacted.</p>
+<p>The iPhone currently handles individual gradient operations. It cannot run a complete DeepSeek trial, so it adds no capacity here. <a href="cluster-plan.md">Read the device plan</a></p>
+</footer></main>
+<script>
+const el=id=>document.getElementById(id), num=id=>Number(el(id).value);
+function plan(n,nodes){
+ const all=nodes.map(node=>({...node,jobs:0,end:node.ready}));
+ for(let i=0;i<n;i++){
+   const first=all.reduce((a,b)=>((b.end+b.time)<(a.end+a.time)-1e-8?b:a));
+   first.jobs++; first.end=first.ready+first.jobs*first.time;
+ }
+ return {all,finish:Math.max(...all.map(node=>node.jobs?node.end:0))};
+}
+function seconds(s){return s>=1000?(s/60).toFixed(1)+' min':Number(s.toFixed(2))+' s'}
+function render(){
+ const extra=el('extra').checked;
+ el('extraFields').hidden=!extra;el('extraFields').style.display=extra?'':'none';
+ for(const k of ['extraTime','extraSetup'])el(k).disabled=!extra;
+ el('copy').disabled=el('mini').value!=='cold';el('miniTime').disabled=el('mini').value==='off';
+ const valid=el('settings').checkValidity();
+ el('forecast').hidden=!valid;
+ el('error').textContent=valid?'':'Check the highlighted field. Use 1–500 whole trials and positive trial times.';
+ if(!valid)return;
+ const n=num('count'), cost=num('overhead'), solo=n*num('mac');
+ const nodes=[{name:'M2 Max',time:num('mac'),ready:0,key:'mac'}];
+ if(el('mini').value!=='off')nodes.push({name:'M1 mini',time:num('miniTime')+cost,ready:el('mini').value==='cold'?num('copy'):0,key:'mini'});
+ if(extra)nodes.push({name:'Extra worker',time:num('extraTime')+cost,ready:num('extraSetup'),key:'extra'});
+ const {all,finish}=plan(n,nodes), gain=Math.max(0,solo-finish);
+ el('baseline').textContent=seconds(solo);el('total').textContent=seconds(finish);
+ el('saved').textContent=(100*gain/solo).toFixed(1)+'%';el('end').textContent=seconds(solo);
+ const lanes=el('lanes');lanes.replaceChildren();
+ for(const node of [{name:'Solo reference',key:'solo',jobs:n,time:num('mac'),ready:0,end:solo},...all]){
+   const lane=document.createElement('div');lane.className='lane';
+   const title=document.createElement('div');title.className='label';
+   const label=document.createElement('b'), right=document.createElement('small');
+   label.textContent=node.name;right.textContent=node.jobs?node.jobs+' trial'+(node.jobs===1?'':'s')+' · '+seconds(node.end):'No work assigned';
+   title.append(label,right);
+   const track=document.createElement('div');track.className='track';
+   function bar(t,c){const b=document.createElement('div');b.className=c;b.style.width=(100*t/solo)+'%';track.append(b)}
+   if(node.jobs&&node.ready)bar(node.ready,'setup');
+   for(let j=0;j<node.jobs;j++)bar(node.time,'job '+node.key);
+   lane.append(title,track);lanes.append(lane);
+ }
+ const earliest=Math.min(...nodes.map(x=>x.ready+x.time));
+ el('message').textContent=(gain>1e-8?'Splitting this queue saves about '+seconds(gain)+'. ':'The M2 Max can finish this queue alone just as quickly. ')+
+    'The first adapter could be ready in '+seconds(earliest)+'.';
+}
+el('settings').addEventListener('input',render);
+el('settings').addEventListener('reset',()=>setTimeout(render,0));
+el('settings').addEventListener('submit',e=>e.preventDefault());
+render();
+</script>
+</html>

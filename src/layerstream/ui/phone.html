@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#000000" />
+    <title>LayerStream · Gradient helper</title>
+    <link rel="stylesheet" href="/phone.css" />
+    <script src="/phone.js" defer></script>
+  </head>
+  <body>
+    <main>
+      <h1>LayerStream</h1>
+      <p id="state" role="status">Foreground gradient helper</p>
+      <div id="setup">
+        <p>
+          Connect only to your own trainer. The device receives small slices of private training data and
+          returns a partial LoRA gradient.
+        </p>
+        <label
+          >Pairing token<input
+            type="password"
+            id="token"
+            autocomplete="off"
+            autocapitalize="none"
+            spellcheck="false"
+        /></label>
+        <label><input id="gpu" type="checkbox" />Try WebGPU · experimental</label>
+        <p>CPU is the default for these small jobs. The trainer verifies every result.</p>
+      </div>
+      <p id="engine"></p>
+      <output id="count">0</output>
+      <p>Tiles delivered</p>
+      <p id="wake">Keep this page open. Switching apps pauses work.</p>
+      <button id="start">Start helping</button><button id="stop" hidden>Pause</button>
+    </main>
+  </body>
+</html>

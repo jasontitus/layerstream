@@ -1,0 +1,50 @@
+:root {
+  font:
+    16px/1.5 -apple-system,
+    system-ui;
+  color: #a2b1ae;
+  background: #000;
+  color-scheme: dark;
+}
+body {
+  margin: 0;
+  display: grid;
+  min-height: 100svh;
+  place-items: center;
+}
+main {
+  max-width: 26rem;
+  padding: 1.8rem;
+}
+h1 {
+  font-size: 1.2rem;
+  letter-spacing: -0.02em;
+  color: #76ac9d;
+}
+output {
+  font-size: 3rem;
+  font-variant-numeric: tabular-nums;
+}
+input,
+button {
+  font: inherit;
+  padding: 14px;
+  border: 1px solid #283b37;
+  background: #090f0e;
+  border-radius: 10px;
+  width: 100%;
+  box-sizing: border-box;
+}
+input[type='checkbox'] {
+  width: auto;
+  margin: 1.4rem 0.5rem 0 0;
+}
+button {
+  color: #7abca7;
+}
+body.working {
+  color: #74817e;
+}
+.working h1 {
+  color: #496560;
+}

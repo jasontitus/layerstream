@@ -66,6 +66,7 @@ class StreamingBackend(ABC):
         *,
         chunk_tokens: int = 256,
         adapter_enabled: bool = True,
+        track_questions: bool = False,
         loop_depth: int | None = None,
     ) -> dict[str, Any]:
         """Compute exact token-weighted NLL and perplexity over held-out cached boundary states."""

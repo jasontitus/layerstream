@@ -93,7 +93,7 @@ def test_e2e_sft_shard_purge_resume_and_peft_export(tmp_path: Path) -> None:
         grad_accum_steps=2,
         learning_rate=3e-3,
         save_every_steps=3,
-        cache=CacheConfig(cache_dtype="fp8", purge_prefix_shards=True, stem_ram_cache_gb=0.02),
+        cache=CacheConfig(cache_dtype="fp8", stem_ram_cache_gb=0.02),
         eval=EvalConfig(engine="builtin", eval_every_steps=3, compare_generations=False),
     )
 
@@ -101,8 +101,10 @@ def test_e2e_sft_shard_purge_resume_and_peft_export(tmp_path: Path) -> None:
     assert summary["state"] == "completed"
     assert summary["step"] == 6
 
-    # Exclusive frozen prefix shard 1 was deleted after pre-caching, while suffix shards 2 & 3 remain!
-    assert not (model_dir / "model-00001-of-00003.safetensors").exists()
+    # Simulate a receiver with only the suffix. Training must leave the local source intact.
+    prefix = model_dir / "model-00001-of-00003.safetensors"
+    assert prefix.exists()
+    prefix.rename(tmp_path / prefix.name)
     assert (model_dir / "model-00002-of-00003.safetensors").exists()
     assert (model_dir / "model-00003-of-00003.safetensors").exists()
 

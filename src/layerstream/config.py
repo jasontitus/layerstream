@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,9 @@ VALID_BACKENDS = ("auto", "mlx", "torch")
 VALID_OBJECTIVES = ("sft", "looped_sft", "dpo")
 VALID_QUANTS = (
     "auto",
+    "nvfp4",
+    "stq_4",
+    "mlx_affine4",
     "stq_175",
     "stq_270",
     "exl3",
@@ -31,12 +35,16 @@ VALID_EVAL_ENGINES = (
     "vllm",
     "llamacpp",
     "openai_http",
+    "mlx-serve", "mlx_lm", "ollama", "lmstudio",
     "lm_eval",
     "custom_cmd",
 )
 
 # Effective bits-per-weight (including group scales/metadata) for planning & RCO targets
 QUANT_EFFECTIVE_BPW: dict[str, float] = {
+    "nvfp4": 5.5,
+    "stq_4": 4.35,
+    "mlx_affine4": 4.5,
     "stq_175": 1.85,
     "stq_270": 2.80,
     "gsq_rco": 2.25,
@@ -152,16 +160,16 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         num_layers=48,
         hidden_size=2560,
         intermediate_size=8192,
-        vocab_size=151936,
-        num_attention_heads=32,
-        num_key_value_heads=4,
+        vocab_size=248320,
+        num_attention_heads=24,
+        num_key_value_heads=2,
         total_params_b=180.0,
         active_params_b=6.0,
         num_experts=512,
         num_experts_per_tok=10,
-        expert_intermediate_size=1024,
+        expert_intermediate_size=640,
         hc_streams=4,
-        offload_lookup_gb=51.2,  # 3-gram PLE table
+        offload_lookup_gb=51.2,
         min_safe_boundary=16,
         recommended_freeze_tail=4,
         native_quant="fp8",
@@ -170,18 +178,18 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         model_id="Qwen/Qwen4-35B-A3B-FP8",
         model_type="qwen4_moe",
         num_layers=40,
-        hidden_size=2560,
+        hidden_size=2048,
         intermediate_size=8192,
-        vocab_size=151936,
-        num_attention_heads=32,
-        num_key_value_heads=4,
+        vocab_size=248320,
+        num_attention_heads=16,
+        num_key_value_heads=2,
         total_params_b=35.0,
         active_params_b=3.4,
         num_experts=256,
         num_experts_per_tok=8,
-        expert_intermediate_size=1024,
+        expert_intermediate_size=512,
         hc_streams=4,
-        offload_lookup_gb=20.5,     # 20.5B Per-Layer N-gram Embedding (PLE) table at L2
+        offload_lookup_gb=20.48,
         min_safe_boundary=12,
         recommended_freeze_tail=4,  # Freeze L36..39 readout guard (CHANGELOG / REVIEW §5.3)
         native_quant="fp8",
@@ -206,21 +214,22 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
     ),
     "inkling-2-mini": ModelSpec(
         model_id="thinkingmachines/Inkling-2-Mini",
-        model_type="inkling2",
+        model_type="inkling2_loop_text",
+        hc_streams=4,
         num_layers=24,
-        hidden_size=2560,
+        hidden_size=2304,
         intermediate_size=6912,
-        vocab_size=131072,
+        vocab_size=201024,
         num_attention_heads=24,
         num_key_value_heads=8,
         total_params_b=26.4,
         active_params_b=3.4,
         num_experts=128,
         num_experts_per_tok=8,
-        expert_intermediate_size=1024,
-        min_safe_boundary=6,        # Block 1 (L0..5) prelude before native looped core (L6..17)
+        expert_intermediate_size=1152,
+        min_safe_boundary=18,
         recommended_freeze_tail=2,
-        native_quant="mxfp4",
+        native_quant="nvfp4",
     ),
     "qwen3.8-27b": ModelSpec(
         model_id="Qwen/Qwen3.8-27B",
@@ -306,6 +315,8 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
                 else MODEL_PRESETS["deepseek-v4.1-1017"]
             )
             native_q = "exl3" if "exl3" in key else ("gsq_rco" if "rco" in key else base.native_quant)
+            if "2.7bpw" in key and "stq" in key:
+                native_q = "stq_270"
             return dataclasses.replace(base, model_id=model_path_or_id, native_quant=native_q)
         if "qwen3.8" in key and "next" in key:
             return dataclasses.replace(MODEL_PRESETS["qwen3.8-flash-next"], model_id=model_path_or_id)
@@ -346,7 +357,11 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
             elif q_cfg.get("bits") == 8:
                 native_quant = "int8"
 
-        if (p / "stq_pack.json").is_file():
+        if raw.get("expert_quant", {}).get("format") == "stq" and m_type.startswith("qwen4"):
+            native_quant = "stq_4"
+        elif q_cfg.get("mode") == "affine" and q_cfg.get("bits") == 4 and m_type.startswith("qwen4"):
+            native_quant = "mlx_affine4"
+        elif (p / "stq_pack.json").is_file():
             native_quant = "stq_175"
         elif (p / "exl3_config.json").is_file():
             native_quant = "exl3"
@@ -365,13 +380,22 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
         offload_lookup_gb = 0.0
         min_safe_boundary = 0
         rec_freeze_tail = 0
+        if m_type.startswith("inkling2_loop"):
+            native_quant = "nvfp4"
+            min_safe_boundary, hc_streams = 18, 4
+        if m_type.startswith("deepseek_v41") and raw.get("expert_quant", {}).get("format") == "stq":
+            native_quant = "stq_270" if "2.7bpw" in p.name.lower() else "stq_175"
+            offload_lookup_gb = 202.76
+            min_safe_boundary = 39
         ple_ids = [int(x) for x in (cfg.get("ple_layer_ids") or [])]
         if ple_ids:
             ng_heads = max(1, (int(cfg.get("ngram_size", 3)) - 1) * int(cfg.get("heads_per_ngram", 8)))
             ng_base = int(cfg.get("ngram_vocab_size_base", 0) or 0)
             ple_dim = int(cfg.get("ple_embed_dim", hidden) or hidden)
             if ng_base > 0:
-                bytes_per_elem = 0.5625 if native_quant in ("nf4", "mxfp4") else 2.0
+                bytes_per_elem = 0.5625 if native_quant in ("nf4", "mxfp4", "mlx_affine4") else 2.0
+                if native_quant == "fp8":
+                    bytes_per_elem = 1.0
                 offload_lookup_gb = round((len(ple_ids) * ng_heads * ng_base * (ple_dim // ng_heads) * bytes_per_elem) / 1e9, 2)
             min_safe_boundary = max(min_safe_boundary, max(ple_ids), 12 if num_layers >= 32 else max(ple_ids))
         if m_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text") and num_layers >= 32:
@@ -435,9 +459,12 @@ class EvalConfig:
     eval_every_steps: int = 25
     max_eval_samples: int = 32
     compare_generations: bool = False  # Instant pre-cached NLL/state_gain by default; opt-in --gen-compare
+    generate_bank: bool = False  # Direct greedy answers for every selected validation prompt
     compare_prompts: list[str] = field(default_factory=list)
     max_new_tokens: int = 256
     temperature: float = 0.0
+    server_model: str | None = None
+    prompt_file: str | None = None
     server_url: str | None = None  # e.g. http://127.0.0.1:8000/v1 for vLLM / Sushi / llama.cpp
     lm_eval_tasks: list[str] = field(default_factory=list)  # e.g. ["gsm8k", "mmlu_redux"]
     custom_command: str | None = None  # Supports {model}, {adapter}, {project}, {out}
@@ -461,6 +488,7 @@ class RunConfig:
     # Layer-streaming & quantization
     boundary_layer: int | None = None  # None = auto-planned to fit memory comfortably
     pin_suffix_layers: int | None = None  # None = auto (all resident if fits, else two-tier stream)
+    stq_resident_gb: float = 0.0  # Optional GiB cap for decoded frozen Qwen4 suffix matrices.
     quant_mode: str = "auto"         # auto | stq_175 | stq_270 | exl3 | gsq_rco | mxfp4 | nf4 | bf16
     rco_target_bpw: float = 2.25     # Target average bits/weight when using GSQ-RCO allocator
 
@@ -477,8 +505,9 @@ class RunConfig:
 
     # Looped-depth & cross-repo optimizations (DeepSeek v4.1 / Flash-Next SFT-v2 / Qwen4-35B)
     loop_core_span: str | None = None  # e.g. "24-35" on DeepSeek-V4.1 or "12-27" on Qwen4-35B
+    min_train_passes: int = 2
     max_train_passes: int = 3
-    t2_prob: float = 0.50            # Sampling share of T=2 vs T=3 passes
+    t2_prob: float = 0.50            # Remaining mass is uniform across T=3..max_train_passes.
     kl_weight: float = 0.2
     kl_topk: int = 64
     gate_lr_mult: float = 15.0
@@ -494,6 +523,8 @@ class RunConfig:
     long_row_tokens: int = 24576     # Cap rows longer than this to long_row_max_passes
     long_row_max_passes: int = 2
     per_doc_ce: str = "mean"         # 'mean' | 'sqrt' (Flash-Next SFT-v2.1 sqrt doc-weighting)
+    cache_only: bool = False
+    require_cache: bool = False
     warmstart_from: str | None = None  # Donor checkpoint path (logs exact copied/skipped tensors)
 
     # DPO specific (when objective == 'dpo')
@@ -515,26 +546,108 @@ class RunConfig:
     # Checkpointing & tracking
     save_every_steps: int = 25
     save_total_limit: int = 3
+    early_stopping_patience: int = 0
+    phone_gradient: bool = False
+    phone_target: str = ""
+    native_workspace: str | None = None
+    native_model: str = ""
+    native_target: str = ""
+    deepseek_group_size: int = 1
+    deepseek_expert_cache_gb: int | None = None
+    deepseek_skip_prompt_experts: bool = False
+    native_rows: int = 128
+    native_timeout: float = 300
+    native_verify: bool = True
     tracker: str = "jsonl"           # jsonl | trackio | wandb
 
     cache: CacheConfig = field(default_factory=CacheConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
 
     def validate(self) -> None:
+        if type(self.deepseek_group_size) is not int or not 1 <= self.deepseek_group_size <= 8:
+            raise ValueError("DeepSeek group size must be 1–8")
+        size = self.deepseek_expert_cache_gb
+        if type(self.deepseek_skip_prompt_experts) is not bool:
+            raise ValueError("DeepSeek prompt expert skipping must be boolean")
+        if size is not None and (type(size) is not int or not 0 <= size <= 8):
+            raise ValueError("DeepSeek expert cache must be 0–8 GB")
+        if self.native_workspace is not None:
+            from .native_hub import name_of
+            if not isinstance(self.native_workspace,str) or not self.native_workspace.strip():
+                raise ValueError("Use an explicit native broker workspace")
+            name_of(self.native_model)
+            if (self.objective!="sft" or self.train_full_suffix or self.cache_only or self.lora_dropout
+                or self.phone_gradient or self.backend not in ("torch","mlx") or self.warmstart_from):
+                raise ValueError("Native sharing needs explicit MLX or torch LoRA SFT, no dropout, warm start or browser tiles")
+            if (
+                type(self.native_verify) is not bool
+                or type(self.native_rows) is not int
+                or not 1 <= self.native_rows <= 4096
+                or type(self.native_timeout) not in (int, float)
+                or not 0 < self.native_timeout <= 86400
+                or not isinstance(self.native_target, str)
+                or len(self.native_target) > 256
+                or (self.backend == "mlx" and self.native_target not in ("", "head"))
+                or (self.backend == "torch" and self.native_target and
+                    not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*",self.native_target))
+            ):
+                raise ValueError("Use valid native settings. MLX shares the head only, Torch shares dense LoRA sites.")
+        if type(self.early_stopping_patience) is not int or self.early_stopping_patience < 0:
+            raise ValueError("Patience must be a nonnegative number of validations")
+        if not isinstance(self.phone_target, str) or len(self.phone_target) > 256:
+            raise ValueError("Expected a projection name or path for phone_target")
+        if type(self.phone_gradient) is not bool or (
+            self.phone_gradient and (
+                self.objective != "sft" or self.train_full_suffix or self.cache_only
+                or not 1 <= self.lora_rank <= 32 or self.warmstart_from
+            )
+        ):
+            raise ValueError("Browser tiles require LoRA SFT with rank 1–32 and no warm start")
         if self.backend not in VALID_BACKENDS:
             raise ValueError(f"backend must be one of {VALID_BACKENDS}, got {self.backend!r}")
         if self.objective not in VALID_OBJECTIVES:
             raise ValueError(f"objective must be one of {VALID_OBJECTIVES}, got {self.objective!r}")
+        if not 0 <= self.stq_resident_gb < float("inf"):
+            raise ValueError("Use a finite nonnegative STQ memory budget")
+        if self.stq_resident_gb and (
+            self.backend not in ("auto", "mlx") or self.quant_mode not in ("auto", "stq_4")
+            or self.train_full_suffix or self.cache_only
+        ):
+            raise ValueError("Decoded weight caching needs frozen Qwen4 STQ matrices on MLX")
+        if self.objective == "looped_sft" and (
+            type(self.min_train_passes) is not int or type(self.max_train_passes) is not int
+            or not 2 <= self.min_train_passes <= self.max_train_passes
+            or not 0 <= self.t2_prob <= 1
+        ):
+            raise ValueError("Use 2 <= min_train_passes <= max_train_passes and a T2 probability between 0 and 1")
+        if self.objective == "looped_sft" and (
+            not self.eval.loop_eval_depths or any(
+                type(d) is not int or d < 1 for d in self.eval.loop_eval_depths
+            )
+        ):
+            raise ValueError("Use positive integer loop evaluation depths")
         if self.quant_mode not in VALID_QUANTS:
             raise ValueError(f"quant_mode must be one of {VALID_QUANTS}, got {self.quant_mode!r}")
         if self.cache.cache_dtype not in VALID_CACHE_DTYPES:
             raise ValueError(
                 f"cache_dtype must be one of {VALID_CACHE_DTYPES}, got {self.cache.cache_dtype!r}"
             )
+        if self.eval.generate_bank and (
+            self.backend not in ("auto", "mlx") or self.train_full_suffix or self.objective != "sft"
+            or self.eval.temperature != 0 or self.cache.purge_prefix_shards
+            or not resolve_model_spec(self.model).model_type.startswith("qwen4")
+        ):
+            raise ValueError("Direct answers require Qwen4 MLX LoRA SFT, greedy decoding and retained layers")
         if self.eval.engine not in VALID_EVAL_ENGINES:
             raise ValueError(
                 f"eval.engine must be one of {VALID_EVAL_ENGINES}, got {self.eval.engine!r}"
             )
+        if self.cache_only and self.require_cache:
+            raise ValueError("Choose either cache production or strict cache replay")
+        if self.require_cache and not self.cache.cache_dir:
+            raise ValueError("--require-cache needs an explicit --cache-dir")
+        if self.cache.purge_prefix_shards and Path(self.model).expanduser().exists():
+            raise ValueError("Prefix purging requires disposable remote staging. Local model files are protected.")
         if self.steps < 1:
             raise ValueError("steps must be >= 1")
         if self.batch_size < 1 or self.grad_accum_steps < 1:

@@ -190,15 +190,23 @@ def read_raw_tensor_slice(
     nbytes = off1 - off0
     file_off = base_offset + off0
 
-    fd = os.open(path, os.O_RDONLY)
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
     try:
         if evict_page_cache:
             _apply_fd_nocache_on_darwin(fd)
         buf = bytearray(nbytes)
         mv = memoryview(buf)
         read_so_far = 0
+        # Each reader owns a private descriptor. Windows lacks pread.
+        if not hasattr(os, "pread"):
+            os.lseek(fd, file_off, os.SEEK_SET)
         while read_so_far < nbytes:
-            chunk = os.pread(fd, nbytes - read_so_far, file_off + read_so_far)
+            remaining = nbytes - read_so_far
+            chunk = (
+                os.pread(fd, remaining, file_off + read_so_far)
+                if hasattr(os, "pread")
+                else os.read(fd, min(remaining, 8 << 20))
+            )
             if not chunk:
                 raise EOFError(f"Unexpected EOF reading tensor {name} from {path}")
             mv[read_so_far : read_so_far + len(chunk)] = chunk
@@ -293,6 +301,10 @@ class SafetensorsShardStreamer:
                 "config.json",
                 "model.safetensors.index.json",
                 "tokenizer.json",
+                "tokenizer-compat/tokenizer.json",
+                "hf_quant_config.json",
+                "merges.txt",
+                "vocab.json",
                 "tokenizer_config.json",
                 "special_tokens_map.json",
                 "tokenizer.model",
@@ -401,14 +413,21 @@ class SafetensorsShardStreamer:
             self._header_cache[shard_path] = cached
         return cached
 
+    def _text_key(self, key: str) -> bool:
+        if str(self.config.get("model_type", "")).startswith("qwen4"):
+            return key.startswith(("model.layers.", "model.embed_tokens.", "model.hyper_connection_mixer.",
+                                   "model.language_model.", "language_model.model.", "language_model.lm_head.",
+                                   "lm_head."))
+        return True
+
     def keys_for_layer(self, layer_idx: int) -> list[str]:
-        return [k for k in self.weight_map if tensor_layer_index(k) == layer_idx]
+        return [k for k in self.weight_map if tensor_layer_index(k) == layer_idx and self._text_key(k)]
 
     def keys_for_non_layer(self, kind: str) -> list[str]:
         """Return tensor names for `'embed'`, `'norm'`, or `'head'` (including HC / mixer modules)."""
         out: list[str] = []
         for k in self.weight_map:
-            if tensor_layer_index(k) is not None:
+            if tensor_layer_index(k) is not None or not self._text_key(k):
                 continue
             low = k.lower()
             if kind == "embed" and ("embed_tokens" in low or "wte" in low or low.startswith("embed.")):

@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Loop lab · LayerStream</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f6f7f6;color:#173635;font:15px/1.5 system-ui,sans-serif}
+main{max-width:1140px;margin:auto;padding:36px 24px 80px}
+h1{font-size:38px;letter-spacing:-.04em;margin:0}h2{font-size:20px;letter-spacing:-.02em;margin:28px 0 10px}
+p{max-width:84ch;margin:4px 0 18px;color:#536663}small,th,label{font-size:13px;font-weight:600;color:#536663}
+section,form{background:white;border:1px solid #dce3e0;border-radius:14px;padding:17px;overflow:auto}
+.line{display:flex;align-items:end;gap:14px;flex-wrap:wrap}select,input,button{font:inherit;border-radius:8px;padding:9px;border:1px solid #b7c7c3;color:#173635;background:white}
+input,select{display:block;margin-top:4px}button{cursor:pointer;font-weight:600}button.primary{background:#006558;color:white;padding:10px 18px;border:0}
+button:disabled{opacity:.45;cursor:default}label{display:block}input[type=checkbox]{display:inline;accent-color:#006558}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums;white-space:nowrap}
+td,th{padding:12px 9px;text-align:right;border-bottom:1px solid #e5ece9}
+td:first-child,th:first-child{text-align:left}
+tr:last-child td{border:none}td button{font-size:13px;padding:5px 9px;border-color:transparent}
+.pass{background:#dcf5ea;color:#005741}.cap{background:#fff1d4;color:#804807}.fail{background:#f9e2df;color:#942e28}
+td button:hover,td button.selected{outline:2px solid #304a4c;outline-offset:1px}
+.line label{flex:auto;min-width:0}#reference{max-width:100%}.line input:not([type=checkbox]),.line select{width:100%}
+#recipe{margin:15px 0;gap:10px}.pair{display:grid;gap:16px;grid-template-columns:1fr 1fr}.pair section{min-width:0}pre{font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere}
+summary{cursor:pointer;margin:14px 0;color:#006558;font-weight:600}
+#status{margin:12px 0 0;color:#006558}#brand{letter-spacing:.14em;font-weight:700;color:#006558}
+[hidden]{display:none!important}#family{width:250px;font-weight:650;font-size:16px}
+@media(max-width:700px){main{padding:20px 12px}section{padding:12px}.pair{grid-template-columns:1fr}h1{font-size:30px}}
+</style>
+<main><small id="brand">LAYERSTREAM &nbsp;/&nbsp; EXPERIMENTS</small>
+<div class="line" style="justify-content:space-between;margin-bottom:12px"><h1>Loop lab</h1><select aria-label="Model" id="family"></select></div>
+<p id="about"></p>
+<form id="setup" hidden>
+<div class="line"><label>Experiment<select id="mode"><option value="both">Train and grade</option><option value="fit">Train only</option><option value="eval">Grade a checkpoint</option></select></label>
+<label id="pick" hidden>Checkpoint<select id="checkpoint"></select></label><label>Passes<select id="depth"></select></label><button class="primary" id="run">Run trial</button></div>
+<label id="cd" hidden style="margin-top:12px"><input type="checkbox" id="omega"> Use LoopCD for generation (0.3 × the change from the previous pass)</label>
+<details><summary>Compare more depths</summary><div id="also" class="line"></div><small>Runs each depth in order from the same initial weights. Each fit uses its own optimizer.</small></details><div id="controls"><div class="line" id="recipe"></div>
+<details><summary>Training settings</summary><div class="line">
+<label>Updates<input id="steps" type="number" min="1" max="500" value="3"></label>
+<label>Learning rate<input id="lr" type="number" min="0.0000001" step="any" value="0.0001"></label>
+<label>Resident weights (GiB)<input id="resident" type="number" min="0" max="24" value="6"></label>
+<label>Gate multiplier<input id="gate" type="number" step="any" value="5"></label></div></details></div>
+<div id="status" role="status"></div></form>
+<div class="line" style="justify-content:space-between;margin:22px 0 12px"><h2>Generated programs</h2><label>Compare against<select id="reference"></select></label></div>
+<p>Three hard LiveCodeBench v6 development questions. Select a result to compare the code side by side. Changed counts programs with different text. A pass covers public examples only. A capped answer is incomplete.</p>
+<section><table id="board"></table></section>
+<div id="fits"></div>
+<h2 id="which"></h2><div class="pair" id="answers"></div>
+</main>
+<script>
+let db=/*STUDY*/null;
+const $=id=>document.getElementById(id), tok=db.token, names={qwen:"Qwen4 · 35B A3B",deepseek:"DeepSeek · Flash 1017"};
+const el=(tag,txt,cls)=>{let n=document.createElement(tag);if(txt!==undefined)n.textContent=txt;if(cls)n.className=cls;return n};
+function addRow(t,list,header=false){let tr=el("tr");for(let x of list){let cell=el(header?"th":"td");cell.append(x);tr.append(cell)}t.append(tr)}
+for(let f of db.models)$("family").add(new Option(names[f],f));
+for(let name of db.datasets){let l=el("label"),c=el("input");c.type="checkbox";c.value=name;c.checked=!$("recipe").children.length;l.append(c," "+name);$("recipe").append(l)}
+let selected=null;
+function settings(){
+ const ds=$("family").value==="deepseek",evalOnly=$("mode").value==="eval",d=$("depth");
+ let old=+d.value;d.replaceChildren();
+ for(let i=evalOnly?1:2;i<=(ds?8:3);i++)d.add(new Option(i===1?"Stock":String(i),i));
+ d.value=Array.from(d.options).some(o=>+o.value===old)?old:3;
+ $("also").replaceChildren();
+ for(let opt of d.options){
+   if(opt.value===d.value||opt.value==="1")continue;
+   let l=el("label"),box=el("input");box.type="checkbox";box.value=opt.value;l.append(box," T"+opt.value);$("also").append(l)
+ }
+ $("controls").hidden=evalOnly;
+ $("cd").hidden=!ds||d.value==="1"||$("mode").value==="fit";
+ $("pick").hidden=!evalOnly||d.value==="1";checkpoints();
+ $("about").textContent=ds?"Repeat layers 24–35. A six-pass fit trains five separate transitions. Using the original three-pass adapter beyond T3 repeats the last learned entry.":"Repeat layers 12–27. Only the entry and four cross-pass mixers are trained. All 40 base layers remain frozen.";
+}
+function checkpoints(){
+ const menu=$("checkpoint"),previous=menu.value;
+ menu.replaceChildren(new Option("Released",""));
+ for(let r of db.trials.filter(r=>r.family===$("family").value&&r.phase==="complete")){
+   menu.add(new Option(r.title+" · T"+r.depth+" · "+r.name,r.name))
+ }
+ if(Array.from(menu.options).some(opt=>opt.value===previous))menu.value=previous;
+}
+function render(){
+ checkpoints();
+ $("run").disabled=db.busy;$("status").textContent=db.status||"Ready · Runs locally on this machine";
+ let rows=db.trials.filter(r=>r.family===$("family").value);
+ let board=$("board"),menu=$("reference"),old=menu.value;
+ const controls=rows.filter(r=>r.answers?.length===db.ids.length);
+ menu.replaceChildren();
+ for(let r of controls)menu.add(new Option(r.title+" · T"+r.depth+" · "+r.name,r.name));
+ const base=controls.find(r=>r.name===old)||controls.find(r=>r.depth===1)||controls[0];
+ if(base)menu.value=base.name;
+ board.replaceChildren();addRow(board,["Trial","T","Passed","Gains / losses","Changed","Eval (s)","Round (s)",...db.ids],true);
+ const finished=rows.filter(r=>r.answers);
+ if(!finished.length)addRow(board,["No grades yet"]);
+ if(!selected&&finished.length){const last=finished.at(-1);selected=[last.name,last.answers[0].id]}
+ for(let r of finished){
+   let complete=r.answers.length===db.ids.length,ok=complete&&base&&base.answers.every((a,i)=>a.prompt_sha256===r.answers[i].prompt_sha256);
+   let wins=0,losses=0,changed=0;
+   let cells=db.ids.map((id,i)=>{
+      let a=r.answers[i];if(!a)return "…";
+      let pass=a.grade==="passed_public",cap=a.grade==="unfinished",was=base?.answers[i]?.grade==="passed_public";
+      if(ok&&a.text!==base.answers[i].text)changed++;if(pass&&!was)wins++;if(!pass&&was)losses++;
+      let btn=el("button",pass?"Pass":cap?"Cap":"Fail",pass?"pass":cap?"cap":"fail");
+      btn.title=a.tokens+" tokens · "+a.seconds.toFixed(1)+" s";btn.onclick=()=>{selected=[r.name,id];render()};
+      if(selected[0]===r.name&&selected[1]===id)btn.classList.add("selected");return btn;
+   });
+   addRow(board,[r.title,String(r.depth),complete?r.passed+"/"+db.ids.length:"In progress",ok&&r!==base?"+"+wins+" / −"+losses:"—",ok&&r!==base?String(changed):"—",r.seconds.toFixed(1),complete?(r.seconds+(r.fit_seconds||0)).toFixed(1):"…",...cells]);
+ }
+ let fits=rows.filter(r=>r.steps);$("fits").replaceChildren();
+ if(fits.length){
+   let table=el("table"),s=el("section");s.append(table);$("fits").append(el("h2","Training"),s);
+   addRow(table,["Data","T","Updates","Prefix hits","First-pass hits","Seconds","Peak MLX","Validation loss"],true);
+   for(let r of fits){let loss=r.scores.map(v=>v[r.depth]?.toFixed(4)).join(" → ");
+     addRow(table,[r.title,String(r.depth),r.done+"/"+r.steps,String(r.cache.reused??"—"),String(r.frozen_hits),r.fit_seconds.toFixed(1),r.peak.toFixed(2)+" GiB",loss||r.phase])}
+   $("fits").append(el("p","Fit time includes cache preparation and validation. Cache counts include validation rows. Loss uses separate reference examples. Compare generated programs above before choosing a checkpoint."));
+ }
+ $("answers").replaceChildren();$("which").textContent="";
+ if(selected){
+   $("which").textContent="Question "+selected[1];
+   for(let r of new Set([base,rows.find(x=>x.name===selected[0])])){
+     let a=r?.answers?.find(x=>x.id===selected[1]);if(!a)continue;
+     let s=el("section");s.append(el("strong",r.title+" · T"+r.depth),el("p",a.tokens+" tokens · "+a.seconds.toFixed(1)+" s · "+a.grade.replaceAll("_"," ")),el("pre",a.text));$("answers").append(s)
+   }
+ }
+}
+$("reference").onchange=render;$("family").onchange=()=>{selected=null;$("depth").replaceChildren();settings();render()};$("mode").onchange=settings;$("depth").onchange=settings;
+$("setup").onsubmit=async e=>{
+ e.preventDefault();$("run").disabled=true;
+ const data=Array.from(document.querySelectorAll("#recipe input:checked"),c=>c.value);
+ const payload={data,omega:!$("cd").hidden&&$("omega").checked?0.3:0,also:Array.from(document.querySelectorAll("#also input:checked"),c=>+c.value),checkpoint:$("pick").hidden?"":$("checkpoint").value};for(let k of ["mode","family"])payload[k]=$(k).value;for(let k of ["steps","lr","gate","depth","resident"])payload[k]=+$(k).value;
+ const res=await fetch("/trial",{method:"POST",headers:{"X-Lab":tok,"Content-Type":"application/json"},body:JSON.stringify(payload)});
+ if(!res.ok){$("run").disabled=false;alert((await res.json()).error);return}refresh()
+};
+async function refresh(){try{db=await(await fetch("/state")).json();render()}catch{$("status").textContent="Disconnected";$("run").disabled=true}}
+settings();render();if(tok){$("setup").hidden=false;setInterval(refresh,4000)}
+</script></html>

@@ -20,3 +20,7 @@ artifacts/
 *.sqlite
 *.db
 .DS_Store
+
+# Local training examples and immutable dataset snapshots
+/datasets/
+/.layerstream-native/

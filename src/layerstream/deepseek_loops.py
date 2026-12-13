@@ -1,0 +1,332 @@
+"""Full DeepSeek Flash 1017 recurrence with a boundary-20 cache and Sushi export."""
+
+import hashlib
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from .backends.deepseek_stq import _view
+from .deepseek_data import Encoder, prepare_dataset
+from .deepseek_eval import identity, prefix_identity, row, sha, tables
+
+
+def prefix_groups(examples, token_limit=4096):
+    group, size = [], 0
+    for ex in examples:
+        if group and (len(group) >= 4 or size + ex.seq_len > token_limit):
+            yield group
+            group, size = [], 0
+        group.append(ex)
+        size += ex.seq_len
+    if group:
+        yield group
+
+
+def supervision(ex, path, tokenizer, balance=False):
+    """Keep the native reasoning span even when only some targets contribute to CE."""
+    r = dict(row(ex, path), id=ex.example_id, kind="sup", mode="direct")
+    ids, start = ex.input_ids, r["loss_start"]
+    if ids[start - 1] != tokenizer.think_start:
+        return r
+    if ids[start:].count(tokenizer.think_end) != 1:
+        raise ValueError("Expected one supervised reasoning boundary")
+    end = ids.index(tokenizer.think_end, start)
+    n, answer = end - start, len(ids) - end - 1
+    if n < 1 or answer < 2 or ids[-1] != tokenizer.eos:
+        raise ValueError("Incomplete DeepSeek reasoning example")
+    r.update(mode="think", think_tokens=n, think_end=end)
+    if balance:
+        # Keep the full context. Sample evenly across the reasoning targets so
+        # the complete answer gets at least half the loss excluding the separator.
+        mask = [0] * end + [1] * (answer + 1)
+        k = min(n, answer)
+        for i in range(k):
+            mask[start + ((2 * i + 1) * n) // (2 * k)] = 1
+        r.update(loss_mask=mask, think_spans=[(start, end)])
+    return r
+
+
+def cache_rows(args, dataset, view, log, tokenizer):
+    import mlx.core as mx
+    from exl3_mlx import stqtrain
+    from exl3_mlx.prefix import engram_rows, producer, writer
+
+    root = args.model
+    config = json.loads((root / "config.json").read_text())
+    config = config.get("text_config", config)
+    fingerprint = [identity(root), prefix_identity(root), stqtrain.ENGINE_SEMANTICS, 20, "b20-v1"]
+    folder = (
+        args.cache / hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
+    )
+    folder.mkdir(exist_ok=True, parents=True)
+    examples = dataset.train + dataset.val
+    missing = []
+    for ex in {item.cache_key: item for item in examples}.values():
+        dest = folder / ex.cache_key
+        if dest.exists():
+            receipt = json.loads((dest / "receipt.json").read_text())
+            if receipt != {"key": ex.cache_key, "sha": sha(dest / "state.safetensors")}:
+                raise ValueError("DeepSeek boundary cache integrity check failed")
+        else:
+            missing.append(ex)
+    if missing:
+        source, token_map, layout = tables(root, config, engram_rows)
+        runner = producer.MlxPrefixProducer(
+            view,
+            config,
+            globals_path=str(view / "model-globals.safetensors"),
+            engram_source=source,
+            token_map=token_map,
+            layout=layout,
+            boundary=20,
+        )
+        for group in prefix_groups(missing):
+            hs, pres, states = runner.run(
+                [ex.input_ids[:-1] for ex in group],
+                log=lambda _: None,
+                on_layer=lambda layer, *_: log(
+                    "prefix", layer=layer, peak_gib=mx.get_peak_memory() / 2**30
+                ),
+            )
+            for ex, h, pre, state in zip(group, hs, pres, states, strict=True):
+                dest = folder / ex.cache_key
+                import tempfile
+
+                staged = Path(tempfile.mkdtemp(prefix="cache-", dir=folder))
+                writer.save_safetensors(
+                    staged / "state.safetensors", runner.entry_state(h, pre, state)
+                )
+                (staged / "receipt.json").write_text(
+                    json.dumps(dict(key=ex.cache_key, sha=sha(staged / "state.safetensors")))
+                )
+                staged.rename(dest)
+    log("cache", new=len(missing), reused=len(examples) - len(missing))
+    return [
+        supervision(ex, folder / ex.cache_key, tokenizer, getattr(args, "balance", False))
+        for ex in examples
+    ]
+
+
+def fit(args, log):
+    import mlx.core as mx
+    from exl3_mlx import block, loop, loop_sft
+    from exl3_mlx.precision import require_tier_a
+
+    class FixedDepth(loop_sft.LoopSFT):
+        def plan(self, step):
+            return [(group, args.depth) for group, _ in super().plan(step)]
+
+    mx.set_memory_limit(46 * 2**30)
+    mx.set_cache_limit(512 * 2**20)
+    require_tier_a()
+    root = args.model
+    meta = json.loads((args.adapter / "loop.json").read_text())
+    if (
+        meta["core"] != [24, 36]
+        or meta["coda"] != [36, 37]
+        or meta["control"]
+        or meta["lora_rank"] != 16
+    ):
+        raise ValueError("Expected the 1017 open-channel loop with two coda LoRAs")
+    if sha(args.adapter / "entry.safetensors") != meta["entry_sha256"]:
+        raise ValueError("Damaged source entry")
+    for role in ("core", "coda"):
+        if (
+            sha(args.adapter / role / "adapter.safetensors")
+            != meta["adapters"][role]["adapter_sha256"]
+        ):
+            raise ValueError(f"Damaged source {role} adapter")
+    encoder = Encoder(root)
+    ds = prepare_dataset(
+        args.data,
+        encoder,
+        val_data_path=args.validation,
+        max_seq_len=args.max_tokens,
+        seed=args.seed,
+    )
+    if not ds.train or not ds.val or ds.dropped_overlong:
+        raise ValueError("Empty split or dropped examples. Check --max-tokens")
+    view = args.out / "view"
+    if not view.exists():
+        view.mkdir()
+        _view(root, view)
+    elif not getattr(args, "resume_stage", False):
+        raise ValueError("Expected a new model view")
+    block.set_fast(prefetch=4, lazy_decode=True)
+    rows = cache_rows(args, ds, view, log, encoder.encoder)
+    log(
+        "supervision",
+        reasoning_rows=sum(r["mode"] == "think" for r in rows),
+        reasoning_tokens=sum(r.get("think_tokens", 0) for r in rows),
+        balanced=getattr(args, "balance", False),
+    )
+    mx.clear_cache()
+    block.set_fast(prefetch=4, lazy_decode=True, expert_cache_gb=args.resident_gb)
+    spec = loop.LoopSpec(
+        24,
+        36,
+        passes=max(meta["passes"], args.depth),
+        lora_mode="stem",
+        entry_rank=meta["entry_rank"],
+        seed=args.seed + 4242,
+        lora_rank=16,
+        coda_lora_layers=2,
+        delta_rms_match=meta["delta_rms_match"],
+    )
+    model = loop.LoopModel(view, spec, layers=range(21, 40), boundary=20, frozen_spec_layers=(20,))
+    stems = persistent_stems(args.cache / "first-pass")
+    model._stem_cache = stems
+    model.keep_ffn_side = False
+    model.stop_id, model.eos_id = encoder.encoder.think_end, encoder.encoder.eos
+    config = loop_sft.SFTConfig(
+        steps=args.steps,
+        rows_per_step=getattr(args, "batch", 1),
+        rows_per_pass=getattr(args, "batch", 1),
+        ret_frac=0,
+        scale=meta["lora_scale"],
+        max_train_passes=spec.passes,
+        seed=args.seed,
+        lr=args.lr,
+        gate_lr_mult=args.gate_mult,
+        lora_lr=args.lr * 0.3,
+        warmstart_loop=str(args.adapter),
+        warmstart_entry=str(args.adapter),
+        prog_margin_w=1.0,
+        lam_stop=getattr(args, "lam_stop", 0.0),
+        guard_eos=getattr(args, "lam_stop", 0.0) > 0,
+        stop_ce_mask_below=getattr(args, "stop_ce_mask_below", 0),
+    )
+    trainer = FixedDepth(model, rows[: len(ds.train)], [], config, args.out)
+    log("loaded", warmstart=trainer.warmstart_info, peak_gib=mx.get_peak_memory() / 2**30)
+
+    def validate(step):
+        start = time.monotonic()
+        scores = loop_sft.val_nll_multi(
+            model,
+            rows[len(ds.train) :],
+            sorted({1, 2, 3, args.depth}),
+            scale=config.scale,
+            batch=config.rows_per_pass,
+        )
+        log(
+            "validation",
+            step=step,
+            nll_by_T=scores,
+            seconds=time.monotonic() - start,
+            peak_gib=mx.get_peak_memory() / 2**30,
+        )
+
+    ckpt = None
+    if getattr(args, "resume_stage", False):
+        paths = sorted((args.out / "ckpt").glob("step-[0-9]*/state.json"))
+        if paths:
+            ckpt = paths[-1].parent
+            trainer.load(ckpt)
+            log("resumed", step=trainer.step)
+    if not trainer.step and not getattr(args, "skip_initial", False):
+        validate(0)
+    interval = getattr(args, "checkpoint_interval", 0)
+    for i in range(trainer.step, args.steps):
+        if getattr(args, "pause_file", None) and args.pause_file.exists():
+            if i and (ckpt is None or ckpt.name != f"step-{i:06d}"):
+                trainer.save()
+            log("paused", step=i)
+            raise SystemExit(75)
+        used = [r["id"] for group, _ in trainer.plan(i) for r in group]
+        metrics = trainer.train_step()
+        log("update", step=i + 1, rows=used, metrics=metrics, peak_gib=mx.get_peak_memory() / 2**30)
+        if interval and (i + 1) % interval == 0:
+            ckpt = trainer.save()
+            log("checkpoint", step=i + 1)
+    if ckpt is None or ckpt.name != f"step-{args.steps:06d}":
+        ckpt = trainer.save()
+    exporter = Path(loop.__file__).resolve().parents[2] / "tools" / "loop_export_sushi.py"
+    (args.out / "identity.json").write_text(json.dumps(identity(root)))
+    if (args.out / "adapter" / "loop.json").is_file():
+        if not getattr(args, "resume_stage", False):
+            raise ValueError("Unexpected existing export")
+    else:
+        subprocess.run(
+            [
+                sys.executable,
+                str(exporter),
+                str(ckpt),
+                "--out",
+                str(args.out / "adapter"),
+                "--base-identity",
+                str(args.out / "identity.json"),
+            ],
+            check=True,
+        )
+    log(
+        "export",
+        entry_steps=trainer.entry_steps,
+        sha=sha(args.out / "adapter" / "entry.safetensors"),
+    )
+    validate(args.steps)
+    log("first_pass", disk_hits=stems.disk_hits, disk_writes=stems.disk_writes, **stems.stats())
+
+
+def persistent_stems(folder, budget=1, disk_limit=2 * 2**30):
+    """Extend the trainer LRU with immutable pass-one and optional teacher states.
+
+    Each key contains the model-bound B20 folder, row token digest and sequence length.
+    No trained pass or trainable coda output is eligible for storage.
+    """
+    import shutil
+    import tempfile
+
+    import mlx.core as mx
+    from exl3_mlx import loop, stqtrain
+
+    version = [stqtrain.ENGINE_SEMANTICS, sha(Path(loop.__file__)), mx.__version__, "24:36-stem1"]
+    folder.mkdir(exist_ok=True, parents=True)
+
+    class PersistentStems(loop.StemHostCache):
+        disk_hits = 0
+        disk_writes = 0
+
+        def path(self, key):
+            digest = hashlib.sha256(json.dumps([version, key]).encode()).hexdigest()
+            return folder / digest
+
+        def get(self, key):
+            rec = super().get(key)
+            if rec is not None:
+                return rec
+            root = self.path(key)
+            if not root.exists():
+                return None
+            path = root / "first.safetensors"
+            if (root / "receipt").read_text() != root.name + " " + sha(path):
+                raise ValueError("Corrupt DeepSeek first pass cache")
+            data = mx.load(str(path))
+            rec = {"teacher_h": None, "teacher_pre": None}
+            rec.update({k: loop._mx_to_host(x) for k, x in data.items()})
+            super().put(key, rec)
+            self.disk_hits += 1
+            return rec
+
+        def put(self, key, rec):
+            stored = super().put(key, rec)
+            root = self.path(key)
+            size = loop._stem_rec_bytes(rec) + 16384
+            if not stored or root.exists() or shutil.disk_usage(folder).free < 3 * 2**30 + size:
+                return stored
+            if (
+                size + sum(p.stat().st_size for p in folder.glob("*/first.safetensors"))
+                > disk_limit
+            ):
+                return stored
+            staged = Path(tempfile.mkdtemp(dir=folder))
+            path = staged / "first.safetensors"
+            data = {k: loop._host_to_mx(v) for k, v in rec.items() if v is not None}
+            mx.save_safetensors(str(path), data)
+            (staged / "receipt").write_text(root.name + " " + sha(path))
+            staged.rename(root)
+            self.disk_writes += 1
+            return stored
+
+    return PersistentStems(budget)

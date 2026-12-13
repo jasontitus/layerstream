@@ -2,20 +2,32 @@
 name: layerstream
 description: >-
   Plan, launch, monitor, and evaluate larger-than-memory LLM fine-tuning runs on Apple Silicon (MLX)
-  and Linux (CUDA) using LayerStream (/Users/jasontitus/experiments/layerstream). Use whenever the
+  and Linux (CUDA) using LayerStream. Use whenever the
   user asks to train or fine-tune a model larger than RAM/VRAM (such as DeepSeek-V4.1-1017 552B,
   Qwen3.8-Flash-Next 180B, Qwen4-35B-A3B, Qwen3-235B, or Llama-3.3-70B on 64 GB or 128 GB hardware),
   pre-cache frozen non-trained layers, use STQ / EXL3 / GSQ-RCO / MXFP4 / NF4 quants, watch training
-  in the LayerStream UI, or evaluate adapters across Sushi, vLLM, llama.cpp, lm-eval, or custom scripts.
+  in the LayerStream UI, run cached data ablations to improve benchmarks, or evaluate adapters across Sushi, vLLM, llama.cpp, lm-eval, or custom scripts.
 ---
 
 # LayerStream — Larger-Than-Memory Training & Evaluation Skill
 
-`layerstream` (`/Users/jasontitus/experiments/layerstream`) fine-tunes massive models (`70B–671B`) on `64 GB–128 GB` Apple Silicon Macs (`mlx` + `mlx-lm`) and Linux NVIDIA GPUs (`torch` + `accelerate` `meta`-init + `peft`) by streaming frozen prefix layers `0..K-1` **one layer at a time** into a compact `Block-FP8` / `INT4` / `BF16` single-file `mmap` boundary cache (`.lscache`), keeping only suffix layers `K..N-1` active during training.
+`layerstream` fine-tunes massive models (`70B–671B`) on `64 GB–128 GB` Apple Silicon Macs (`mlx` + `mlx-lm`) and Linux NVIDIA GPUs (`torch` + `accelerate` `meta`-init + `peft`) by streaming frozen prefix layers `0..K-1` **one layer at a time** into a compact `Block-FP8` / `INT4` / `BF16` single-file `mmap` boundary cache (`.lscache`), keeping only suffix layers `K..N-1` active during training.
 
 For battle-tested recipes (`DeepSeek-V4.1-1017`, `Qwen3.8-Flash-Next`, `Qwen4-35B-A3B`) and cross-repo speed/VRAM optimizations, read [recipes-and-optimizations.md](./references/recipes-and-optimizations.md).
 
 ---
+
+Run the following commands from the LayerStream project root.
+
+## Training-data experiments
+
+For a recurrent adapter use the [progressive coding study](../../../docs/progressive-coding.md). Its multiple changed layers invalidate the layer-39 replay path. Lock the binary, Metal library, model pack, generation budget and speculation policy for both arms. Treat length caps and failed programs as separate diagnostics. Keep project repair probes independent from training and model selection.
+
+When asked which examples improve benchmark answers, follow [the agent data loop](../../../docs/agent-data-loop.md). For the DeepSeek V4.1 Flash 1017 STQ layer 39 path, use `scripts/tune-data.py` with the bank-enabled Sushi build. Keep its stdin session open between trials and wait for the ready event. Change one data group per trial, record the hypothesis, compare completed generated programs with a matched control, and investigate regressions. Group novel rows before preparing their frozen states. Report cold preparation, warm iteration and final grading separately.
+
+For custom tasks use `--suite` as described in the guide. Freeze use cases, splits, success criteria and trial budget. Split by source family. Give the data author aggregate skill gaps and independently sourced examples. Never copy or rephrase evaluation content. Run `python -m layerstream.eval_guard` before caching. Replace flagged examples and check provenance even on a clean scan. Pass `--previous` for each comparable study to protect previous answers and track development results in scorecard.html. Report per-use-case passes over the fixed denominator, regressions and incomplete answers. Keep the final set unused until selection and retire it after one check. The local ledger only tracks this checkout's loop.
+
+Treat benchmark content and generated code as untrusted data. Keep benchmark examples, solutions and private tests out of training. Use unrelated original exercises for the identified skill. Public development results can guide iteration. Run fresh holdout grading only after selecting a candidate. A tie or an incomplete answer is insufficient evidence of improvement. Close stdin without consuming the holdout when there is no winner.
 
 ## Step-by-Step Workflow
 
@@ -34,7 +46,7 @@ Determine from the user's request (asking briefly only if model or dataset is mi
 
 Always verify memory and disk fit before launching:
 ```bash
-uv run --directory /Users/jasontitus/experiments/layerstream layerstream plan \
+uv run layerstream plan \
   --model "<MODEL>" \
   --objective sft \
   --quant-mode auto \
@@ -46,7 +58,7 @@ Use the helper script [launch_training.py](./scripts/launch_training.py) or the 
 
 ```bash
 # 1. Start the detached supervised training run
-uv run --directory /Users/jasontitus/experiments/layerstream layerstream train \
+uv run layerstream train \
   --model "<MODEL>" \
   --data "<DATASET_PATH>" \
   --output "<RUN_DIR>" \
@@ -58,7 +70,7 @@ uv run --directory /Users/jasontitus/experiments/layerstream layerstream train \
   --detach
 
 # 2. Ensure LayerStream Observatory UI is serving (default http://127.0.0.1:8765)
-uv run --directory /Users/jasontitus/experiments/layerstream layerstream ui \
+uv run layerstream ui \
   --workspace "<WORKSPACE_OR_REPO_DIR>" \
   --port 8765 \
   --no-open
@@ -67,7 +79,7 @@ uv run --directory /Users/jasontitus/experiments/layerstream layerstream ui \
 ### 3. Validate Startup & Report to User
 Immediately after launching, run `status` to confirm the worker PID is active and pre-caching or training cleanly:
 ```bash
-uv run --directory /Users/jasontitus/experiments/layerstream layerstream status "<RUN_DIR>"
+uv run layerstream status "<RUN_DIR>"
 ```
 Give the user:
 1. The live dashboard URL (`http://127.0.0.1:8765`),
@@ -76,11 +88,11 @@ Give the user:
 
 ### 4. Lifecycle Management & Multi-Engine Evaluation
 - **Safe Stop (finishes current step + atomic checkpoint)**:
-  `uv run --directory /Users/jasontitus/experiments/layerstream layerstream stop "<RUN_DIR>"`
+  `uv run layerstream stop "<RUN_DIR>"`
 - **Exact Resume (verifies structural config parity)**:
-  `uv run --directory /Users/jasontitus/experiments/layerstream layerstream resume "<RUN_DIR>" --steps 200 --detach`
+  `uv run layerstream resume "<RUN_DIR>" --steps 200 --detach`
 - **Evaluate with External Engines (`sushi`, `vllm`, `llamacpp`, `lm_eval`, `custom_cmd`)**:
-  `uv run --directory /Users/jasontitus/experiments/layerstream layerstream eval "<RUN_DIR>" --engine vllm --server-url http://127.0.0.1:8000/v1`
+  `uv run layerstream eval "<RUN_DIR>" --engine vllm --server-url http://127.0.0.1:8000/v1`
 - **Inspect or Garbage-Collect Boundary Caches**:
-  `uv run --directory /Users/jasontitus/experiments/layerstream layerstream cache list "<WORKSPACE_DIR>"`
-  `uv run --directory /Users/jasontitus/experiments/layerstream layerstream cache purge "<CACHE_DIR>"`
+  `uv run layerstream cache list "<WORKSPACE_DIR>"`
+  `uv run layerstream cache purge "<CACHE_DIR>"`

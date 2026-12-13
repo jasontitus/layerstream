@@ -15,17 +15,19 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from . import datasets
 from .config import MODEL_PRESETS, RunConfig, resolve_model_spec
-from .data import SimpleTokenizerAdapter, prepare_dataset
-from .evaluator import build_engine_launch_commands, run_external_engine_evaluation
-from .hardware import detect_hardware, plan_training_fit
-from .supervisor import JobSupervisor, read_run_snapshot
+from .hardware import HardwareProfile, detect_hardware, plan_training_fit
+from .nodes import describe, workers
+from .supervisor import JobSupervisor, jobs, read_run_snapshot
 
 
 class StudioHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, server_address: tuple[str, int], workspace_dir: str | Path = "."):
+        if server_address[0] not in ("localhost", "127.0.0.1"):
+            raise ValueError("Studio is local only. Use an SSH tunnel for remote access.")
         self.supervisor = JobSupervisor(workspace_dir)
         self.ui_dir = Path(__file__).resolve().parent / "ui"
         self.csrf_token = secrets.token_urlsafe(32)
@@ -50,6 +52,20 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > (
+            2**23
+            if self.path.startswith(
+                (
+                    "/api/datasets/",
+                    "/api/recipes/",
+                    "/api/lab/",
+                    "/api/experiments/",
+                    "/api/feedback/",
+                )
+            )
+            else 2**20
+        ):
+            raise ValueError("Request too large")
         if length <= 0:
             return {}
         raw = self.rfile.read(length)
@@ -65,15 +81,33 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin:
             o_host = (urlparse(origin).hostname or "").lower()
-            allowed_hosts = {"127.0.0.1", "localhost", "::1", str(self.server.server_address[0]).lower()}
-            if o_host not in allowed_hosts:
+            allowed_hosts = {
+                "127.0.0.1",
+                "localhost",
+                "::1",
+                str(self.server.server_address[0]).lower(),
+            }
+            if (
+                o_host not in allowed_hosts
+                or origin.lower() != "http://" + self.headers.get("Host", "").lower()
+            ):
                 return False, f"Rejected untrusted Origin {origin!r}"
         supplied_tok = self.headers.get("X-LayerStream-Token") or ""
         if not supplied_tok or not hmac.compare_digest(supplied_tok, self.server.csrf_token):
             return False, "Missing or invalid X-LayerStream-Token header"
         return True, ""
 
+    def _trusted_host(self):
+        host = self.headers.get("Host", "").lower()
+        allowed = {"127.0.0.1", "localhost", "[::1]", self.server.server_address[0]}
+        return host in {f"{name}:{self.server.server_port}" for name in allowed} or (
+            self.server.server_port == 80 and host in allowed
+        )
+
     def do_GET(self) -> None:
+        if not self._trusted_host():
+            self._send_json({"error": "Unexpected Host"}, 403)
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         qs = parse_qs(parsed.query)
@@ -88,8 +122,12 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.send_header("X-Frame-Options", "DENY")
-                self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+                )
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
@@ -123,7 +161,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     }
                     for k, v in MODEL_PRESETS.items()
                 ]
-                self._send_json({"hardware": hw.to_dict(), "presets": presets})
+                self._send_json(
+                    {
+                        "hardware": hw.to_dict(),
+                        "presets": presets,
+                        "workspace": str(self.server.supervisor.workspace_dir),
+                    }
+                )
+                return
+
+            if path == "/api/datasets":
+                self._send_json(datasets.library(self.server.supervisor.workspace_dir))
                 return
 
             if path == "/api/runs":
@@ -135,7 +183,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 if not run_dir:
                     self._send_json({"error": "Missing run_dir query parameter"}, 400)
                     return
-                self._send_json(read_run_snapshot(run_dir))
+                self._send_json(read_run_snapshot(self.server.supervisor.studio_run(run_dir)))
                 return
 
             if path == "/api/caches":
@@ -145,6 +193,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/events":
                 # Live Server-Sent Events (SSE) stream for active run + hardware telemetry!
                 run_dir = (qs.get("run_dir") or [""])[0]
+                if run_dir:
+                    self.server.supervisor.studio_run(run_dir)
                 once = (qs.get("once") or ["0"])[0] == "1"
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -160,8 +210,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         "hardware": detect_hardware(self.server.supervisor.workspace_dir).to_dict(),
                         "runs": self.server.supervisor.list_runs(),
                     }
-                    if run_dir and Path(run_dir).expanduser().exists():
-                        payload["active_run"] = read_run_snapshot(run_dir)
+                    payload["nodes"] = [
+                        describe("local", payload["hardware"]),
+                        *workers(self.server.supervisor.workspace_dir),
+                    ]
+                    if run_dir:
+                        payload["active_run"] = read_run_snapshot(
+                            self.server.supervisor.studio_run(run_dir)
+                        )
                     msg = f"data: {json.dumps(payload)}\n\n".encode("utf-8")
                     try:
                         self.wfile.write(msg)
@@ -174,6 +230,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             self._send_json({"error": f"Unknown endpoint {path}"}, 404)
+        except (ConnectionResetError, BrokenPipeError):
+            return
         except Exception as exc:
             self._send_json({"error": str(exc)}, 500)
 
@@ -181,21 +239,73 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         ok_csrf, reason = self._verify_post_csrf()
-        if not ok_csrf:
+        if not self._trusted_host() or not ok_csrf:
             self._send_json({"error": f"Forbidden: {reason}"}, 403)
             return
         try:
             body = self._read_json_body()
 
+            workspace = self.server.supervisor.workspace_dir
+            if path.startswith(
+                (
+                    "/api/experiments/",
+                    "/api/recipes/",
+                    "/api/lab/",
+                    "/api/feedback/",
+                    "/api/attribution/",
+                    "/api/deployment/",
+                    "/api/native_service/",
+                )
+            ):
+                from importlib import import_module
+
+                _, _, module, action = path.split("/")
+                handler = import_module(f".{module}", package=__package__).handle
+                self._send_json(handler(self.server.supervisor, action, body))
+                return
+            if path == "/api/datasets/import":
+                self._send_json(datasets.load_source(workspace, body["path"]))
+                return
+            if path == "/api/datasets/open":
+                self._send_json(datasets.open_version(workspace, body["version"]))
+                return
+            if path in ("/api/datasets/review", "/api/datasets/save"):
+                self._send_json(datasets.review(workspace, body, save=path.endswith("/save")))
+                return
+
             if path == "/api/plan":
                 hw = detect_hardware(self.server.supervisor.workspace_dir)
-                model_str = str(body.get("model") or "deepseek-v4.1-1017")
+                name = body.get("node") or "local"
+                if name != "local":
+                    worker = next(
+                        (
+                            n
+                            for n in workers(self.server.supervisor.workspace_dir)
+                            if n["name"] == name and n["online"]
+                        ),
+                        None,
+                    )
+                    if not worker:
+                        raise ValueError("Worker unavailable")
+                    hw = HardwareProfile(**worker["hardware"])
+                model_str = str(body.get("model") or "").strip()
+                if not model_str:
+                    raise ValueError("Choose a model to estimate memory")
+                local = workspace / Path(model_str).expanduser()
+                if local.is_dir():
+                    model_str = str(local)
                 spec = resolve_model_spec(model_str)
                 plan = plan_training_fit(
                     spec,
                     hardware=hw,
-                    target_memory_gb=float(body["target_memory_gb"]) if body.get("target_memory_gb") else None,
-                    boundary_layer=int(body["boundary_layer"]) if body.get("boundary_layer") not in (None, "") else None,
+                    reserve_memory_gb=body.get("reserve_memory_gb"),
+                    stem_ram_cache_gb=(body.get("cache") or {}).get("stem_ram_cache_gb"),
+                    target_memory_gb=float(body["target_memory_gb"])
+                    if body.get("target_memory_gb")
+                    else None,
+                    boundary_layer=int(body["boundary_layer"])
+                    if body.get("boundary_layer") not in (None, "")
+                    else None,
                     quant_mode=str(body.get("quant_mode") or "auto"),
                     rco_target_bpw=float(body.get("rco_target_bpw") or 2.25),
                     cache_dtype=str(body.get("cache_dtype") or "fp8"),
@@ -216,69 +326,73 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "Provide a dataset file or folder path"}, 400)
                     return
                 model_str = str(body.get("model") or "")
-                tok = SimpleTokenizerAdapter.load(model_str or ".")
-                ds = prepare_dataset(
-                    data_path,
-                    tok,
+                ds = datasets.preview(
+                    self.server.supervisor.workspace_dir,
+                    model_str,
+                    self.server.supervisor.workspace_dir / Path(data_path).expanduser(),
+                    val_data_path=self.server.supervisor.workspace_dir
+                    / Path(body["val_data"]).expanduser()
+                    if body.get("val_data")
+                    else None,
+                    seed=int(body.get("seed", 42)),
                     objective=str(body.get("objective") or "sft"),
                     max_seq_len=int(body.get("max_seq_len") or 4096),
                 )
                 self._send_json({"dataset": ds.summary()})
                 return
 
+            sup = self.server.supervisor
             if path == "/api/train":
+                if body.get("resume"):
+                    raise ValueError("Use the resume action")
                 cfg = RunConfig.from_dict(body["config"])
-                resume = bool(body.get("resume", False))
-                info = self.server.supervisor.launch_run(cfg, resume=resume)
-                self._send_json(info)
+                self._send_json(sup.start(cfg, node=body.get("node") or "local"))
                 return
 
-            if path == "/api/stop":
-                run_dir = str(body["run_dir"])
-                self._send_json(self.server.supervisor.request_safe_stop(run_dir))
-                return
-
-            if path == "/api/resume":
-                run_dir = Path(str(body["run_dir"])).expanduser().resolve()
-                cfg = RunConfig.load(run_dir / "run_config.json")
-                if body.get("steps"):
-                    cfg.steps = max(cfg.steps, int(body["steps"]))
-                info = self.server.supervisor.launch_run(cfg, resume=True)
-                self._send_json(info)
-                return
-
-            if path == "/api/eval":
-                run_dir = Path(str(body["run_dir"])).expanduser().resolve()
-                cfg = RunConfig.load(run_dir / "run_config.json")
-                if body.get("engine"):
-                    cfg.eval.engine = str(body["engine"])
-                if body.get("server_url"):
-                    cfg.eval.server_url = str(body["server_url"])
-                if body.get("custom_command"):
-                    cfg.eval.custom_command = str(body["custom_command"])
-                export_file = run_dir / "export_manifest.json"
-                exports = (
-                    json.loads(export_file.read_text())
-                    if export_file.is_file()
-                    else {
-                        "peft_dir": str(run_dir / "exported_adapters" / "peft"),
-                        "mlx_adapter_dir": str(run_dir / "exported_adapters" / "mlx_adapter"),
-                        "sushi_adapter_dir": str(run_dir / "exported_adapters" / "sushi_adapter"),
-                    }
-                )
-                if cfg.eval.engine == "builtin":
-                    eval_file = run_dir / "eval_report.json"
-                    cached_rep = json.loads(eval_file.read_text()) if eval_file.is_file() else {}
-                    cached_rep["launch_commands"] = build_engine_launch_commands(cfg, exports)
-                    self._send_json(cached_rep)
+            if path in {"/api/stop", "/api/resume", "/api/eval"}:
+                run = sup.studio_run(body["run_dir"])
+                if path == "/api/stop":
+                    st = read_run_snapshot(run)["status"]
+                    if st.get("state") != "running" or st.get("phase") not in (
+                        "training",
+                        "validating",
+                        "checkpointing",
+                    ):
+                        raise ValueError("Safe stop is available during optimization")
+                    self._send_json(sup.request_safe_stop(run))
+                elif path == "/api/resume":
+                    cfg = RunConfig.load(run / "run_config.json")
+                    if body.get("steps"):
+                        cfg.steps = int(body["steps"])
+                    self._send_json(sup.start(cfg, resume=True, node=body.get("node") or "local"))
                 else:
-                    res = run_external_engine_evaluation(cfg, exports, run_dir)
-                    self._send_json(res)
+                    self._send_json(
+                        sup.evaluate(run, {k: v for k, v in body.items() if k != "run_dir"}), 202
+                    )
                 return
 
             if path == "/api/cache/purge":
-                cdir = str(body["cache_dir"])
-                self._send_json(self.server.supervisor.purge_cache(cdir))
+                directory = Path(body["cache_dir"]).expanduser().resolve()
+                if directory.parent != sup.workspace_dir / "caches":
+                    raise ValueError("Only shared cache directories may be purged here")
+                if any(
+                    r["state"] in ("running", "initializing", "queued")
+                    or any(
+                        e["state"] in ("running", "initializing") for e in jobs(Path(r["run_dir"]))
+                    )
+                    for r in sup.list_runs()
+                ):
+                    raise ValueError("Wait for all training and evaluation workers to finish")
+                if any(
+                    f.is_symlink()
+                    or not f.is_file()
+                    or f.name
+                    not in ("index.json", "binding.json", "source_files.json", ".writer.lock")
+                    and not (f.name.startswith("pack_") and f.suffix == ".bin" and f.is_file())
+                    for f in directory.iterdir()
+                ):
+                    raise ValueError("Unexpected files in cache. Refusing to purge.")
+                self._send_json(sup.purge_cache(str(directory)))
                 return
 
             self._send_json({"error": f"Unknown POST endpoint {path}"}, 404)
@@ -304,4 +418,7 @@ def serve_studio(
     except KeyboardInterrupt:
         print("\nShutting down LayerStream Observatory.")
     finally:
+        from .deployment import shutdown
+
+        shutdown(srv.supervisor)
         srv.server_close()

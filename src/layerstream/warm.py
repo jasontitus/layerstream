@@ -1,0 +1,140 @@
+"""One resident process per opted-in Mac. Keep only the frozen suffix and tokenizer."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import traceback
+from pathlib import Path
+
+from .config import RunConfig
+from .trainer import LayerStreamTrainer
+
+
+def compatible(cfg, resume=False):
+    return (
+        not resume
+        and cfg.backend == "mlx"
+        and cfg.quant_mode == "stq_4"
+        and cfg.boundary_layer is not None
+        and cfg.require_cache
+        and not cfg.cache_only
+        and cfg.objective == "sft"
+        and not cfg.warmstart_from
+        and not cfg.train_full_suffix
+        and not cfg.lora_dropout
+        and cfg.eval.engine == "builtin"
+        and (not cfg.eval.compare_generations or cfg.eval.generate_bank)
+        and not cfg.native_workspace
+        and not cfg.phone_gradient
+        and cfg.tracker == "jsonl"
+        and Path(cfg.model).expanduser().is_dir()
+    )
+
+
+def signature(cfg):
+    root = Path(cfg.model).expanduser().resolve()
+    files = []
+    for path in sorted(
+        [
+            *root.glob("*.json"),
+            *root.glob("*.safetensors"),
+            root / "tokenizer-compat" / "tokenizer.json",
+        ]
+    ):
+        if path.is_file():
+            stat = path.stat()
+            files.append((path.name, stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    return (
+        str(root),
+        files,
+        cfg.boundary_layer,
+        cfg.quant_mode,
+        cfg.lora_rank,
+        cfg.lora_alpha,
+        tuple(cfg.target_modules),
+        cfg.freeze_readout_layers,
+        cfg.pin_suffix_layers,
+        cfg.seed,
+        cfg.target_memory_gb,
+        cfg.reserve_memory_gb,
+        cfg.cache.evict_os_page_cache,
+    )
+
+
+class Session:
+    def __init__(self):
+        self.backend = None
+        self.tokenizer = None
+        self.initial = None
+        self.info = None
+
+    def setup(self, backend, k, cfg):
+        import mlx.optimizers as optim
+        from mlx.utils import tree_map
+
+        from .optimizations import StepRNGStreams
+
+        mx = backend.mx
+        mx.random.seed(cfg.seed)
+        if self.initial is None:
+            self.info = backend.setup_suffix(k, cfg)
+            self.initial = tree_map(lambda v: mx.array(v), backend.container.trainable_parameters())
+            mx.eval(self.initial)
+            return dict(self.info, resident_reuse=False)
+
+        backend.container.update(tree_map(lambda v: mx.array(v), self.initial))
+        backend._rng_streams = StepRNGStreams(cfg.seed)
+        backend._set_adapters_enabled(True)
+        backend.lora_optimizer = optim.AdamW(
+            learning_rate=cfg.learning_rate, weight_decay=cfg.weight_decay
+        )
+        backend.gate_optimizer = optim.AdamW(
+            learning_rate=cfg.learning_rate * cfg.gate_lr_mult, weight_decay=0
+        )
+        backend.mixer_optimizer = optim.AdamW(learning_rate=cfg.learning_rate, weight_decay=0)
+        mx.eval(backend.container.parameters())
+        mx.clear_cache()
+        mx.reset_peak_memory()
+        return dict(
+            self.info,
+            resident_reuse=True,
+            active_memory_gb=backend.active_memory_gb(),
+            peak_memory_gb=backend.peak_memory_gb(),
+            process_rss_gb=backend.process_rss_gb(),
+        )
+
+
+_session = None
+_key = None
+
+
+def run_job(workspace, config_file, replica):
+    global _session, _key
+    os.chdir(workspace)
+    cfg = RunConfig.load(config_file)
+    if not compatible(cfg):
+        raise ValueError("Ineligible warm job")
+    key = signature(cfg)
+    if _session is None:
+        _session, _key = Session(), key
+    elif _key != key:
+        raise ValueError("Model or configuration changed during worker dispatch")
+    with (
+        (Path(cfg.output_dir) / "worker.log").open("a") as log,
+        contextlib.redirect_stdout(log),
+        contextlib.redirect_stderr(log),
+    ):
+        try:
+            trainer = LayerStreamTrainer(cfg)
+            if (
+                not trainer.spec.model_type.startswith("qwen4")
+                or trainer.spec.native_quant != "stq_4"
+            ):
+                raise ValueError("Resident workers require a Qwen4 STQ 4bpw checkpoint")
+            trainer.resident = _session
+            trainer.replica = replica
+            trainer.run()
+        except Exception:
+            traceback.print_exc()
+            raise

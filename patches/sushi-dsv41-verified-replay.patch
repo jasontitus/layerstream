@@ -1,0 +1,280 @@
+--- a/src/dsv41/dsv41_model.zig
++++ b/src/dsv41/dsv41_model.zig
+@@ -7124,3 +7124,55 @@
+     try testing.expect((try routedWithShared(&sc, &m.layers[1], 10, &rb, none, none, none, 6, null, null)) == null);
+     try testing.expect((try prefillWithShared(&sc, &m.layers[1], 10, &rb, none, none, none, 6, null)) == null);
+ }
++
++// Exact greedy replay. Only the frozen boundary is retained. Always rebuild the
++// adapted window and run the actual attention, experts and output head.
++pub const Boundary = struct {
++    x: A,
++    pre: A,
++    picks: A,
++    ratio: u8,
++    floor: ?usize,
++    pos: usize,
++    len: usize,
++    pub fn deinit(self: Boundary) void {
++        for ([_]A{ self.x, self.pre, self.picks }) |a| _ = mlx.mlx_array_free(a);
++    }
++};
++
++pub fn recordBoundary(m: *Model, ids: []const u32, frame: *Boundary) !A {
++    const st = try ensureState(m);
++    var p = try beginPass(m, st, ids, st.n, SPAN);
++    defer p.deinit(m.gpa);
++    planCed(m, &p, .last);
++    try prefetchEngram(m, &p);
++    for (0..39) |i| try passLayer(m, &p, i);
++    _ = try settleLast(m, &p);
++    if (p.sh.topk.len != 1 or p.sh.topk[0].ctx == null or p.img.ctx != null) return error.UnsupportedBoundary;
++    frame.* = .{ .x = handle(p.x), .pre = handle(p.cpre), .picks = handle(p.sh.topk[0]), .ratio = p.sh.topk_ratio[0], .floor = p.sh.floor, .pos = p.p0, .len = p.ids.len };
++    errdefer frame.deinit();
++    try passLayer(m, &p, 39);
++    return finishPass(m, &p, .last);
++}
++
++pub fn copyFrozenRows(rows: Rows) Rows {
++    var out = rows;
++    out.buf = handle(rows.buf);
++    out.sbuf = handle(rows.sbuf);
++    return out;
++}
++
++pub fn replayBoundary(m: *Model, ids: []const u32, f: Boundary) !A {
++    const st = try ensureState(m);
++    if (st.n + ids.len != f.pos + f.len or ids.len < f.len or st.layers[20].comp.?.used < f.pos + f.len)
++        return error.InvalidReplayPosition;
++    var p: Pass = .{ .st = st, .ids = ids[ids.len - f.len ..], .p0 = f.pos, .span = SPAN, .rows = &.{}, .x = none, .cpre = none, .sh = try Shared.init(m.gpa, 1) };
++    defer p.deinit(m.gpa);
++    p.x = handle(f.x);
++    p.cpre = handle(f.pre);
++    p.sh.topk[0] = handle(f.picks);
++    p.sh.topk_ratio[0] = f.ratio;
++    p.sh.floor = f.floor;
++    try passLayer(m, &p, 39);
++    return finishPass(m, &p, .last);
++}
+--- /dev/null
++++ b/src/dsv41/dsv41_replay.zig
+@@ -0,0 +1,204 @@
++// Local JSONL evaluation session. No answer text or weights cross a socket.
++// One immutable model, bounded prompt bank, one adapter per request.
++const std = @import("std");
++const model = @import("dsv41_model.zig");
++const lora = @import("dsv41_lora.zig");
++const borrow = @import("dsv41_borrow.zig");
++const mlx = @import("../mlx.zig");
++const gen = @import("../generate.zig");
++const Transformer = @import("../transformer.zig").Transformer;
++const Clock = @import("../expert_stream.zig").Clock;
++const Mode = enum { record, verify, fresh };
++const Request = struct {
++    mode: Mode,
++    slot: usize = 0,
++    prompt: []const u32,
++    limit: usize,
++    adapter: ?[]const u8 = null,
++    sha256: ?[]const u8 = null,
++};
++
++const interval = 32;
++const Checkpoint = [80]model.Slot;
++const Cache = struct {
++    points: std.ArrayList(Checkpoint) = .empty,
++    prompt: []u32 = &.{},
++    frames: std.ArrayList(model.Boundary) = .empty,
++    tokens: std.ArrayList(u32) = .empty,
++    comp: ?model.Rows = null,
++
++    fn clear(c: *Cache, g: std.mem.Allocator) void {
++        for (c.points.items) |*slots| for (slots) |*sl| model.freeSlot(sl);
++        c.points.deinit(g);
++        g.free(c.prompt);
++        for (c.frames.items) |f| f.deinit();
++        c.frames.deinit(g);
++        c.tokens.deinit(g);
++        if (c.comp) |*r| r.deinit();
++        c.* = .{};
++    }
++};
++
++fn step(t: *Transformer, ids: []const u32, mode: Mode, c: *Cache, i: usize) !u32 {
++    const m = t.dsv41.?;
++    const e = t.expert_stream.?;
++    const st = try model.ensureState(m);
++    try borrow.beforeForward(e, &t.config, &m.cfg, ids.len, st.n + ids.len);
++    e.beginForward();
++    const logits = switch (mode) {
++        .fresh => try model.extend(m, ids, .last),
++        .record => blk: {
++            try c.frames.ensureUnusedCapacity(m.gpa, 1);
++            var f: model.Boundary = undefined;
++            const out = try model.recordBoundary(m, ids, &f);
++            c.frames.appendAssumeCapacity(f);
++            break :blk out;
++        },
++        .verify => try model.replayBoundary(m, ids, c.frames.items[i]),
++    };
++    defer _ = mlx.mlx_array_free(logits);
++    e.finishForward(ids.len);
++    var view = mlx.mlx_array_new();
++    defer _ = mlx.mlx_array_free(view);
++    try mlx.check(mlx.mlx_reshape(&view, logits, &[_]c_int{ 1, 1, @intCast(m.cfg.vocab) }, 3, m.s));
++    var picked = try gen.verifyArgmax(view, t.suppress_mask, m.s);
++    defer picked.deinit();
++    try mlx.check(mlx.mlx_array_eval(picked.lazy()));
++    return @intCast((try picked.ids(1))[0]);
++}
++
++fn request(t: *Transformer, c: *Cache, r: Request) !void {
++    var clock = Clock.init();
++    const m = t.dsv41.?;
++    const g = m.gpa;
++    if (r.prompt.len < 2 or r.prompt.len > 2048 or r.limit == 0 or r.limit > 1536 or r.prompt.len + r.limit > 3072 or model.imageRows(m, r.prompt) != 0) return error.InvalidReplayRequest;
++    for (r.prompt) |id| if (id >= m.cfg.vocab) return error.InvalidToken;
++    if (r.mode == .record) {
++        c.clear(g);
++        c.prompt = try g.dupe(u32, r.prompt);
++    }
++    if (r.mode == .verify and (c.comp == null or !std.mem.eql(u32, c.prompt, r.prompt))) return error.ReplayPromptMismatch;
++
++    const original = m.layers[39];
++    const mark = m.owned.items.len;
++    defer {
++        model.resetState(m);
++        m.layers[39] = original;
++        while (m.owned.items.len > mark) _ = mlx.mlx_array_free(m.owned.pop().?);
++    }
++    if (r.adapter) |dir| {
++        var ad = try lora.load(g, std.Io.Threaded.global_single_threaded.io(), dir, .of(&m.cfg));
++        defer ad.deinit();
++        if (ad.layers.len != 1 or ad.layers[0].index != 39) return error.UnsupportedReplayLayer;
++        const sha = std.fmt.bytesToHex(ad.sha256, .lower);
++        if (!std.mem.eql(u8, &sha, r.sha256 orelse return error.MissingDigest)) return error.LoraChanged;
++        _ = try model.attachLora(m, &ad);
++    } else if (r.sha256 != null) return error.MissingAdapter;
++
++    model.resetState(m);
++    if (r.mode == .verify) {
++        const st = try model.ensureState(m);
++        st.layers[20].comp = model.copyFrozenRows(c.comp.?);
++    }
++    var output: [1536]u32 = undefined;
++    var n: usize = 0;
++    var accepted: usize = 0;
++    var fallback = false;
++    var window = mlx.mlx_array_new();
++    defer _ = mlx.mlx_array_free(window);
++    var rebuilt: usize = 0;
++    var stopped = false;
++    while (n < r.limit) {
++        const ids: []const u32 = if (n == 0) r.prompt else output[n - 1 .. n];
++        if (r.mode == .verify and !fallback and (n >= c.tokens.items.len or accepted < n)) {
++            // The first mismatching prediction is already valid. Its input and
++            // every earlier input are identical. Restore only the frozen state
++            // and splice in the *current adapter's* window at that same point.
++            fallback = true;
++            const index = (n - 1) / interval;
++            const pos = r.prompt.len + index * interval;
++            var slots = c.points.items[index];
++            slots[78][0] = window;
++            var history: [3072]u32 = undefined;
++            @memcpy(history[0..r.prompt.len], r.prompt);
++            @memcpy(history[r.prompt.len..pos], output[0 .. pos - r.prompt.len]);
++            try model.restoreState(m, &slots, pos, history[0..pos]);
++            for (index * interval + 1..n) |k| {
++                const got = try step(t, output[k - 1 .. k], .fresh, c, k);
++                if (got != output[k]) return error.ReplayDiverged;
++                rebuilt += 1;
++            }
++        }
++        const token = try step(t, ids, if (fallback) .fresh else r.mode, c, n);
++        if (r.mode == .record) try c.tokens.append(g, token);
++        if (r.mode == .verify and !fallback and token == c.tokens.items[n]) accepted += 1;
++        if (n % interval == 0 and !fallback) {
++            if (r.mode == .record) {
++                var slots: Checkpoint = @splat(model.nil_slot);
++                try c.points.ensureUnusedCapacity(g, 1);
++                try model.captureState(m, &slots);
++                // Never keep an adapter-dependent KV checkpoint for later use.
++                model.freeSlot(&slots[78]);
++                c.points.appendAssumeCapacity(slots);
++            } else if (r.mode == .verify) {
++                try mlx.check(mlx.mlx_array_set(&window, (try model.ensureState(m)).layers[39].win.buf));
++            }
++        }
++        output[n] = token;
++        n += 1;
++        if (std.mem.indexOfScalar(u32, t.config.eosTokenSlice(), token) != null) {
++            stopped = true;
++            break;
++        }
++    }
++    if (r.mode == .record) c.comp = model.copyFrozenRows((try model.ensureState(m)).layers[20].comp.?);
++    const msg = try std.json.Stringify.valueAlloc(g, .{ .mode = r.mode, .ids = output[0..n], .stop = stopped, .accepted = accepted, .fallback = fallback, .rebuilt = rebuilt, .ns = clock.lap() }, .{});
++    defer g.free(msg);
++    try send(msg);
++    try send("\n");
++}
++
++fn send(bytes: []const u8) !void {
++    var offset: usize = 0;
++    while (offset < bytes.len) {
++        const n = std.c.write(1, bytes.ptr + offset, bytes.len - offset);
++        if (n <= 0) return error.WriteFailed;
++        offset += @intCast(n);
++    }
++}
++
++pub fn run(t: *Transformer) !void {
++    const m = t.dsv41 orelse return error.RequiresDeepSeek;
++    if (@import("../expert_stream.zig").pick_tolerance != 0 or t.config.lora_dir != null or m.dspark != null or m.cfg.layers != 40 or m.ced_split != 20 or m.cfg.latest(39, modelConfig.isKvSource) != 20 or m.layers[39].idx != null or m.layers[39].comp != null or m.cfg.engram.layerAt(39) != null) return error.UnsupportedReplayModel;
++    m.route_spec = false;
++    var bank: [8]Cache = @splat(.{});
++    defer for (&bank) |*cache| cache.clear(m.gpa);
++    try send("{\"ready\":true}\n");
++    var buf: [32768]u8 = undefined;
++    var used: usize = 0;
++    while (true) {
++        const n = std.c.read(0, buf[used..].ptr, buf.len - used);
++        if (n < 0) return error.ReadFailed;
++        if (n == 0) return if (used == 0) {} else error.Unterminated;
++        used += @intCast(n);
++        while (std.mem.indexOfScalar(u8, buf[0..used], '\n')) |end| {
++            const parsed = try std.json.parseFromSlice(Request, m.gpa, buf[0..end], .{});
++            defer parsed.deinit();
++            const r = parsed.value;
++            if (r.slot >= bank.len) return error.InvalidReplaySlot;
++            if (r.mode == .record) {
++                if (r.limit > 1536) return error.InvalidReplayRequest;
++                var total = r.limit;
++                for (&bank, 0..) |*cache, i| {
++                    if (i != r.slot) total += cache.tokens.items.len;
++                }
++                if (total > 3072) return error.ReplayBankFull;
++            }
++            try request(t, &bank[r.slot], r);
++            std.mem.copyForwards(u8, buf[0 .. used - end - 1], buf[end + 1 .. used]);
++            used -= end + 1;
++        }
++        if (used == buf.len) return error.RequestTooLong;
++    }
++}
++const modelConfig = @import("dsv41_config.zig").Config;
+--- a/src/model_load.zig
++++ b/src/model_load.zig
+@@ -1942,5 +1942,12 @@
+     // specials): derived per model from tokenizer + template + eos.
+     params.config.mergeTokenizerStops(params.tok);
+     sampler.installSuppressMask(xfm_ptr, params.tok, params.chat_config.chat_template, params.config.eosTokenSlice());
++    if (@import("io_util.zig").diagEnvOn("SUSHI_DSV41_REPLAY_STDIN")) {
++        @import("dsv41/dsv41_replay.zig").run(xfm_ptr) catch |err| {
++            log.err("Replay failed {s}\n", .{@errorName(err)});
++            std.process.exit(1);
++        };
++        std.process.exit(0);
++    }
+     generate_mod.installThinkMarkers(xfm_ptr, params.tok);
+     try generate_mod.installLogitBias(sch.io, xfm_ptr, params.tok);

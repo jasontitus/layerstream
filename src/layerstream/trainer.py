@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +36,7 @@ from .evaluator import (
 from .hardware import FitPlan, detect_hardware, plan_training_fit
 from .optimizations import TokenBudgetScheduler, audit_training_configuration
 from .quant_cache import PackedBoundaryCache, default_shared_cache_dir
+from .telemetry import Sampler
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -65,6 +67,16 @@ def _structural_signature(cfg: RunConfig, boundary_k: int) -> dict[str, Any]:
         "delta_rms_match": bool(cfg.delta_rms_match),
         "train_full_suffix": bool(cfg.train_full_suffix),
     }
+
+
+def _validation_key(cfg: RunConfig, rows: list[TokenizedExample], binding: dict, backend: str) -> str:
+    """A token cache hit alone says nothing about the supervised mask or question order."""
+    context = [binding, backend, cfg.model, cfg.quant_mode, cfg.rco_target_bpw,
+               cfg.cache.cache_dtype, cfg.cache.group_size, cfg.ce_chunk_tokens]
+    digest = hashlib.sha256(json.dumps(context, sort_keys=True).encode())
+    for ex in rows:
+        digest.update(json.dumps([ex.cache_key, ex.labels], separators=(",", ":")).encode())
+    return digest.hexdigest()
 
 
 def _collect_provenance(cfg: RunConfig, dataset: PreparedDataset, out_dir: Path) -> dict[str, Any]:
@@ -130,6 +142,43 @@ class ExternalTrackerBridge:
                 pass
 
 
+@contextmanager
+def _cache_access(directory: Path, require_cache: bool):
+    """Lock before reading the index. Two producers must never append to the same pack."""
+    if require_cache:
+        for name in ("binding.json", "index.json"):
+            if not (directory / name).is_file():
+                raise FileNotFoundError(f"Missing boundary cache file {directory / name}")
+        yield
+        return
+    import fcntl
+
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".writer.lock").open("a") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"Another cache producer is using {directory}") from exc
+        yield
+
+
+def _check_local_weights(cache, streamer):
+    """Catch common in-place checkpoint changes without hashing the entire model on every run."""
+    marker = cache.dir / "source_files.json"
+    files = {}
+    for name in set(streamer.weight_map.values()):
+        path = streamer.model_dir / name
+        if path.is_file():
+            st = path.stat()
+            files[name] = [st.st_size, st.st_mtime_ns]
+    if marker.exists():
+        previous = json.loads(marker.read_text())
+        if any(name in previous and previous[name] != value for name, value in files.items()):
+            raise ValueError("Local model weights changed. Choose a fresh --cache-dir.")
+    else:
+        _atomic_write_json(marker, files)
+
+
 class LayerStreamTrainer:
     """Manages the complete lifecycle of a larger-than-memory training run."""
 
@@ -149,6 +198,8 @@ class LayerStreamTrainer:
 
         self.hardware = detect_hardware(self.out_dir)
         self.spec = resolve_model_spec(config.model)
+        self.resident = None
+        self.replica = None
 
     def _emit_event(self, event_type: str, payload: dict[str, Any]) -> None:
         record = {"ts": round(time.time(), 3), "event": event_type, **payload}
@@ -163,6 +214,8 @@ class LayerStreamTrainer:
                 cur = json.loads(self.status_path.read_text())
             except Exception:
                 cur = {}
+        if "phase" in fields and hasattr(self, "sampler"):
+            self.sampler.phase = fields["phase"]
         cur.update(fields)
         cur["updated_at"] = round(time.time(), 3)
         cur["pid"] = os.getpid()
@@ -185,6 +238,7 @@ class LayerStreamTrainer:
             quant_mode=self.config.quant_mode,
             rco_target_bpw=self.config.rco_target_bpw,
             cache_dtype=self.config.cache.cache_dtype,
+            stem_ram_cache_gb=self.config.cache.stem_ram_cache_gb,
             objective=self.config.objective,
             lora_rank=self.config.lora_rank,
             max_seq_len=self.config.max_seq_len,
@@ -218,7 +272,51 @@ class LayerStreamTrainer:
                 shutil.rmtree(d, ignore_errors=True)
 
     def run(self, *, resume: bool = False) -> dict[str, Any]:
-        """Execute full pre-cached layer-streamed training, export, and evaluation."""
+        """Monitor all stages, including initialization failures before the first step."""
+        with Sampler(self.out_dir) as sampler:
+            self.sampler = sampler
+            try:
+                return self._run(resume=resume)
+            except Exception as exc:
+                self._update_status(state="failed", phase="error", error=str(exc))
+                raise
+            finally:
+                sampler.backend = None
+
+    def _run(self, *, resume: bool) -> dict[str, Any]:
+        if self.config.stq_resident_gb and (
+            not self.spec.model_type.startswith("qwen4") or self.spec.native_quant != "stq_4"
+        ):
+            raise ValueError("Decoded weight caching requires a Qwen4 STQ suffix")
+        deepseek_options = (
+            self.config.deepseek_group_size != 1
+            or self.config.deepseek_expert_cache_gb is not None
+            or self.config.deepseek_skip_prompt_experts
+        )
+        if deepseek_options and not self.spec.model_type.startswith("deepseek_v41"):
+            raise ValueError("DeepSeek execution options need a DeepSeek V4.1 pack")
+        if self.spec.model_type.startswith("deepseek_v41"):
+            if self.config.phone_gradient or self.config.native_workspace or self.config.early_stopping_patience:
+                raise ValueError("The external DeepSeek trainer cannot run native jobs, browser tiles or validation patience")
+            if self.spec.native_quant != "stq_175" or not Path(self.config.model).expanduser().is_dir():
+                raise ValueError("Use a local DeepSeek V4.1 Flash 1017 Sushi STQ 1.75 pack")
+            from .backends.deepseek_stq import train
+            try:
+                return train(self, resume=resume)
+            except Exception as exc:
+                self._update_status(state="failed", error=str(exc))
+                raise
+        if self.spec.model_type.startswith(("inkling2_loop", "qwen4")):
+            if self.config.backend == "torch" and self.spec.native_quant:
+                raise ValueError("Use --backend mlx for the native Qwen4, Qwen Next and Inkling loaders")
+            if self.config.train_full_suffix and self.spec.native_quant:
+                raise ValueError("Packed weights are frozen. Use LoRA for suffix training.")
+            if self.config.backend == "auto":
+                self.config.backend = "mlx"
+        if self.spec.model_type.startswith("inkling2_loop"):
+            if self.config.objective != "sft" or self.config.boundary_layer not in (None, 18):
+                raise ValueError("Inkling 2 Mini requires native loop SFT at boundary 18")
+            self.config.boundary_layer = 18
         if resume:
             latest_pre = self._latest_checkpoint()
             if latest_pre is not None:
@@ -245,6 +343,8 @@ class LayerStreamTrainer:
         self._update_status(
             state="initializing",
             phase="loading_tokenizer_and_data",
+            hidden_size=self.spec.hidden_size,
+            vocab_size=self.spec.vocab_size,
             model=self.config.model,
             objective=self.config.objective,
             output_dir=str(self.out_dir),
@@ -259,7 +359,7 @@ class LayerStreamTrainer:
             slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", self.config.model).strip("-")[:60] or "model"
             staging_dir = str(self.workspace_root / ".layerstream_staging" / slug)
 
-        backend = create_backend(
+        backend = (self.resident and self.resident.backend) or create_backend(
             self.config.backend,
             self.config.model,
             evict_page_cache=self.config.cache.evict_os_page_cache,
@@ -267,8 +367,13 @@ class LayerStreamTrainer:
             target_memory_gb=self.config.target_memory_gb,
             reserve_memory_gb=self.config.reserve_memory_gb,
         )
+        self.sampler.backend = backend
         self.spec = backend.spec
-        tokenizer = SimpleTokenizerAdapter.load(backend.streamer.model_dir, vocab_size_hint=self.spec.vocab_size)
+        tokenizer = (self.resident and self.resident.tokenizer) or SimpleTokenizerAdapter.load(
+            backend.streamer.model_dir, vocab_size_hint=self.spec.vocab_size
+        )
+        if self.resident:
+            self.resident.backend, self.resident.tokenizer = backend, tokenizer
         dataset = prepare_dataset(
             self.config.data,
             tokenizer,
@@ -292,6 +397,10 @@ class LayerStreamTrainer:
             self.config.freeze_readout_layers = plan.freeze_readout_layers
 
         boundary_k = int(self.config.boundary_layer)
+        if self.spec.model_type.startswith("qwen4"):
+            text_cfg = backend.streamer.config.get("text_config", backend.streamer.config)
+            if any(i > boundary_k for i in (text_cfg.get("ple_layer_ids") or [])):
+                raise ValueError("Choose a boundary after the final Qwen n-gram lookup layer")
         requested_stem_gb = (
             self.config.cache.stem_ram_cache_gb
             if self.config.cache.stem_ram_cache_gb is not None
@@ -347,6 +456,10 @@ class LayerStreamTrainer:
             )
         )
         self.config.cache.cache_dir = str(cache_dir)
+        source_index = None
+        if self.replica and self.config.require_cache:
+            source_index = json.loads((cache_dir / "index.json").read_text())["entries"]
+            cache_dir = Path(self.replica)
         self.config.save(self.out_dir / "run_config.json")
         binding = {
             "model_sha256": model_sha,
@@ -354,39 +467,56 @@ class LayerStreamTrainer:
             "hidden_size": self.spec.hidden_size,
             "backend_family": "hf-causal-lm",
         }
-        cache = PackedBoundaryCache(
-            cache_dir,
-            binding,
-            cache_dtype=self.config.cache.cache_dtype,
-            group_size=self.config.cache.group_size,
-            disk_quota_gb=self.config.cache.disk_quota_gb,
-            pack_shard_max_mb=self.config.cache.pack_shard_max_mb,
-            stem_ram_cache_gb=stem_ram_gb,
-        )
+        with _cache_access(cache_dir, self.config.require_cache):
+            cache = PackedBoundaryCache(
+                cache_dir,
+                binding,
+                cache_dtype=self.config.cache.cache_dtype,
+                group_size=self.config.cache.group_size,
+                disk_quota_gb=self.config.cache.disk_quota_gb,
+                pack_shard_max_mb=self.config.cache.pack_shard_max_mb,
+                stem_ram_cache_gb=stem_ram_gb,
+            )
 
-        all_examples = dataset.train + dataset.val
-        self._update_status(
-            state="running",
-            phase="precaching_frozen_layers",
-            boundary_layer=boundary_k,
-            num_layers=self.spec.num_layers,
-            plan=plan.to_dict(),
-            dataset=data_summary,
-        )
+            if is_local_model and not self.config.require_cache:
+                _check_local_weights(cache, backend.streamer)
+            all_examples = dataset.train + dataset.val
+            self._update_status(
+                state="running",
+                phase="precaching_frozen_layers",
+                boundary_layer=boundary_k,
+                num_layers=self.spec.num_layers,
+                plan=plan.to_dict(),
+                dataset=data_summary,
+            )
 
-        t_cache0 = time.perf_counter()
+            t_cache0 = time.perf_counter()
 
-        def _on_cache_progress(p: dict[str, Any]) -> None:
-            self._update_status(phase="precaching_frozen_layers", precache_progress=p)
-            self._emit_event("precache_progress", p)
+            def _on_cache_progress(p: dict[str, Any]) -> None:
+                self._update_status(phase="precaching_frozen_layers", precache_progress=p)
+                self._emit_event("precache_progress", p)
 
-        precache_stats = backend.precache_prefix(
-            all_examples,
-            cache,
-            boundary_k,
-            purge_during_stream=self.config.cache.purge_prefix_shards,
-            on_progress=_on_cache_progress,
-        )
+            if self.config.require_cache:
+                missing = [ex.example_id for ex in all_examples if not cache.has(ex.cache_key)]
+                if missing:
+                    raise ValueError(f"Missing {len(missing)} boundary rows, first is {missing[0]}")
+                for ex in all_examples:
+                    if cache.entries[ex.cache_key].quant_meta["mode"] != self.config.cache.cache_dtype:
+                        raise ValueError("Cache precision mismatch. Use the producer's --cache-dtype.")
+                    if source_index is not None:
+                        entry = cache.entries[ex.cache_key]
+                        source = source_index.get(ex.cache_key, {})
+                        if (source.get("sha256") != entry.sha256
+                                or source.get("quant_meta") != entry.quant_meta):
+                            raise ValueError("Worker replica differs from shared cache. Refresh the replica.")
+                    cache.get_bf16_u16(ex.cache_key, verify_checksum=True)
+            precache_stats = backend.precache_prefix(
+                all_examples,
+                cache,
+                boundary_k,
+                purge_during_stream=self.config.cache.purge_prefix_shards,
+                on_progress=_on_cache_progress,
+            )
         precache_stats["elapsed_sec"] = round(time.perf_counter() - t_cache0, 3)
 
         purge_stats = None
@@ -400,9 +530,14 @@ class LayerStreamTrainer:
         cache_summary = cache.summary()
         self._emit_event("precache_complete", {"stats": precache_stats, "cache": cache_summary, "purged": purge_stats})
 
+        if self.config.cache_only:
+            self._update_status(state="completed", phase="cache_ready", cache=cache_summary, step=0)
+            return {"state": "completed", "step": 0, "cache": cache_summary}
+
         # Materialize ONLY suffix layers K..N-1 + norm + lm_head
         self._update_status(phase="loading_trainable_suffix", cache=cache_summary)
-        suffix_info = backend.setup_suffix(boundary_k, self.config)
+        suffix_info = (self.resident.setup(backend, boundary_k, self.config)
+                       if self.resident else backend.setup_suffix(boundary_k, self.config))
         self._emit_event("suffix_ready", suffix_info)
 
         if self.config.warmstart_from and not resume:
@@ -422,7 +557,11 @@ class LayerStreamTrainer:
         best_step: int | None = None
         stock_t1_cache: dict[str, Any] | None = None
         expected_sig = _structural_signature(self.config, boundary_k)
+        stale_validations = 0
+        early_stopped = False
 
+        val_subset = dataset.val[: self.config.eval.max_eval_samples] if dataset.val else []
+        validation_key = _validation_key(self.config, val_subset, binding, backend.name)
         if resume:
             latest = self._latest_checkpoint()
             if latest is not None:
@@ -436,9 +575,13 @@ class LayerStreamTrainer:
                     )
                 ckpt_meta = backend.load_checkpoint(latest)
                 start_step = int(ckpt_meta.get("step", 0))
-                best_val_nll = ckpt_meta.get("best_val_nll")
-                best_step = ckpt_meta.get("best_step")
-                stock_t1_cache = ckpt_meta.get("stock_t1_cache")
+                if ckpt_meta.get("validation_key") == validation_key:
+                    stale_validations = ckpt_meta.get("stale_validations", 0)
+                    best_val_nll = ckpt_meta.get("best_val_nll")
+                    best_step = ckpt_meta.get("best_step")
+                    stock_t1_cache = ckpt_meta.get("stock_t1_cache")
+                elif val_subset:
+                    self._emit_event("validation_cache_invalidated", {"step": start_step})
                 self._emit_event("resumed_checkpoint", {"checkpoint": str(latest), "start_step": start_step})
 
         tracker = ExternalTrackerBridge(
@@ -446,13 +589,27 @@ class LayerStreamTrainer:
         )
 
         # Compute & cache Stock T=1 validation NLL once (`stock_t1_cache`, reused on every subsequent eval!)
-        val_subset = dataset.val[: self.config.eval.max_eval_samples] if dataset.val else []
+        track_questions = self.config.objective == "sft" and bool(val_subset)
+        if track_questions:
+            from .datasets import question_bank
+            bank = question_bank(dataset.train, val_subset[:32])
+            _atomic_write_json(self.out_dir / "questions.json", bank)
+            if len(dataset.train) <= 10000:
+                _atomic_write_json(self.out_dir / "attribution.json", {
+                    "bank": bank["id"],
+                    "rows": [
+                        dict(key=ex.cache_key, id=ex.example_id, prompt=ex.prompt_text[-180:],
+                             answer=ex.response_text[:140]) for ex in dataset.train
+                    ],
+                })
         if val_subset and stock_t1_cache is None:
+            self._update_status(phase="validating")
             stock_t1_cache = backend.evaluate_nll(
                 val_subset,
                 cache,
                 chunk_tokens=self.config.ce_chunk_tokens,
                 adapter_enabled=False,
+                track_questions=track_questions,
                 loop_depth=1,
             )
             if start_step == 0:
@@ -473,6 +630,7 @@ class LayerStreamTrainer:
             unit_list = [[ex] for ex in dataset.train]
 
         units_per_step = max(1, self.config.batch_size * self.config.grad_accum_steps)
+        expected_tokens = sum(ex.seq_len for ex in dataset.train) * units_per_step / len(unit_list)
         scheduler = TokenBudgetScheduler(
             unit_list,
             seed=self.config.seed,
@@ -494,6 +652,8 @@ class LayerStreamTrainer:
 
         stopped_early = False
         last_step = start_step
+        val_record = None
+        final_depth_sweep = None
 
         try:
             for step in range(start_step + 1, self.config.steps + 1):
@@ -502,6 +662,7 @@ class LayerStreamTrainer:
                     step,
                     units_per_step,
                     max_train_passes=self.config.max_train_passes if self.config.objective == "looped_sft" else 1,
+                    min_train_passes=self.config.min_train_passes,
                     t2_prob=self.config.t2_prob,
                 )
                 flat_step_examples = [ex for mb in microbatches for ex in mb]
@@ -523,6 +684,9 @@ class LayerStreamTrainer:
                     "microbatches": len(microbatches),
                     "sup_epochs": scheduler.sup_epochs,
                     "step_sec": round(step_sec, 3),
+                    "row_ids": [ex.cache_key for ex in flat_step_examples],
+                    "input_tokens": sum(ex.seq_len for ex in flat_step_examples),
+                    "expected_input_tokens": round(expected_tokens, 2),
                     "tok_per_sec": tok_per_sec,
                     "stem_cache": cache.l1_cache.stats(),
                     **step_metrics,
@@ -541,9 +705,11 @@ class LayerStreamTrainer:
 
                 # Periodic + mandatory final-step validation (`final_states_multi` + `stock_t1_cache`)
                 val_record = None
+                final_depth_sweep = None
                 if val_subset and (
                     step % max(1, self.config.eval.eval_every_steps) == 0 or step == self.config.steps
                 ):
+                    self._update_status(phase="validating", step=step)
                     if self.config.objective == "looped_sft":
                         multi = backend.evaluate_multi_depth_nll(
                             val_subset,
@@ -552,6 +718,7 @@ class LayerStreamTrainer:
                             chunk_tokens=self.config.ce_chunk_tokens,
                             cached_stock_t1=stock_t1_cache,
                         )
+                        final_depth_sweep = multi
                         by_d = multi["by_depth"]
                         primary_key = str(max(int(k) for k in by_d))
                         val_record = {
@@ -567,7 +734,12 @@ class LayerStreamTrainer:
                             cache,
                             chunk_tokens=self.config.ce_chunk_tokens,
                             adapter_enabled=True,
+                            track_questions=track_questions,
                         )
+                    improved = best_val_nll is None or val_record["nll"] < best_val_nll
+                    stale_validations = 0 if improved else stale_validations + 1
+                    patience = self.config.early_stopping_patience
+                    early_stopped = 0 < patience <= stale_validations and step < self.config.steps
                     if best_val_nll is None or val_record["nll"] <= best_val_nll:
                         best_val_nll = val_record["nll"]
                         best_step = step
@@ -577,12 +749,13 @@ class LayerStreamTrainer:
                         step=step,
                     )
 
-                stop_requested = self.stop_flag_path.exists()
+                stop_requested = self.stop_flag_path.exists() or early_stopped
                 if (
                     stop_requested
                     or step % max(1, self.config.save_every_steps) == 0
                     or step == self.config.steps
                 ):
+                    self._update_status(phase="checkpointing", step=step)
                     ckpt_dir = self.ckpt_root / f"step-{step:06d}"
                     backend.save_checkpoint(
                         ckpt_dir,
@@ -593,7 +766,9 @@ class LayerStreamTrainer:
                             "best_step": best_step,
                             "loss": step_metrics["loss"],
                             "structural_signature": expected_sig,
+                            "stale_validations": stale_validations,
                             "stock_t1_cache": stock_t1_cache,
+                            "validation_key": validation_key,
                             "rows_digest_sha256": provenance["rows_digest_sha256"],
                         },
                     )
@@ -614,9 +789,9 @@ class LayerStreamTrainer:
                 )
 
                 if stop_requested:
-                    stopped_early = True
+                    stopped_early = not early_stopped
                     self.stop_flag_path.unlink(missing_ok=True)
-                    self._emit_event("safe_stop_completed", {"step": step})
+                    self._emit_event("early_stopped" if early_stopped else "safe_stop_completed", {"step": step})
                     break
 
             # Export Universal Adapters (PEFT + MLX-LM + Sushi + Fused BF16 Pairs) & Run Evaluation
@@ -633,6 +808,10 @@ class LayerStreamTrainer:
                 self.config,
                 include_generations=not stopped_early,
                 cached_stock_t1=stock_t1_cache,
+                # Reset every step. Never reuse a prior validation after an update.
+                cached_final_sft=val_record if self.config.objective == "sft" else None,
+                cached_final_depths=final_depth_sweep,
+                on_generation=self._update_status,
             )
             ext_eval = None
             if self.config.eval.engine != "builtin" and not stopped_early:
@@ -652,6 +831,7 @@ class LayerStreamTrainer:
             final_state = "stopped" if stopped_early else "completed"
             return self._update_status(
                 state=final_state,
+                early_stopped=early_stopped,
                 phase="idle",
                 step=last_step,
                 precache=precache_stats,

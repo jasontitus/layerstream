@@ -58,27 +58,40 @@ class SimpleTokenizerAdapter:
     def load(cls, model_path_or_id: str | Path, vocab_size_hint: int = 32000) -> "SimpleTokenizerAdapter":
         p = Path(model_path_or_id).expanduser()
         tok_json = p / "tokenizer.json"
+        if not tok_json.exists() and (p / "tokenizer-compat/tokenizer.json").exists():
+            tok_json = p / "tokenizer-compat/tokenizer.json"
+        kind = ""
         cfg_json = p / "config.json"
         eos_id = 2
         bos_id: int | None = 1
         if cfg_json.is_file():
             raw = json.loads(cfg_json.read_text())
             tc = raw.get("text_config", raw)
-            raw_eos = tc.get("eos_token_id")
+            kind = raw.get("model_type", "")
+            raw_eos = tc.get("eos_token_id", raw.get("eos_token_id"))
             if raw_eos is not None:
                 eos_val = raw_eos[0] if (isinstance(raw_eos, list) and raw_eos) else raw_eos
                 if eos_val is not None:
                     eos_id = int(eos_val)
-            raw_bos = tc.get("bos_token_id")
+            raw_bos = tc.get("bos_token_id", raw.get("bos_token_id"))
             if raw_bos is not None:
                 bos_val = raw_bos[0] if (isinstance(raw_bos, list) and raw_bos) else raw_bos
                 bos_id = int(bos_val) if bos_val is not None else None
 
+        if cfg_json.is_file() and tc.get("vocab_size") and not 0 <= eos_id < int(tc["vocab_size"]):
+            raise ValueError("EOS token ID outside the model vocabulary")
         if tok_json.is_file():
             from tokenizers import Tokenizer
 
             tk = Tokenizer.from_file(str(tok_json))
-            return cls(tk, eos_token_id=eos_id, bos_token_id=bos_id)
+            if kind.startswith("qwen4"):
+                eos_id = tk.token_to_id("<|im_end|>") or eos_id
+                bos_id = None
+            if kind == "inkling2_loop":
+                bos_id = None
+            adapter = cls(tk, eos_token_id=eos_id, bos_token_id=bos_id)
+            adapter.qwen4 = kind.startswith("qwen4") and tk.token_to_id("<|im_start|>") is not None
+            return adapter
 
         has_local_tok_files = (not p.is_dir()) or any(
             (p / fname).is_file()
@@ -104,6 +117,8 @@ class SimpleTokenizerAdapter:
                     )
             except Exception:
                 pass
+        if kind.startswith(("qwen4", "inkling2_loop", "deepseek_v41")) and vocab_size_hint > 4096:
+            raise ValueError(f"Missing working tokenizer for {kind} in {p}")
         # Deterministic UTF-8 byte-level fallback for synthetic/unit-test models without remote download
         return cls(_ByteFallbackTokenizer(vocab_size_hint), eos_token_id=eos_id, bos_token_id=bos_id)
 
@@ -199,6 +214,29 @@ def _normalize_chat_messages(messages: list[dict[str, Any]]) -> tuple[str, str]:
     return "".join(ctx_parts), norm[-1][1]
 
 
+def _qwen4_pair(messages: list[dict]) -> tuple[str, str]:
+    """Text-only default high-effort Qwen4 chat, with assistant prefill masked."""
+    prefix = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
+    if not messages or messages[-1].get("role") != "assistant":
+        raise ValueError("Expected a final assistant turn")
+    for i, msg in enumerate(messages):
+        role = msg["role"]
+        body = msg.get("content", "")
+        reason = msg.get("reasoning_content", msg.get("reasoning", "")) or ""
+        if not isinstance(body, str) or role not in ("user", "system", "developer", "assistant") or msg.get("tool_calls"):
+            raise ValueError("Qwen4 chat SFT supports text turns only")
+        if any(mark in body + reason for mark in ("<|im_start|>", "<|im_end|>")):
+            raise ValueError("Unexpected chat delimiter in message text")
+        prefix += "<|im_start|>" + ("system" if role == "developer" else role) + "\n"
+        if role == "assistant":
+            prefix += "<think>"
+            body = reason.strip() + "</think>" + body.strip()
+            if i == len(messages) - 1:
+                return prefix, body
+        prefix += body + "<|im_end|>\n"
+    raise ValueError("No assistant completion")
+
+
 def _extract_sft_pair(rec: dict[str, Any]) -> tuple[str, str, str]:
     """Return `(prompt_text, response_text, group_key)` from any supported SFT schema."""
     group = str(rec.get("source_id") or rec.get("group_id") or rec.get("document_id") or "")
@@ -283,7 +321,7 @@ class PreparedDataset:
         sup_tok = sum(e.supervised_tokens for e in all_ex)
         previews = [
             {
-                "split": "train" if i < len(self.train) else "val",
+                "split": "train" if i < min(3,len(self.train)) else "val",
                 "example_id": ex.example_id,
                 "total_tokens": ex.seq_len,
                 "supervised_tokens": ex.supervised_tokens,
@@ -305,6 +343,70 @@ class PreparedDataset:
         }
 
 
+def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_len: int, records: list[dict[str, Any]], prefix: str) -> tuple[list[TokenizedExample], int]:
+    out: list[TokenizedExample] = []
+    dropped = 0
+    for idx, rec in enumerate(records):
+        if objective == "dpo":
+            if "chosen" not in rec or "rejected" not in rec:
+                raise ValueError(f"DPO objective requires 'chosen' and 'rejected' fields in row {idx}")
+            prompt = str(rec.get("prompt", "") or "")
+            if isinstance(rec["chosen"], list):
+                p_c, r_c = _normalize_chat_messages(rec["chosen"])
+                p_r, r_r = _normalize_chat_messages(rec["rejected"])
+                if p_r != p_c:
+                    raise ValueError(f"Chosen and rejected conversations have different prompts in row {idx}")
+                prompt = p_c
+            else:
+                if prompt and not prompt.endswith(("\n", " ")):
+                    prompt += "\n"
+                r_c = str(rec["chosen"])
+                r_r = str(rec["rejected"])
+            gid = str(rec.get("group_id") or hashlib.sha1(prompt.encode()).hexdigest()[:12])
+            pid = f"{prefix}_pair_{idx}"
+            ex_c = _tokenize_pair(
+                tokenizer,
+                prompt,
+                r_c,
+                example_id=f"{pid}_chosen",
+                group_id=gid,
+                max_seq_len=max_seq_len,
+                pair_id=pid,
+                is_chosen=True,
+            )
+            ex_r = _tokenize_pair(
+                tokenizer,
+                prompt,
+                r_r,
+                example_id=f"{pid}_rejected",
+                group_id=gid,
+                max_seq_len=max_seq_len,
+                pair_id=pid,
+                is_chosen=False,
+            )
+            if ex_c is None or ex_r is None:
+                dropped += 1
+            else:
+                out.extend([ex_c, ex_r])
+        else:
+            prompt, resp, gid = _extract_sft_pair(rec)
+            if getattr(tokenizer, "qwen4", False) and "messages" in rec:
+                prompt, resp = _qwen4_pair(rec["messages"])
+            ex = _tokenize_pair(
+                tokenizer,
+                prompt,
+                resp,
+                example_id=f"{prefix}_{idx}",
+                group_id=gid,
+                max_seq_len=max_seq_len,
+            )
+            if ex is None:
+                dropped += 1
+            else:
+                out.append(ex)
+    return out, dropped
+
+
 def prepare_dataset(
     data_path: str | Path,
     tokenizer: SimpleTokenizerAdapter,
@@ -313,83 +415,28 @@ def prepare_dataset(
     objective: str = "sft",
     max_seq_len: int = 4096,
     val_fraction: float = 0.15,
+    split_validation: bool = True,
     seed: int = 42,
 ) -> PreparedDataset:
     """Load, normalize, tokenize, and group-split SFT / Looped-SFT / DPO datasets."""
     raw_train = _read_raw_records(Path(data_path).expanduser())
     raw_val = _read_raw_records(Path(val_data_path).expanduser()) if val_data_path else None
 
-    def build_examples(records: list[dict[str, Any]], prefix: str) -> tuple[list[TokenizedExample], int]:
-        out: list[TokenizedExample] = []
-        dropped = 0
-        for idx, rec in enumerate(records):
-            if objective == "dpo":
-                if "chosen" not in rec or "rejected" not in rec:
-                    raise ValueError(f"DPO objective requires 'chosen' and 'rejected' fields in row {idx}")
-                prompt = str(rec.get("prompt", "") or "")
-                if isinstance(rec["chosen"], list):
-                    p_c, r_c = _normalize_chat_messages(rec["chosen"])
-                    _, r_r = _normalize_chat_messages(rec["rejected"])
-                    prompt = p_c
-                else:
-                    if prompt and not prompt.endswith(("\n", " ")):
-                        prompt += "\n"
-                    r_c = str(rec["chosen"])
-                    r_r = str(rec["rejected"])
-                gid = str(rec.get("group_id") or hashlib.sha1(prompt.encode()).hexdigest()[:12])
-                pid = f"{prefix}_pair_{idx}"
-                ex_c = _tokenize_pair(
-                    tokenizer,
-                    prompt,
-                    r_c,
-                    example_id=f"{pid}_chosen",
-                    group_id=gid,
-                    max_seq_len=max_seq_len,
-                    pair_id=pid,
-                    is_chosen=True,
-                )
-                ex_r = _tokenize_pair(
-                    tokenizer,
-                    prompt,
-                    r_r,
-                    example_id=f"{pid}_rejected",
-                    group_id=gid,
-                    max_seq_len=max_seq_len,
-                    pair_id=pid,
-                    is_chosen=False,
-                )
-                if ex_c is None or ex_r is None:
-                    dropped += 1
-                else:
-                    out.extend([ex_c, ex_r])
-            else:
-                prompt, resp, gid = _extract_sft_pair(rec)
-                ex = _tokenize_pair(
-                    tokenizer,
-                    prompt,
-                    resp,
-                    example_id=f"{prefix}_{idx}",
-                    group_id=gid,
-                    max_seq_len=max_seq_len,
-                )
-                if ex is None:
-                    dropped += 1
-                else:
-                    out.append(ex)
-        return out, dropped
-
-    examples, dropped = build_examples(raw_train, "row")
+    examples, dropped = tokenize_records(tokenizer, objective, max_seq_len, raw_train, "row")
     if not examples:
         raise ValueError(f"No valid examples remained within max_seq_len={max_seq_len} from {data_path}")
 
     if raw_val is not None:
-        val_examples, val_dropped = build_examples(raw_val, "val")
+        val_examples, val_dropped = tokenize_records(tokenizer, objective, max_seq_len, raw_val, "val")
         return PreparedDataset(
             train=examples,
             val=val_examples,
             dropped_overlong=dropped + val_dropped,
             objective=objective,
         )
+
+    if not split_validation:
+        return PreparedDataset(train=examples, val=[], dropped_overlong=dropped, objective=objective)
 
     # Deterministic group-preserving split (keeps identical prompts & DPO pairs together)
     groups: dict[str, list[TokenizedExample]] = {}

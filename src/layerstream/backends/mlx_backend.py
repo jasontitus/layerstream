@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import tempfile
+from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable
 
@@ -29,7 +30,7 @@ import numpy as np
 from ..config import ModelSpec, RunConfig, resolve_model_spec
 from ..data import TokenizedExample
 from ..loss import mlx_chunked_ce_loss, mlx_chunked_supervised_nll_sum
-from ..optimizations import StepRNGStreams
+from ..optimizations import StepRNGStreams, sample_loop_depth
 from ..quant_cache import LayerPingPongBuffer, PackedBoundaryCache
 from ..quants import TensorSensitivitySpec, classify_tensor_sensitivity, solve_rco_bit_allocation
 from ..shards import SafetensorsShardStreamer, bf16_u16_to_f32, f32_to_bf16_u16
@@ -76,7 +77,7 @@ def _build_mlx_modules():
             super().__init__()
             self.base = base
             self.base.freeze()
-            self.is_switch = hasattr(base, "num_experts") and base.weight.ndim == 3
+            self.is_switch = bool(getattr(base, "routed", False)) or (hasattr(base, "num_experts") and base.weight.ndim == 3)
 
             if hasattr(base, "input_dims") and hasattr(base, "output_dims"):
                 in_dims = int(base.input_dims)
@@ -108,7 +109,9 @@ def _build_mlx_modules():
             x_in = x.astype(mx.float32)
             if self.dropout is not None:
                 x_in = self.dropout(x_in)
-            delta = ((x_in @ self.lora_a) @ self.lora_b) * self.scale
+            z = x_in @ self.lora_a
+            project = getattr(self, "tile_projection", None)
+            delta = (project(z, self.lora_b) if project else z @ self.lora_b) * self.scale
             return y + delta.astype(y.dtype)
 
     class _MLXGateGroup(nn.Module):
@@ -133,8 +136,11 @@ def _build_mlx_modules():
             self.down_proj.weight = mx.array(
                 rng.uniform(-bound, bound, size=(entry_rank, hidden_size * 2)).astype(np.float32)
             )
-            # Zero-init up_proj so pass >= 1 starts as exact pass-0 identity
-            self.up_proj.weight = mx.zeros((hidden_size, entry_rank), dtype=mx.float32)
+            # The zero gate preserves identity. Zeroing both factors would
+            # block gradients into the gate and mixer for the entire fit.
+            self.up_proj.weight = mx.array(
+                rng.normal(0.0, 1.0 / math.sqrt(entry_rank), size=(hidden_size, entry_rank)).astype(np.float32)
+            )
 
     class MLXWorkspaceEntry(nn.Module):
         """Horizon-conditioned `(pass_idx, rem_idx)` WorkspaceEntry for Apple Silicon MLX `looped_sft`."""
@@ -194,6 +200,19 @@ def _build_mlx_modules():
             return out.astype(anchor.dtype)
 
     return MLXLoRALinear, MLXWorkspaceEntry
+
+
+def _inference_mode(fn):
+    """Disable adapter dropout while scoring, including nested and failed evaluations."""
+    @wraps(fn)
+    def run(self, *args, **kwargs):
+        was_training = self.container.training
+        self.container.eval()
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self.container.train(was_training)
+    return run
 
 
 class MLXStreamingBackend(StreamingBackend):
@@ -257,8 +276,15 @@ class MLXStreamingBackend(StreamingBackend):
         )
         self.spec: ModelSpec = resolve_model_spec(str(self.streamer.model_dir))
         self._mlx_cfg = self._normalize_mlx_config(self.streamer.config)
-        self.model_cls, self.args_cls = self._resolve_mlx_classes()
-        self.model_args = self.args_cls.from_dict(self._mlx_cfg)
+        self.inkling = None
+        if self.spec.model_type.startswith("inkling2_loop"):
+            from ..models.inkling import Inkling
+
+            self.inkling = Inkling(self.streamer)
+            self.model_args = self.inkling.cfg
+        else:
+            self.model_cls, self.args_cls = self._resolve_mlx_classes()
+            self.model_args = self.args_cls.from_dict(self._mlx_cfg)
         self._prequant_mlx, self._prequant_cfg = self.streamer.is_mlx_prequantized()
 
         # Discover single DecoderLayer class once using a 1-layer tiny-vocab probe (`~0 MB` vs 40-layer skeleton!)
@@ -267,7 +293,8 @@ class MLXStreamingBackend(StreamingBackend):
         self._hc_count: int = 1
         self._hc_lowrank: int = 0
         self._layer_kw_qwen4: bool = False
-        self._sanitize_helper, self._decoder_layer_cls, self._layer_takes_idx = self._init_single_layer_factory()
+        if not self.inkling:
+            self._sanitize_helper, self._decoder_layer_cls, self._layer_takes_idx = self._init_single_layer_factory()
 
         self.boundary_layer: int = 0
         self.suffix_layers: dict[int, Any] = {}
@@ -416,6 +443,21 @@ class MLXStreamingBackend(StreamingBackend):
                 arr = mx.moveaxis(arr, 2, 1)
             normalized[nk] = (arr, dt)
 
+        if any(k.endswith(".trellis") for k in normalized):
+            from ..models.stq import STQLinear
+
+            for name in list(normalized):
+                if not name.endswith(".trellis"):
+                    continue
+                path = name.removesuffix(".trellis")
+                args = [normalized.pop(f"{path}.{k}")[0] for k in ("trellis", "suh", "svh")]
+                packed = STQLinear(*args, self.streamer.config)
+                old = self._get_nested_attr(mod, path)
+                expected = (*packed.trellis.shape[:-3], packed.output_dims, packed.input_dims)
+                if old.weight.shape != expected:
+                    raise ValueError(f"{path} expected {old.weight.shape}, got {expected}")
+                self._set_nested_attr(mod, path, packed)
+
         flat_params = dict(tree_flatten(mod.parameters()))
         default_mode = str(self._prequant_cfg.get("mode", "affine"))
 
@@ -462,6 +504,15 @@ class MLXStreamingBackend(StreamingBackend):
                 class_predicate=_qpred,
             )
 
+        if self._layer_kw_qwen4:
+            expected = dict(tree_flatten(mod.parameters()))
+            missing = [key for key in expected if key not in normalized and
+                       not key.endswith((".trellis", ".suh", ".svh",
+                                         ".layer_multipliers", ".ngram_heads_offsets", ".ngram_heads_vocab_sizes"))]
+            bad = [key for key, (value, _) in normalized.items()
+                   if key not in expected or value.shape != expected[key].shape]
+            if missing or bad:
+                raise ValueError(f"Qwen4 weight mismatch: missing={missing}, unexpected or wrong shape={bad}")
         mod.load_weights([(k, v) for k, (v, _) in normalized.items()], strict=False)
         return mod
 
@@ -559,6 +610,8 @@ class MLXStreamingBackend(StreamingBackend):
         if "ple" in layer and hasattr(layer.ple, "ple_embedding"):
             ng_emb = layer.ple.ple_embedding
             if hasattr(ng_emb, "ngram_embedding") and hasattr(ng_emb.ngram_embedding, "attach_model_dir"):
+                for file in {self.streamer.weight_map[k] for k in layer_keys if ".ngram_embedding." in k}:
+                    self.streamer.ensure_shard(file)
                 attached = ng_emb.ngram_embedding.attach_model_dir(
                     self.streamer.model_dir,
                     self.streamer.weight_map,
@@ -566,6 +619,8 @@ class MLXStreamingBackend(StreamingBackend):
                     num_heads=ng_emb.ngram_heads,
                     cfg_dict=self.streamer.config,
                 )
+                if not attached:
+                    raise ValueError(f"No supported n-gram table for layer {layer_idx}")
                 if attached:
                     layer_keys = [
                         k for k in layer_keys if ".ple.ple_embedding.ngram_embedding." not in k
@@ -598,6 +653,15 @@ class MLXStreamingBackend(StreamingBackend):
 
         # Load regular (non-routed-expert) & HF v5 fused 3D expert (`mlp.experts.gate_up_proj` / `down_proj`) tensors
         reg_mx: dict[str, Any] = {}
+        if self._layer_kw_qwen4:
+            # Hash constants are exact int64 values. A BF16 round-trip corrupts the row IDs.
+            for key in regular_keys.copy():
+                if key.endswith((".layer_multipliers", ".ngram_heads_offsets", ".ngram_heads_vocab_sizes")):
+                    array, dtype = self.streamer.load_tensors_raw([key])[key]
+                    if dtype not in ("I32", "I64"):
+                        raise ValueError(f"Expected integer n-gram metadata for {key}")
+                    reg_mx[key] = mx.array(array).astype(mx.int64)
+                    regular_keys.remove(key)
         for tname, u16 in self.streamer.iter_tensors_bf16_u16(regular_keys):
             mx_t = _u16_to_mlx_bf16(mx, u16)
             if tname.endswith(".mlp.experts.gate_up_proj") and mx_t.ndim == 3:
@@ -610,12 +674,29 @@ class MLXStreamingBackend(StreamingBackend):
                 reg_mx[f"{base_mlp}.switch_mlp.down_proj.weight"] = mx_t
             else:
                 reg_mx[tname] = mx_t
-        if hasattr(self._sanitize_helper, "sanitize") and not expert_groups:
+        if self._layer_kw_qwen4:
+            reg_mx = self._sanitize_helper.sanitize(reg_mx)
+        elif hasattr(self._sanitize_helper, "sanitize") and not expert_groups:
             try:
                 reg_mx = self._sanitize_helper.sanitize(reg_mx)
             except KeyError:
                 pass
         rel_items = [(k[len(prefix) :], v) for k, v in reg_mx.items() if k.startswith(prefix)]
+        if self._layer_kw_qwen4:
+            from mlx.utils import tree_flatten
+
+            names = dict(tree_flatten(layer.parameters()))
+            supplied = dict(rel_items)
+            for (pref, proj), indexed in expert_groups.items():
+                if sorted(idx for idx, _ in indexed) != list(range(self.spec.num_experts)):
+                    raise ValueError(f"Incomplete expert set for {pref}.{proj}")
+                rel = self._strip_layer_prefix(pref, layer_idx)
+                supplied[f"{rel}.switch_mlp.{proj}.weight"] = None
+            missing = set(names) - set(supplied)
+            bad = [k for k, v in supplied.items() if k not in names or
+                   (v is not None and v.shape != names[k].shape)]
+            if missing or bad:
+                raise ValueError(f"Qwen4 layer {layer_idx} missing={missing}, invalid={bad}")
         if rel_items:
             layer.load_weights(rel_items, strict=False)
         del reg_mx, rel_items
@@ -626,7 +707,7 @@ class MLXStreamingBackend(StreamingBackend):
             stacked_bf16 = mx.stack(
                 [_u16_to_mlx_bf16(mx, u16) for _, u16 in self.streamer.iter_tensors_bf16_u16([k for _, k in indexed_keys])]
             )
-            rel_mlp = mlp_pref[len(prefix) :] if mlp_pref.startswith(prefix) else mlp_pref
+            rel_mlp = self._strip_layer_prefix(mlp_pref, layer_idx)
             cand_paths = (
                 f"{rel_mlp}.switch_mlp.{proj_name}",
                 f"{rel_mlp}.experts.switch_mlp.{proj_name}",
@@ -637,6 +718,8 @@ class MLXStreamingBackend(StreamingBackend):
                     sw_mod = self._get_nested_attr(layer, cpath)
                 except (AttributeError, KeyError, IndexError):
                     continue
+                if self._layer_kw_qwen4 and sw_mod.weight.shape != stacked_bf16.shape:
+                    raise ValueError(f"Bad expert dimensions for {cpath}: {stacked_bf16.shape}")
                 sw_mod.weight = stacked_bf16
                 b = self._resolve_target_bits(layer_idx, cpath, rco_bits)
                 if b in (2, 3, 4, 6, 8) and hasattr(sw_mod, "to_quantized") and int(stacked_bf16.shape[-1]) % 32 == 0:
@@ -691,6 +774,8 @@ class MLXStreamingBackend(StreamingBackend):
                         else tname
                     )
                     mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else mx.array(arr)
+                    if rel in raw_n:
+                        raise ValueError(f"Duplicate output mixer tensor {rel}")
                     raw_n[rel] = (mx_val, dt)
                 norm_mod = self._apply_selective_prequant(norm_mod, raw_n)
             else:
@@ -701,9 +786,12 @@ class MLXStreamingBackend(StreamingBackend):
                         if "hyper_connection_mixer." in tname
                         else tname
                     )
-                    bf_items.append((rel, _u16_to_mlx_bf16(mx, u16)))
+                    value = _u16_to_mlx_bf16(mx, u16)
+                    if self._layer_kw_qwen4 and tname.startswith("model.language_model.") and rel == "hc_norm.weight":
+                        value = (value.astype(mx.float32) + 1).astype(mx.bfloat16)
+                    bf_items.append((rel, value))
                 if bf_items:
-                    norm_mod.load_weights(bf_items, strict=False)
+                    norm_mod.load_weights(bf_items, strict=self._layer_kw_qwen4)
         else:
             for tname, u16 in self.streamer.iter_tensors_bf16_u16(norm_keys):
                 if tname.endswith("norm.weight") or tname.endswith("ln_f.weight") or tname == "weight":
@@ -728,6 +816,10 @@ class MLXStreamingBackend(StreamingBackend):
                 mx.reset_peak_memory()
             except Exception:
                 pass
+        if self.inkling:
+            if boundary_layer != 18 or purge_during_stream:
+                raise ValueError("Inkling Mini requires K=18 and original weights retained")
+            return self.inkling.precache(examples, cache, self, on_progress)
         uncached = {ex.cache_key: ex for ex in examples if not cache.has(ex.cache_key)}
         if not uncached:
             return {
@@ -834,6 +926,14 @@ class MLXStreamingBackend(StreamingBackend):
         import mlx.optimizers as optim
         from mlx.utils import tree_flatten
 
+        if config.native_workspace and self.inkling:
+            raise ValueError("Native output-head jobs do not implement Inkling's logit softcap")
+        if config.objective == "looped_sft" and self.inkling:
+            raise ValueError("Inkling has its own fixed recurrence. Use SFT for its LoRA adapters.")
+        if config.objective == "looped_sft" and config.loop_core_span:
+            start, end = map(int, config.loop_core_span.split("-"))
+            if not boundary_layer <= start <= end < self.spec.num_layers:
+                raise ValueError("The complete loop core must be inside the uncached suffix")
         mx = self.mx
         if hasattr(mx, "reset_peak_memory"):
             try:
@@ -846,7 +946,7 @@ class MLXStreamingBackend(StreamingBackend):
         suffix_ids = list(range(boundary_layer, n_layers))
 
         self.rco_bit_map = {}
-        if not self._prequant_mlx and config.quant_mode in ("gsq_rco", "nf4", "mxfp4", "fp8", "int8"):
+        if not self._prequant_mlx and not self._layer_kw_qwen4 and config.quant_mode in ("gsq_rco", "nf4", "mxfp4", "fp8", "int8"):
             if config.quant_mode == "gsq_rco":
                 target_bpw = config.rco_target_bpw
                 max_b = 8
@@ -880,17 +980,29 @@ class MLXStreamingBackend(StreamingBackend):
 
         self.suffix_layers.clear()
         for lidx in suffix_ids:
-            layer = self._load_single_layer(lidx, rco_bits=self.rco_bit_map or None)
+            layer = (self.inkling.layer(lidx) if self.inkling else
+                     self._load_single_layer(lidx, rco_bits=self.rco_bit_map or None))
             layer.freeze()
             self.suffix_layers[lidx] = layer
 
         # Load norm / hyper_connection_mixer + lm_head ONLY without instantiating a full-model skeleton!
-        self.norm_mod = self._load_norm_only()
+        self.norm_mod = None if self.inkling else self._load_norm_only()
 
         head_keys = self.streamer.keys_for_non_layer("head")
         source_keys = head_keys if head_keys else self.streamer.keys_for_non_layer("embed")
         self.lm_head_mod = None
-        if self._prequant_mlx:
+        if self.inkling:
+            self.norm_mod, self.lm_head_mod = self.inkling.readout()
+        elif any(key.endswith(".trellis") for key in source_keys):
+            from ..models.stq import STQLinear
+
+            head = {k.rsplit(".", 1)[1]: mx.array(a)
+                    for k, a, _ in self.streamer.iter_tensors_raw(source_keys)}
+            self.lm_head_mod = STQLinear(**head, config=self.streamer.config)
+            if (self.lm_head_mod.input_dims, self.lm_head_mod.output_dims) != (
+                    self.spec.hidden_size, self.spec.vocab_size):
+                raise ValueError("STQ output head dimensions disagree with model config")
+        elif self._prequant_mlx:
             raw_h = dict(
                 (k, (arr, dt)) for k, arr, dt in self.streamer.iter_tensors_raw(source_keys)
             )
@@ -920,7 +1032,7 @@ class MLXStreamingBackend(StreamingBackend):
             head_lin = nn.Linear(int(head_u16.shape[1]), int(head_u16.shape[0]), bias=False)
             head_lin.weight = _u16_to_mlx_bf16(mx, head_u16)
             del head_u16
-            if config.quant_mode in ("gsq_rco", "nf4", "mxfp4", "fp8", "int8") and int(head_lin.weight.shape[-1]) % 32 == 0:
+            if not self._layer_kw_qwen4 and config.quant_mode in ("gsq_rco", "nf4", "mxfp4", "fp8", "int8") and int(head_lin.weight.shape[-1]) % 32 == 0:
                 # Quantize lm_head to 8-bit (matching FitPlan head_and_norm_bytes(8.0) -> saves 50% head RAM!)
                 self.lm_head_mod = head_lin.to_quantized(group_size=32, bits=8)
                 del head_lin
@@ -956,10 +1068,14 @@ class MLXStreamingBackend(StreamingBackend):
             flat_modules = list(layer.named_modules())
             idx_counter = 0
             for mpath, mod in flat_modules:
+                if self.inkling and not mpath.startswith("self_attn."):
+                    continue
                 if not mpath:
                     continue
                 is_switch = type(mod).__name__ in ("SwitchLinear", "QuantizedSwitchLinear")
-                is_lin = isinstance(mod, (nn.Linear, nn.QuantizedLinear)) or is_switch
+                if type(mod).__name__ == "STQLinear":
+                    is_switch = mod.routed
+                is_lin = isinstance(mod, (nn.Linear, nn.QuantizedLinear)) or is_switch or type(mod).__name__ == "STQLinear"
                 if not is_lin:
                     continue
                 leaf = mpath.split(".")[-1]
@@ -982,6 +1098,9 @@ class MLXStreamingBackend(StreamingBackend):
                 self.lora_paths.append((lidx, mpath))
                 idx_counter += 1
 
+        if config.objective == "sft" and not config.train_full_suffix and not self.lora_paths:
+            raise ValueError("No trainable LoRA sites matched the requested suffix and target modules")
+
         # Optional Horizon-Conditioned MLXWorkspaceEntry for `looped_sft` (sized to `boundary_width` for 4-stream HC!)
         self.workspace_entry = None
         self.loop_core_range = None
@@ -992,7 +1111,7 @@ class MLXStreamingBackend(StreamingBackend):
                 span = max(1, (n_layers - boundary_layer - freeze_tail) // 2)
                 c0 = boundary_layer
                 c1 = min(n_layers - 1, boundary_layer + span - 1)
-            self.loop_core_range = (max(boundary_layer, c0), min(n_layers - 1, c1))
+            self.loop_core_range = (c0, c1)
             entry_r = max(32, config.lora_rank * 4) if config.lora_rank > 0 else 128
             self.workspace_entry = MLXWorkspaceEntry(
                 self.spec.boundary_width,
@@ -1027,6 +1146,25 @@ class MLXStreamingBackend(StreamingBackend):
         )
         mx.eval(self.container.parameters())
 
+        resident_bytes = 0
+        if config.stq_resident_gb:
+            from ..models.stq import STQLinear
+
+            matrices = [m for _, m in self.container.named_modules() if isinstance(m, STQLinear)]
+            if not matrices or not self._layer_kw_qwen4:
+                raise ValueError("Decoded weight caching requires a Qwen4 STQ suffix")
+            budget = int(min(config.stq_resident_gb, self.usable_limit_gb) * 1024**3)
+            # Routed projections otherwise need a CPU route sync on every invocation.
+            for matrix in sorted(matrices, key=lambda m: not m.routed):
+                size = matrix.decoded_bytes
+                if resident_bytes + size > budget:
+                    continue
+                if mx.get_active_memory() + size * 1.5 > self.usable_limit_gb * 1024**3:
+                    continue
+                matrix.cache_frozen_matrix()
+                resident_bytes += size
+                self._check_memory_limit("cache_frozen_matrix")
+
         self.lora_optimizer = optim.AdamW(
             learning_rate=config.learning_rate, weight_decay=config.weight_decay
         )
@@ -1044,6 +1182,7 @@ class MLXStreamingBackend(StreamingBackend):
             "device": str(mx.default_device()),
             "boundary_layer": boundary_layer,
             "trainable_params": n_trainable,
+            "stq_resident_bytes": resident_bytes,
             "lora_sites": len(self.lora_paths),
             "loop_core_range": list(self.loop_core_range) if self.loop_core_range else None,
             "rco_allocated_tensors": len(self.rco_bit_map),
@@ -1068,12 +1207,23 @@ class MLXStreamingBackend(StreamingBackend):
     def _run_block(self, blk: Any, h: Any, mask: Any, *, use_ckpt: bool) -> Any:
         from mlx.nn.utils import checkpoint as mlx_checkpoint
 
-        if use_ckpt:
+        if use_ckpt and not getattr(blk, "_browser_tile", False):
             def _step_fn(x_in: Any) -> Any:
                 return self._call_decoder_layer(blk, x_in, mask, cache=None)
 
             return mlx_checkpoint(blk, _step_fn)(h)
         return self._call_decoder_layer(blk, h, mask, cache=None)
+
+    def _loop_start(self, h: Any, mask: Any, *, use_ckpt: bool) -> tuple[Any, Any]:
+        """Prelude and first core pass precede all horizon-conditioned gates."""
+        c0, c1 = self.loop_core_range
+        blocks = self.container.blocks
+        for i in range(self.boundary_layer, c0):
+            h = self._run_block(blocks[i - self.boundary_layer], h, mask, use_ckpt=use_ckpt)
+        anchor = h
+        for i in range(c0, c1 + 1):
+            h = self._run_block(blocks[i - self.boundary_layer], h, mask, use_ckpt=use_ckpt)
+        return anchor, h
 
     def _forward_container(
         self,
@@ -1086,6 +1236,8 @@ class MLXStreamingBackend(StreamingBackend):
     ) -> Any:
         from mlx_lm.models.base import create_attention_mask
 
+        if self.inkling:
+            return self.inkling.suffix(self.container, h_mx, use_ckpt)
         mask = None if self._layer_kw_qwen4 else create_attention_mask(h_mx)
         blocks = self.container.blocks
 
@@ -1095,23 +1247,24 @@ class MLXStreamingBackend(StreamingBackend):
                 h = self._run_block(blk, h, mask, use_ckpt=use_ckpt)
             return self.container.norm(h)
 
+        start = self._loop_start(h_mx, mask, use_ckpt=use_ckpt)
+        return self._finish_loop(
+            start, mask, loop_passes, use_ckpt=use_ckpt, anchor_only=anchor_only, carry_mask=carry_mask,
+        )
+
+    def _finish_loop(
+        self, start: tuple[Any, Any], mask: Any, loop_passes: int, *,
+        use_ckpt: bool = False, anchor_only: bool = False, carry_mask: Any | None = None,
+    ) -> Any:
         b_base = self.boundary_layer
+        blocks = self.container.blocks
         c0, c1 = self.loop_core_range
-        h = h_mx
-        for lidx in range(b_base, c0):
-            h = self._run_block(blocks[lidx - b_base], h, mask, use_ckpt=use_ckpt)
-        anchor = h
-        state = anchor
-        for p in range(loop_passes):
-            if p >= 1:
-                state = self.workspace_entry(
-                    anchor,
-                    state,
-                    pass_idx=p,
-                    total_passes=loop_passes,
-                    anchor_only=anchor_only,
-                    carry_mask=carry_mask,
-                )
+        anchor, state = start
+        for p in range(1, loop_passes):
+            state = self.workspace_entry(
+                anchor, state, pass_idx=p, total_passes=loop_passes,
+                anchor_only=anchor_only, carry_mask=carry_mask,
+            )
             for lidx in range(c0, c1 + 1):
                 state = self._run_block(blocks[lidx - b_base], state, mask, use_ckpt=use_ckpt)
         for lidx in range(c1 + 1, self.spec.num_layers):
@@ -1145,7 +1298,7 @@ class MLXStreamingBackend(StreamingBackend):
         self._set_adapters_enabled(False)
         try:
             for ex in examples:
-                if cache.get_ref_logprob(ex.cache_key) is not None:
+                if cache.get_ref_logprob(ex.cache_key, labels=ex.labels) is not None:
                     continue
                 h_mx = self._get_cached_mx(cache, ex.cache_key)
                 h_out = self._forward_container(h_mx, use_ckpt=False, loop_passes=1)
@@ -1153,10 +1306,8 @@ class MLXStreamingBackend(StreamingBackend):
                     h_out, ex.labels, self.container.head, chunk_tokens=chunk_tokens
                 )
                 mx.eval(nll_sum)
-                cache.set_ref_logprob(ex.cache_key, -float(nll_sum.item()))
+                cache.set_ref_logprob(ex.cache_key, -float(nll_sum.item()), labels=ex.labels)
                 computed += 1
-            if computed > 0:
-                cache.flush_index()
         finally:
             self._set_adapters_enabled(True)
         return computed
@@ -1194,8 +1345,10 @@ class MLXStreamingBackend(StreamingBackend):
         self.gate_optimizer.learning_rate = gate_lr
         self.mixer_optimizer.learning_rate = base_lr
 
-        use_ckpt = bool(config.grad_checkpoint)
+        use_ckpt = bool(config.grad_checkpoint) and self.spec.native_quant != "stq_4"
         acc_grads = None
+        phone_stats = {"attempts": 0, "accepted": 0}
+        native_stats = dict(site="head", rows=0, jobs=0, verified=config.native_verify) if getattr(config, "native_workspace", None) else None
         total_loss = 0.0
         total_tokens = 0
 
@@ -1222,18 +1375,20 @@ class MLXStreamingBackend(StreamingBackend):
                 logits = float(config.dpo_beta) * (((-nll_c) - (-nll_r)) - (rc - rr))
                 return mx.logaddexp(mx.array(0.0, dtype=mx.float32), -logits)
 
-            vg = nn.value_and_grad(self.container, _dpo_fn)
+            vg = nn.value_and_grad(self.container, partial(_dpo_fn, self.container))
             for pair in valid:
                 ec, er = pair["chosen"], pair["rejected"]
                 hc = self._get_cached_mx(cache, ec.cache_key)
                 hr = self._get_cached_mx(cache, er.cache_key)
-                rc_opt = cache.get_ref_logprob(ec.cache_key)
-                rr_opt = cache.get_ref_logprob(er.cache_key)
+                rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
+                rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
                 if rc_opt is None or rr_opt is None:
                     self.cache_reference_logprobs([ec, er], cache, chunk_tokens=config.ce_chunk_tokens)
-                    rc_opt = cache.get_ref_logprob(ec.cache_key) or 0.0
-                    rr_opt = cache.get_ref_logprob(er.cache_key) or 0.0
-                loss_mx, grads = vg(self.container, hc, ec.labels, hr, er.labels, rc_opt, rr_opt)
+                    rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
+                    rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
+                    if rc_opt is None or rr_opt is None:
+                        raise RuntimeError("Missing DPO reference score for the current labels")
+                loss_mx, grads = vg(hc, ec.labels, hr, er.labels, rc_opt, rr_opt)
                 mx.eval(loss_mx, grads)
                 total_loss += float(loss_mx.item()) / float(denom)
                 total_tokens += ec.supervised_tokens + er.supervised_tokens
@@ -1242,13 +1397,14 @@ class MLXStreamingBackend(StreamingBackend):
         elif config.objective == "looped_sft":
             depth = sampled_depth
             if depth is None:
-                srng = self._rng_streams.schedule_rng(step)
-                depth = 2 if (config.max_train_passes <= 2 or srng.random() < config.t2_prob) else config.max_train_passes
+                depth = sample_loop_depth(
+                    self._rng_streams.batch_rng(step), config.max_train_passes, config.t2_prob,
+                    config.min_train_passes,
+                )
             active_batch = [ex for ex in batch if ex.supervised_tokens > 0]
             denom = max(1, len(active_batch))
 
             def _looped_fn(
-                model: Any,
                 h_in: Any,
                 labels: list[int],
                 t_passes: int,
@@ -1261,7 +1417,7 @@ class MLXStreamingBackend(StreamingBackend):
                     h_in, use_ckpt=use_ckpt, loop_passes=t_passes, carry_mask=cmask
                 )
                 ce_mean, _ = mlx_chunked_ce_loss(
-                    h_out, labels, model.head, chunk_tokens=config.ce_chunk_tokens
+                    h_out, labels, self.container.head, chunk_tokens=config.ce_chunk_tokens
                 )
                 loss = ce_mean * doc_weight
                 if config.prog_margin_w > 0.0 and t_passes >= 2:
@@ -1275,6 +1431,8 @@ class MLXStreamingBackend(StreamingBackend):
                     loss = loss + float(config.prog_margin_w) * m_term
                 return loss
 
+            # Capture the module. Passing it as an extra MLX argument also traces
+            # every frozen trellis, defeating identity-based decoded weight reuse.
             vg = nn.value_and_grad(self.container, _looped_fn)
             for r_idx, ex in enumerate(active_batch):
                 row_depth = (
@@ -1303,7 +1461,7 @@ class MLXStreamingBackend(StreamingBackend):
 
                 cmask = self._build_partial_carry_mask(ex.seq_len, step, r_idx, config)
                 doc_w = (1.0 / math.sqrt(max(1, ex.supervised_tokens))) * 16.0 if config.per_doc_ce == "sqrt" else 1.0
-                loss_mx, grads = vg(self.container, h_mx, ex.labels, row_depth, cmask, ref_d1, ref_prev, doc_w)
+                loss_mx, grads = vg(h_mx, ex.labels, row_depth, cmask, ref_d1, ref_prev, doc_w)
                 mx.eval(loss_mx, grads)
                 total_loss += float(loss_mx.item()) / float(denom)
                 total_tokens += ex.supervised_tokens
@@ -1315,16 +1473,32 @@ class MLXStreamingBackend(StreamingBackend):
 
             def _ce_fn(model: Any, h_in: Any, labels: list[int], doc_weight: float):
                 h_out = self._forward_container(h_in, use_ckpt=use_ckpt, loop_passes=1)
+                # STQ returns its input dtype. Keep supervised logits and CE
+                # gradients in FP32, as on the decoded native output head.
+                if type(model.head).__name__ == "STQLinear":
+                    h_out = h_out.astype(mx.float32)
                 loss, _ = mlx_chunked_ce_loss(
                     h_out, labels, model.head, chunk_tokens=config.ce_chunk_tokens
                 )
                 return loss * doc_weight
 
-            vg = nn.value_and_grad(self.container, _ce_fn)
+            vg = nn.value_and_grad(self.container, partial(_ce_fn, self.container))
             for ex in active_batch:
                 h_mx = self._get_cached_mx(cache, ex.cache_key)
                 doc_w = (1.0 / math.sqrt(max(1, ex.supervised_tokens))) * 16.0 if config.per_doc_ce == "sqrt" else 1.0
-                loss_mx, grads = vg(self.container, h_mx, ex.labels, doc_w)
+                assisted = None
+                if native_stats is not None:
+                    from ..native_head import assisted_head
+                    assisted = assisted_head(
+                        self, h_mx, ex.labels, doc_w, config, native_stats, use_ckpt=use_ckpt
+                    )
+                if config.phone_gradient and not phone_stats["attempts"] and lora_lr > 0:
+                    from ..phone import assisted_grad
+                    assisted = assisted_grad(
+                        self, _ce_fn, ex, h_mx, doc_w, phone_stats,
+                        step=step, projection=config.phone_target,
+                    )
+                loss_mx, grads = assisted if assisted is not None else vg(h_mx, ex.labels, doc_w)
                 mx.eval(loss_mx, grads)
                 total_loss += float(loss_mx.item()) / float(denom)
                 total_tokens += ex.supervised_tokens
@@ -1337,6 +1511,8 @@ class MLXStreamingBackend(StreamingBackend):
             blk_grads = mean_grads.get("blocks_group")
             if blk_grads and tree_flatten(blk_grads) and lora_lr > 0.0:
                 clipped_blk, b_gnorm = optim.clip_grad_norm(blk_grads, max_norm=config.max_grad_norm)
+                if native_stats is not None and not math.isfinite(float(b_gnorm.item())):
+                    raise ValueError("Non-finite native gradient norm. No optimizer update applied.")
                 self.lora_optimizer.update(self.container.blocks_group, clipped_blk)
                 mx.eval(b_gnorm)
                 grad_norm_val = float(b_gnorm.item())
@@ -1360,6 +1536,8 @@ class MLXStreamingBackend(StreamingBackend):
 
         self._check_memory_limit(f"train_step_{step}")
         out_stats: dict[str, Any] = {
+            **({"native": native_stats} if native_stats else {}),
+            **({"phone": phone_stats} if config.phone_gradient else {}),
             "loss": round(total_loss, 6),
             "grad_norm": round(grad_norm_val, 6),
             "lr": base_lr,
@@ -1379,6 +1557,7 @@ class MLXStreamingBackend(StreamingBackend):
             out_stats["tanh_gm_t2"] = round(float(gm_v.item()), 5)
         return out_stats
 
+    @_inference_mode
     def evaluate_nll(
         self,
         examples: list[TokenizedExample],
@@ -1386,6 +1565,7 @@ class MLXStreamingBackend(StreamingBackend):
         *,
         chunk_tokens: int = 256,
         adapter_enabled: bool = True,
+        track_questions: bool = False,
         loop_depth: int | None = None,
     ) -> dict[str, Any]:
         mx = self.mx
@@ -1393,21 +1573,27 @@ class MLXStreamingBackend(StreamingBackend):
         passes = max(1, int(loop_depth or 1)) if adapter_enabled else 1
         total_nll = 0.0
         total_sup = 0
+        questions = []
         try:
             for ex in examples:
                 h_mx = self._get_cached_mx(cache, ex.cache_key)
                 h_out = self._forward_container(h_mx, use_ckpt=False, loop_passes=passes)
+                matches = [] if track_questions and len(questions) < 32 else None
                 nll_sum, n_sup = mlx_chunked_supervised_nll_sum(
-                    h_out, ex.labels, self.container.head, chunk_tokens=chunk_tokens
+                    h_out, ex.labels, self.container.head, chunk_tokens=chunk_tokens, matches=matches
                 )
                 mx.eval(nll_sum)
-                total_nll += float(nll_sum.item())
+                loss = float(nll_sum.item())
+                total_nll += loss
+                if matches is not None:
+                    questions.append(dict(nll=round(loss / max(1,n_sup), 6), exact=bool(matches) and all(matches)))
                 total_sup += n_sup
         finally:
             self._set_adapters_enabled(True)
 
         mean_nll = total_nll / max(1, total_sup)
         return {
+            **({"questions": questions} if questions else {}),
             "nll": round(mean_nll, 6),
             "perplexity": round(math.exp(min(20.0, mean_nll)), 4),
             "supervised_tokens": total_sup,
@@ -1415,6 +1601,7 @@ class MLXStreamingBackend(StreamingBackend):
             "loop_depth": passes,
         }
 
+    @_inference_mode
     def evaluate_multi_depth_nll(
         self,
         examples: list[TokenizedExample],
@@ -1425,7 +1612,7 @@ class MLXStreamingBackend(StreamingBackend):
         cached_stock_t1: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Evaluate multiple recurrence depths `T` with `anchor_only` `state_gain_t2` on MLX."""
-        if self.workspace_entry is None or self.loop_core_range is None:
+        if self.inkling or self.workspace_entry is None or self.loop_core_range is None:
             return super().evaluate_multi_depth_nll(
                 examples, cache, depths, chunk_tokens=chunk_tokens, cached_stock_t1=cached_stock_t1
             )
@@ -1433,32 +1620,49 @@ class MLXStreamingBackend(StreamingBackend):
         mx = self.mx
         uniq = sorted(set(int(d) for d in depths))
         by_depth: dict[str, Any] = {}
-        for d in uniq:
-            if d == 1 and cached_stock_t1 is not None:
-                by_depth["1"] = cached_stock_t1
-            elif d == 1:
-                by_depth["1"] = self.evaluate_nll(
-                    examples, cache, chunk_tokens=chunk_tokens, adapter_enabled=False, loop_depth=1
-                )
-            else:
-                by_depth[str(d)] = self.evaluate_nll(
-                    examples, cache, chunk_tokens=chunk_tokens, adapter_enabled=True, loop_depth=d
-                )
+        if 1 in uniq:
+            by_depth["1"] = cached_stock_t1 if cached_stock_t1 is not None else self.evaluate_nll(
+                examples, cache, chunk_tokens=chunk_tokens, adapter_enabled=False, loop_depth=1
+            )
 
-        anchor_only_t2: float | None = None
+        # Only share within a row and a single model snapshot. LoRA updates can
+        # change the first pass, and the remaining-pass gates change the second.
+        trials = [(d, False) for d in uniq if d > 1]
         if 2 in uniq:
+            trials.append((2, True))
+        totals = dict.fromkeys(trials, 0.0)
+        tokens = 0
+        if trials:
+            from mlx_lm.models.base import create_attention_mask
+
             self._set_adapters_enabled(True)
-            tot_a, sup_a = 0.0, 0
             for ex in examples:
-                h_mx = self._get_cached_mx(cache, ex.cache_key)
-                h_ao = self._forward_container(h_mx, use_ckpt=False, loop_passes=2, anchor_only=True)
-                nll_s, n_s = mlx_chunked_supervised_nll_sum(
-                    h_ao, ex.labels, self.container.head, chunk_tokens=chunk_tokens
-                )
-                mx.eval(nll_s)
-                tot_a += float(nll_s.item())
-                sup_a += n_s
-            anchor_only_t2 = round(tot_a / max(1, sup_a), 6)
+                h = self._get_cached_mx(cache, ex.cache_key)
+                mask = None if self._layer_kw_qwen4 else create_attention_mask(h)
+                start = self._loop_start(h, mask, use_ckpt=False)
+                mx.eval(*start)
+                for d, control in trials:
+                    output = self._finish_loop(start, mask, d, anchor_only=control)
+                    loss, count = mlx_chunked_supervised_nll_sum(
+                        output, ex.labels, self.container.head, chunk_tokens=chunk_tokens
+                    )
+                    mx.eval(loss)
+                    totals[d, control] += float(loss.item())
+                tokens += count
+
+        anchor_only_t2 = None
+        for (d, control), total in totals.items():
+            mean = total / max(1, tokens)
+            if control:
+                anchor_only_t2 = round(mean, 6)
+            else:
+                by_depth[str(d)] = {
+                    "nll": round(mean, 6),
+                    "perplexity": round(math.exp(min(20.0, mean)), 4),
+                    "supervised_tokens": tokens,
+                    "adapter_enabled": True,
+                    "loop_depth": d,
+                }
 
         loop_gain_t2 = (
             round(by_depth["1"]["nll"] - by_depth["2"]["nll"], 6)
@@ -1477,6 +1681,20 @@ class MLXStreamingBackend(StreamingBackend):
             "state_gain_t2": state_gain_t2,
         }
 
+    def _generation_cache(self, layer_obj: Any) -> Any:
+        if self._layer_kw_qwen4:
+            from mlx_lm.models.cache import ArraysCache
+
+            from ..models.qwen4_moe_mlx import QSACache
+
+            if not getattr(layer_obj, "is_linear", False):
+                ratio = int(getattr(self._decoder_layer_args, "indexer_compress_ratio", 4) or 4)
+                return QSACache(ratio, pos_offset=0)
+            return ArraysCache(size=4 if "ple" in layer_obj else 2)
+        from mlx_lm.models.cache import KVCache
+
+        return KVCache()
+
     def generate_text(
         self,
         prompt_ids: list[int],
@@ -1486,7 +1704,6 @@ class MLXStreamingBackend(StreamingBackend):
         adapter_enabled: bool = True,
     ) -> list[int]:
         from mlx_lm.models.base import create_attention_mask
-        from mlx_lm.models.cache import KVCache
 
         if not self.streamer.has_local_prefix_shards(self.boundary_layer):
             return []
@@ -1496,20 +1713,8 @@ class MLXStreamingBackend(StreamingBackend):
         ids = list(prompt_ids)
         emb_mod = self._load_embedding_only()
 
-        def _make_blk_cache(layer_obj: Any) -> Any:
-            if self._layer_kw_qwen4:
-                from mlx_lm.models.cache import ArraysCache
-
-                from ..models.qwen4_moe_mlx import QSACache
-
-                if not getattr(layer_obj, "is_linear", False):
-                    ratio = int(getattr(self._decoder_layer_args, "indexer_compress_ratio", 4) or 4)
-                    return QSACache(ratio, pos_offset=0)
-                return ArraysCache(size=4 if "ple" in layer_obj else 2)
-            return KVCache()
-
         prefix_caches: list[Any] = [None] * self.boundary_layer
-        suffix_caches = [_make_blk_cache(blk) for blk in self.container.blocks]
+        suffix_caches = [self._generation_cache(blk) for blk in self.container.blocks]
 
         try:
             # Prefill prompt once layer-by-layer (`1` load per prefix layer for the whole prompt!)
@@ -1520,7 +1725,7 @@ class MLXStreamingBackend(StreamingBackend):
             mask = None if self._layer_kw_qwen4 else create_attention_mask(h)
             for lidx in range(self.boundary_layer):
                 layer = self._load_single_layer(lidx)
-                prefix_caches[lidx] = _make_blk_cache(layer)
+                prefix_caches[lidx] = self._generation_cache(layer)
                 h = self._call_decoder_layer(layer, h, mask, input_ids=ids_mx, cache=prefix_caches[lidx])
                 mx.eval(h)
                 del layer
@@ -1577,6 +1782,13 @@ class MLXStreamingBackend(StreamingBackend):
         for cf in cand_files:
             loaded = mx.load(str(os.path.abspath(str(cf))))
             donor_tensors.update(loaded)
+
+        for layer, path in self.lora_paths:
+            for factor in ("lora_a", "lora_b"):
+                source = f"model.layers.{layer}.{path}.{factor}"
+                dest = f"blocks_group.blocks.{layer - self.boundary_layer}.{path}.{factor}"
+                if source in donor_tensors:
+                    donor_tensors[dest] = donor_tensors[source]
 
         cur_flat = dict(tree_flatten(self.container.trainable_parameters()))
         updates: list[tuple[str, Any]] = []
@@ -1653,6 +1865,13 @@ class MLXStreamingBackend(StreamingBackend):
 
         if trainable_path.is_file():
             loaded_tr = mx.load(str(trainable_path))
+            if self.workspace_entry is not None:
+                from mlx.utils import tree_flatten
+
+                for name, tensor in tree_flatten(self.workspace_entry.gates.parameters()):
+                    saved = loaded_tr.get(f"workspace_entry.gates.{name}")
+                    if saved is None or saved.shape != tensor.shape:
+                        raise ValueError("Loop gate shapes changed. Use the original depth for resume.")
             self.container.update(tree_unflatten(list(loaded_tr.items())))
         elif st_path.is_file():
             loaded = mx.load(str(st_path))
@@ -1728,7 +1947,7 @@ class MLXStreamingBackend(StreamingBackend):
                         "alpha": config.lora_alpha,
                         "scale": scale_val,
                         "dropout": config.lora_dropout,
-                        "keys": list(config.target_modules),
+                        "keys": sorted({path for _, path in self.lora_paths}),
                     },
                 },
                 indent=2,
@@ -1777,6 +1996,7 @@ class MLXStreamingBackend(StreamingBackend):
             "mlx_adapter_dir": str(mlx_dir),
             "sushi_adapter_dir": str(sushi_dir),
             "num_lora_tensors": len(peft_t),
+            "native_text_adapter": self.inkling is not None or self._layer_kw_qwen4,
         }
 
     def memory_limit_gb(self) -> float | None:

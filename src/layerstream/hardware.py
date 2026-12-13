@@ -272,6 +272,7 @@ def plan_training_fit(
     lora_rank: int = 16,
     max_seq_len: int = 4096,
     batch_size: int = 1,
+    stem_ram_cache_gb: float | None = None,
     est_num_examples: int = 1000,
     avg_tokens_per_example: int = 1024,
     purge_prefix_shards: bool = False,
@@ -297,7 +298,20 @@ def plan_training_fit(
     usable_gb = max(2.0, budget_gb - reserve_gb)
     rec_backend = "mlx" if hw.accelerator == "metal" else "torch"
     notes: list[str] = []
+    qwen = spec.model_type.startswith("qwen4")
+    ink = spec.model_type.startswith("inkling2_loop")
+    deep_stq = spec.model_type.startswith("deepseek_v41") and spec.native_quant == "stq_175"
+    native = ink or qwen or deep_stq
+    if native:
+        if reserve_memory_gb is None:
+            reserve_gb = round(min(24.0, max(4.0, budget_gb * 0.16)), 2)
+            usable_gb = max(2.0, budget_gb - reserve_gb)
+        rec_backend = "mlx"
+        notes.append("Estimated allocation only. Measure a training step with representative rows. "
+                     "The MLX budget excludes host buffers and file cache.")
 
+    if spec.model_type.startswith("deepseek_v41") and (not deep_stq or objective != "sft"):
+        notes.append("Size estimate only. Training requires local Sushi STQ 1.75 and layer-39 text SFT.")
     # 1. Auto-select optimal quantization format
     full_bf16_gb = (spec.total_params_b * 2.0)  # 2 bytes/param
     chosen_quant = quant_mode
@@ -360,6 +374,22 @@ def plan_training_fit(
                 chosen_suffix = max(min(4, n_layers - min_k), min(8, max_fit_layers))
             k = max(min_k, n_layers - chosen_suffix)
 
+    if native and objective == "sft" and boundary_layer is None:
+        if ink:
+            k = 18
+        elif deep_stq or budget_gb <= 12 or seq_tokens > 512 or spec.model_type.startswith("qwen4_exp"):
+            k = n_layers - 1
+        else:
+            k = n_layers - 2
+    if ink:
+        notes.append("Inkling requires K=18. Four streams cross the native loop boundary.")
+    if deep_stq:
+        cache_dtype = "bf16"
+        notes.append("Local Sushi STQ pack and exl3_mlx required. K=39 only. Cache estimate excludes KV and index state.")
+    if qwen and chosen_quant == "fp8" and objective == "sft":
+        layer_gb = spec.layer_bytes(16) / 2**30
+        head_gb = spec.head_and_norm_bytes(16) / 2**30
+        notes.append("Published FP8 experts expand one projection at a time to resident BF16.")
     trainable_layers = n_layers - k
     lora_params_per_layer = 12 * spec.hidden_size * lora_rank
     lora_and_adam_gb = (trainable_layers * lora_params_per_layer * 16.0) / (1024**3)  # FP32 master + m + v + grad
@@ -367,12 +397,23 @@ def plan_training_fit(
         0.25 + (seq_tokens * spec.hidden_size * 8.0) / (1024**3) + trainable_layers * per_layer_ckpt_act_gb * depth_mult,
         2,
     )
+    if native and objective == "sft":
+        # Traced temporaries and routed gathers dominate the short-context MLX measurements.
+        if chosen_quant == "stq_4":
+            act_workspace_gb = max(act_workspace_gb, 3.0 + max(0, seq_tokens - 96) * .013 +
+                                   (trainable_layers - 1) * 2.8)
+        elif qwen:
+            act_workspace_gb += 1.5 + seq_tokens * .003 * trainable_layers
+        elif ink:
+            act_workspace_gb += 3.5 + seq_tokens * .003
+        elif deep_stq:
+            act_workspace_gb += 6 + seq_tokens * .006
     head_and_lora_gb = round(head_gb + lora_and_adam_gb, 2)
 
     # 4. Resident vs Two-Tier Suffix Layer Pinning (guarantees fit even on 64 GB!)
     available_for_weights = max(layer_gb, usable_gb - head_and_lora_gb - act_workspace_gb)
     max_pinnable = max(1, int(available_for_weights / max(1e-4, layer_gb)))
-    if max_pinnable >= trainable_layers:
+    if max_pinnable >= trainable_layers or (native and objective == "sft"):
         pinned_layers = trainable_layers
         streamed_layers = 0
         two_tier = False
@@ -400,15 +441,35 @@ def plan_training_fit(
         stem_ram_gb = round(min(64.0, spare_host * 0.35), 2) if spare_host > 4.0 else 0.0
         training_peak_gb = round(active_before_cache, 2)
 
+    if native and objective == "sft":
+        stem_ram_gb = 0.0
+        training_peak_gb = round(active_before_cache, 2)
+
+    # Optional host cache may be disabled or capped by the user. Do not
+    # reject a worker just because the auto-sized cache would fill free RAM.
+    if stem_ram_cache_gb is not None:
+        if stem_ram_cache_gb < 0:
+            raise ValueError("RAM cache size must be nonnegative")
+        stem_ram_gb = stem_ram_cache_gb
+    elif hw.unified_memory:
+        stem_ram_gb = min(stem_ram_gb, round(max(0, hw.accelerator_free_gb - active_before_cache - 1), 2))
+    if hw.unified_memory:
+        training_peak_gb = round(active_before_cache + stem_ram_gb, 2)
+
     # Phase 1 Pre-cache streams strictly 1 frozen layer at a time!
     precache_peak_gb = round(
-        min(usable_gb, max(layer_gb, head_gb) + (seq_tokens * spec.boundary_width * 4.0) / (1024**3) + 0.5),
+        max(layer_gb, head_gb) + (seq_tokens * spec.boundary_width * 4.0) / (1024**3) + 0.5,
         2,
     )
+    if native and objective == "sft":
+        staging = 3.6 if chosen_quant == "stq_4" else (2.5 if qwen else 5.0)
+        precache_peak_gb = max(precache_peak_gb, round(layer_gb + staging + seq_tokens * .001, 2))
+        if chosen_quant == "stq_4":
+            precache_peak_gb = max(3.65, round(3.5 + seq_tokens * .004, 2))
     if spec.offload_lookup_gb > 0:
         notes.append(
             f"Offloaded lookup tables ({spec.offload_lookup_gb:.1f} GB Engram/PLE) stream via read-only NVMe mmap "
-            f"(0 GB resident RAM)."
+            f"with demand-paged rows."
         )
 
     # 6. Disk cache & prefix shard eviction savings
@@ -425,7 +486,9 @@ def plan_training_fit(
         )
 
     freeze_tail = spec.recommended_freeze_tail if objective == "looped_sft" else 0
-    fits = training_peak_gb <= (usable_gb + 0.25) and precache_peak_gb <= (usable_gb + 0.25)
+    fits = training_peak_gb <= usable_gb and precache_peak_gb <= usable_gb
+    if objective == "sft" and ((ink and k != 18) or (deep_stq and k != 39)):
+        fits = False
 
     return FitPlan(
         model_id=spec.model_id,

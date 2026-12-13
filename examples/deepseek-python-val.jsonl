@@ -1,0 +1,1 @@
+{"prompt":"Write a Python 3 function named midpoint(a, b) returning the arithmetic mean of a and b. Return one fenced Python code block.","completion":"```python\ndef midpoint(a, b):\n    return (a + b) / 2\n```","source_id":"midpoint"}

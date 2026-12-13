@@ -24,7 +24,6 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx_lm.models.gated_delta as gd
 import numpy as np
-from mlx.utils import tree_flatten
 from mlx_lm.models.activations import swiglu
 from mlx_lm.models.base import (
     BaseModelArgs,
@@ -431,8 +430,11 @@ class GatedDeltaNet(nn.Module):
         q = inv_scale * self._l2norm(q)
         k = self._l2norm(k)
 
+        # Match the differentiable recurrence for full-sequence scoring. The
+        # incremental Metal kernel has different BF16 rounding at this boundary.
         use_kernel = bool(
-            not self.training and mx.default_device() == mx.gpu and mx.metal.is_available()
+            cache is not None and not self.training
+            and mx.default_device() == mx.gpu and mx.metal.is_available()
         )
         out, state = gd.gated_delta_update(
             q,
@@ -526,7 +528,12 @@ class SafeSwitchGLU(SwitchGLU):
             flat_idx = indices.flatten()
             order = mx.stop_gradient(mx.argsort(flat_idx))
             inv_order = mx.stop_gradient(mx.argsort(order))
-            x_exp = x_exp.flatten(0, -3)[mx.stop_gradient(order // M)]
+            # Gather a permutation, so its backward pass writes each slot once.
+            # Indexing directly by order // M instead scatters M BF16 gradients
+            # to each token in a device-dependent order.
+            tokens = x_exp.flatten(0, -3)
+            repeated = mx.broadcast_to(tokens[:, None], (tokens.shape[0], M, *tokens.shape[1:]))
+            x_exp = repeated.flatten(0, 1)[order]
             idx = mx.stop_gradient(flat_idx[order])
 
         x_up = self.up_proj(x_exp, idx, sorted_indices=do_sort)
@@ -1074,6 +1081,13 @@ class NGramTable(nn.Module):
             f"language_model.model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding.0.weight",
             f"model.language_model.layers.{layer_idx}.ple.ple_embedding.ngram_embedding.0.weight",
         )
+        from .ngram_shards import ShardedNgrams
+
+        for probe in probe_keys:
+            prefix = probe.removesuffix("0.weight") + "shard_"
+            if any(k.startswith(prefix) for k in weight_map):
+                self._sidecar = ShardedNgrams(d, weight_map, prefix, self.head_dim, self.rows)
+                return True
         if any(pk in weight_map for pk in probe_keys):
             self._per_head = _MmapEmbeddedPerHeadTable(
                 d, weight_map, layer_idx=layer_idx, num_heads=num_heads, head_dim=self.head_dim

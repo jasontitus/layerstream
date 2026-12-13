@@ -25,6 +25,7 @@ def torch_chunked_supervised_nll_sum(
     *,
     chunk_tokens: int = 256,
     use_checkpoint: bool = True,
+    matches: list[bool] | None = None,
 ) -> tuple[Any, int]:
     """Return `(total_nll_sum_fp32, num_supervised_tokens)` without materializing full `[B, S, V]` logits."""
     import torch
@@ -46,6 +47,8 @@ def torch_chunked_supervised_nll_sum(
 
     def _chunk_ce(h_c: Any, y_c: Any, w: Any, b: Any) -> Any:
         logits = F.linear(h_c, w, b).float()
+        if matches is not None:
+            matches.append(bool((logits.argmax(-1) == y_c).all().item()))
         return F.cross_entropy(logits, y_c, reduction="sum")
 
     total = torch.zeros((), device=hidden_states.device, dtype=torch.float32)
@@ -161,6 +164,7 @@ def mlx_chunked_supervised_nll_sum(
     head_proj_fn: Any,
     *,
     chunk_tokens: int = 256,
+    matches: list[bool] | None = None,
 ) -> tuple[Any, int]:
     """Return `(total_nll_sum_fp32_mx, num_supervised_tokens)` in MLX without full vocab materialization."""
     import mlx.core as mx
@@ -183,6 +187,8 @@ def mlx_chunked_supervised_nll_sum(
         y_chunk = mx.array(shift_y[sup_indices[start:end]].astype(np.int32))
         h_chunk = mx.take(shift_h, idx_chunk, axis=0)
         logits = head_proj_fn(h_chunk).astype(mx.float32)
+        if matches is not None:
+            matches.append(bool(mx.all(mx.argmax(logits, axis=-1) == y_chunk).item()))
         total = total + mx.sum(nn.losses.cross_entropy(logits, y_chunk, reduction="none"))
     return total, n_sup
 

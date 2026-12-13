@@ -259,6 +259,88 @@ class _StreamedLayerAutogradFn(torch.autograd.Function):
         return (grad_h, None, None, *param_grads)
 
 
+class _BrowserProjection(torch.autograd.Function):
+    """A dense LoRA B projection with one optional browser contribution to dB."""
+
+    @staticmethod
+    def forward(ctx, z, b, stats):
+        ctx.save_for_backward(z, b)
+        ctx.stats = stats
+        return F.linear(z, b)
+
+    @staticmethod
+    def backward(ctx, dy):
+        from ..phone import MAX_ROWS, WIDTH, compute_tile
+
+        z, b = ctx.saved_tensors
+        dz = dy.matmul(b) if ctx.needs_input_grad[0] else None
+        x = z.reshape(-1, b.shape[1])
+        y = dy.reshape(-1, b.shape[0])
+        # Only dispatch during backward. Checkpointing and streamed layers may
+        # both replay the forward operation before their gradients are available.
+        answer = None
+        if len(x) and not ctx.stats["attempts"]:
+            answer = compute_tile(
+                x[-MAX_ROWS:].detach().cpu().numpy(),
+                y[-MAX_ROWS:, :WIDTH].detach().contiguous().cpu().numpy(),
+                ctx.stats,
+            )
+        if answer is None:
+            return dz, y.T @ x, None
+
+        # Browser computes Z.T @ dY. Torch stores B as [output, rank].
+        first = torch.from_numpy(answer).to(device=x.device).T
+        if len(x) > MAX_ROWS:
+            first = first + y[:-MAX_ROWS, :WIDTH].T @ x[:-MAX_ROWS]
+        if len(b) > WIDTH:
+            first = torch.cat((first, y[:, WIDTH:].T @ x), dim=0)
+        return dz, first, None
+
+
+class _NativeProjection(torch.autograd.Function):
+    """Local forward, LAN-sharded adapter VJP. The base path stays in PyTorch."""
+
+    @staticmethod
+    def forward(ctx, x, a, b, scale, request):
+        ctx.save_for_backward(x, a, b)
+        ctx.scale, ctx.request = scale, request
+        delta = F.linear(F.linear(x, a), b) * scale
+        if delta.dtype != torch.float32:
+            raise ValueError("Native LoRA jobs require FP32 adapter math")
+        return delta
+
+    @staticmethod
+    def backward(ctx, dy):
+        from ..native_compute import lora_microbatch
+
+        # Only the backward path may submit. Checkpointing and streamed layers
+        # both rerun forward during backward, possibly after a no-grad prepass.
+        x, a, b = ctx.saved_tensors
+        broker, config, stats = ctx.request
+        _, _, layer, target = stats["site"].split(".", 3)
+        rows = x.numel() // x.shape[-1]
+        result = lora_microbatch(
+            broker,
+            model=config.native_model,
+            layer=int(layer),
+            target=target,
+            x=x.detach().reshape(rows, -1).cpu().numpy(),
+            dy=dy.detach().reshape(rows, -1).cpu().numpy(),
+            a=a.detach().T.cpu().numpy(),
+            b=b.detach().T.cpu().numpy(),
+            scale=ctx.scale,
+            rows_per_job=config.native_rows,
+            timeout=config.native_timeout,
+            verify=config.native_verify,
+        )
+        stats["rows"] += rows
+        stats["jobs"] += math.ceil(rows / config.native_rows)
+        dx = torch.from_numpy(result["dx"]).reshape_as(x).to(x.device)
+        da = torch.from_numpy(result["da"]).T.to(a.device)
+        db = torch.from_numpy(result["db"]).T.to(b.device)
+        return dx, da, db, None, None
+
+
 class TorchLoRALinear(nn.Module):
     """LoRA wrapper with training FP32 master params & pre-folded BF16 Tensor-Core `lora_addmm` eval fast-path."""
 
@@ -284,6 +366,8 @@ class TorchLoRALinear(nn.Module):
         self.scaling = self.alpha / float(max(1, self.rank))
         self.dropout = nn.Dropout(p=float(dropout)) if dropout > 0.0 else nn.Identity()
         self.adapter_enabled = True
+        self._phone_stats: dict[str, Any] | None = None
+        self._native_request = None
         self._eval_cache: tuple[torch.Tensor, torch.Tensor] | None = None
 
         dev = getattr(base_linear, "device", None)
@@ -319,8 +403,44 @@ class TorchLoRALinear(nn.Module):
 
         self._eval_cache = None
         x_f32 = self.dropout(x.to(torch.float32))
-        delta = F.linear(F.linear(x_f32, self.lora_A), self.lora_B) * self.scaling
+        if self._native_request is not None:
+            delta = _NativeProjection.apply(
+                x_f32, self.lora_A, self.lora_B, self.scaling, self._native_request
+            )
+            return base_out + delta.to(base_out.dtype)
+        z = F.linear(x_f32, self.lora_A)
+        if self._phone_stats is not None and z.dtype == self.lora_B.dtype == torch.float32:
+            projected = _BrowserProjection.apply(z, self.lora_B, self._phone_stats)
+        else:
+            projected = F.linear(z, self.lora_B)
+        delta = projected * self.scaling
         return base_out + delta.to(base_out.dtype)
+
+
+def _browser_site(modules, target, step):
+    from ..phone import MAX_RANK, WIDTH
+
+    candidates = [
+        (name, module) for name, module in modules.items()
+        if 1 <= module.rank <= MAX_RANK and module.out_features >= WIDTH
+        and module.lora_B.requires_grad
+        and "experts" not in name.split(".")
+        and (not target or name == target or name.endswith("." + target))
+    ]
+    return candidates[(step - 1) % len(candidates)] if candidates else ("", None)
+
+
+def _native_site(modules, target, step):
+    candidates = [
+        (name, module)
+        for name, module in modules.items()
+        if module.rank > 0 and module.lora_A.requires_grad and module.lora_B.requires_grad
+        and "experts" not in name.split(".")
+        and (not target or name == target or name.endswith("." + target))
+    ]
+    if not candidates:
+        raise ValueError(f"No trainable dense LoRA layer matches native_target={target!r}")
+    return candidates[(step - 1) % len(candidates)]
 
 
 class TorchWorkspaceEntry(nn.Module):
@@ -446,6 +566,7 @@ class TorchStreamingBackend(StreamingBackend):
         self.loop_core_range: tuple[int, int] | None = None
         self.optimizer: torch.optim.Optimizer | None = None
         self.lora_modules: dict[str, TorchLoRALinear] = {}
+        self._native_broker = None
         self._lora_params: list[nn.Parameter] = []
         self._entry_params: list[nn.Parameter] = []
         self._rng_streams = StepRNGStreams(42)
@@ -1204,7 +1325,7 @@ class TorchStreamingBackend(StreamingBackend):
         try:
             with torch.no_grad():
                 for ex in examples:
-                    if cache.get_ref_logprob(ex.cache_key) is not None:
+                    if cache.get_ref_logprob(ex.cache_key, labels=ex.labels) is not None:
                         continue
                     h_np = cache.get(ex.cache_key)
                     h_t = torch.from_numpy(h_np).unsqueeze(0).to(device=self.device, dtype=self.compute_dtype)
@@ -1213,10 +1334,8 @@ class TorchStreamingBackend(StreamingBackend):
                     nll_sum, _ = torch_chunked_supervised_nll_sum(
                         h_final, lbl, self.causal_lm.lm_head, chunk_tokens=chunk_tokens, use_checkpoint=False
                     )
-                    cache.set_ref_logprob(ex.cache_key, -float(nll_sum.item()))
+                    cache.set_ref_logprob(ex.cache_key, -float(nll_sum.item()), labels=ex.labels)
                     computed += 1
-            if computed > 0:
-                cache.flush_index()
         finally:
             self._set_adapters_enabled(True)
         return computed
@@ -1273,6 +1392,28 @@ class TorchStreamingBackend(StreamingBackend):
         lr = self._update_lr(step, total_steps, config)
         self.optimizer.zero_grad(set_to_none=True)
 
+        phone_stats = {"attempts": 0, "accepted": 0, "site": ""}
+        phone_module = None
+        native_module = native_stats = None
+        if getattr(config, "native_workspace", None):
+            from ..native_hub import Broker
+
+            if (config.backend != "torch" or config.objective != "sft" or config.phone_gradient
+                    or config.train_full_suffix or config.lora_dropout):
+                raise ValueError("Native gradients require ordinary Torch LoRA SFT without dropout or browser tiles")
+            site, selected = _native_site(self.lora_modules, config.native_target, step)
+            native_stats = dict(site=site, rows=0, jobs=0, verified=config.native_verify)
+            if lr > 0 and step > config.freeze_lora_steps:
+                workspace = Path(config.native_workspace).expanduser().resolve()
+                if self._native_broker is None or self._native_broker.workspace != workspace:
+                    self._native_broker = Broker(workspace)
+                native_module = selected
+        if (config.phone_gradient and config.objective == "sft" and lr > 0
+                and step > config.freeze_lora_steps):
+            phone_stats["site"], phone_module = _browser_site(
+                self.lora_modules, config.phone_target, step
+            )
+
         total_loss_val = 0.0
         total_kl_val = 0.0
         total_margin_val = 0.0
@@ -1287,8 +1428,14 @@ class TorchStreamingBackend(StreamingBackend):
             denom = max(1, len(valid_pairs))
             for pair in valid_pairs:
                 ex_c, ex_r = pair["chosen"], pair["rejected"]
-                ref_c = cache.get_ref_logprob(ex_c.cache_key) or 0.0
-                ref_r = cache.get_ref_logprob(ex_r.cache_key) or 0.0
+                ref_c = cache.get_ref_logprob(ex_c.cache_key, labels=ex_c.labels)
+                ref_r = cache.get_ref_logprob(ex_r.cache_key, labels=ex_r.labels)
+                if ref_c is None or ref_r is None:
+                    self.cache_reference_logprobs([ex_c, ex_r], cache, chunk_tokens=config.ce_chunk_tokens)
+                    ref_c = cache.get_ref_logprob(ex_c.cache_key, labels=ex_c.labels)
+                    ref_r = cache.get_ref_logprob(ex_r.cache_key, labels=ex_r.labels)
+                    if ref_c is None or ref_r is None:
+                        raise RuntimeError("Missing DPO reference score for the current labels")
 
                 hc = torch.from_numpy(cache.get(ex_c.cache_key)).unsqueeze(0).to(self.device, self.compute_dtype)
                 hc.requires_grad_(True)
@@ -1362,30 +1509,45 @@ class TorchStreamingBackend(StreamingBackend):
 
                 h_in.requires_grad_(True)
                 cmask = self._build_partial_carry_mask(ex.seq_len, step, r_idx, config) if depth >= 2 else None
-                h_pre_norm = self._forward_suffix_pre_norm(
-                    h_in, use_ckpt=config.grad_checkpoint, loop_passes=depth, carry_mask=cmask
-                )
-                head_stats = torch_detached_chunked_head_backward(
-                    h_pre_norm,
-                    lbl,
-                    self.causal_lm.lm_head,
-                    norm_mod,
-                    chunk_size=config.ce_chunk_tokens,
-                    loss_scale=1.0 / float(denom),
-                    per_doc_ce_mode=config.per_doc_ce,
-                    L_d1=L_d1,
-                    L_prev=L_prev,
-                    tk_vals_d1=tk_vals_d1,
-                    tk_idx_d1=tk_idx_d1,
-                    kl_weight=config.kl_weight if config.objective == "looped_sft" else 0.0,
-                    prog_margin_w=config.prog_margin_w if config.objective == "looped_sft" else 0.0,
-                    prog_margin_d1=config.prog_margin_d1,
-                    prog_margin_prev=config.prog_margin_prev,
-                )
+                if phone_module is not None:
+                    phone_module._phone_stats = phone_stats
+                if native_module is not None:
+                    native_module._native_request = (self._native_broker, config, native_stats)
+                try:
+                    h_pre_norm = self._forward_suffix_pre_norm(
+                        h_in, use_ckpt=config.grad_checkpoint, loop_passes=depth, carry_mask=cmask
+                    )
+                    head_stats = torch_detached_chunked_head_backward(
+                        h_pre_norm,
+                        lbl,
+                        self.causal_lm.lm_head,
+                        norm_mod,
+                        chunk_size=config.ce_chunk_tokens,
+                        loss_scale=1.0 / float(denom),
+                        per_doc_ce_mode=config.per_doc_ce,
+                        L_d1=L_d1,
+                        L_prev=L_prev,
+                        tk_vals_d1=tk_vals_d1,
+                        tk_idx_d1=tk_idx_d1,
+                        kl_weight=config.kl_weight if config.objective == "looped_sft" else 0.0,
+                        prog_margin_w=config.prog_margin_w if config.objective == "looped_sft" else 0.0,
+                        prog_margin_d1=config.prog_margin_d1,
+                        prog_margin_prev=config.prog_margin_prev,
+                    )
+                finally:
+                    if native_module is not None:
+                        native_module._native_request = None
+                    if phone_module is not None:
+                        phone_module._phone_stats = None
+                        if phone_stats["attempts"]:
+                            phone_module = None
                 del L_d1, L_prev, tk_vals_d1, tk_idx_d1, h_pre_norm
                 total_loss_val += head_stats["ce_loss"] / float(denom)
                 total_kl_val += head_stats["kl_loss"] / float(denom)
                 total_tokens += max(1, int(head_stats["supervised_tokens"]))
+
+        if native_module is not None and not native_stats["jobs"]:
+            raise RuntimeError("Selected native projection did not participate in backward")
 
         # Separate gradient-norm clipping between LoRA and WorkspaceEntry (`LOOP_B20` / `LOOP_SFT`)
         lora_active = [p for p in self._lora_params if p.grad is not None]
@@ -1393,6 +1555,8 @@ class TorchStreamingBackend(StreamingBackend):
         gn_lora = float(torch.nn.utils.clip_grad_norm_(lora_active, config.max_grad_norm).item()) if lora_active else 0.0
         gn_entry = float(torch.nn.utils.clip_grad_norm_(entry_active, config.max_grad_norm).item()) if entry_active else 0.0
         grad_norm = math.hypot(gn_lora, gn_entry)
+        if native_stats is not None and not math.isfinite(grad_norm):
+            raise ValueError("Non-finite native gradient norm. No optimizer update applied.")
 
         self.optimizer.step()
         for mod in self.lora_modules.values():
@@ -1414,6 +1578,10 @@ class TorchStreamingBackend(StreamingBackend):
             metrics["gate_gs_absmax"] = round(
                 float(torch.tanh(self.workspace_entry.gs).abs().max().item()), 5
             )
+        if config.phone_gradient:
+            metrics["phone"] = phone_stats
+        if native_stats is not None:
+            metrics["native"] = native_stats
         return metrics
 
     def evaluate_nll(
@@ -1423,6 +1591,7 @@ class TorchStreamingBackend(StreamingBackend):
         *,
         chunk_tokens: int = 256,
         adapter_enabled: bool = True,
+        track_questions: bool = False,
         loop_depth: int | None = None,
         anchor_only: bool = False,
     ) -> dict[str, Any]:
@@ -1431,6 +1600,7 @@ class TorchStreamingBackend(StreamingBackend):
         passes = int(loop_depth) if loop_depth is not None else (2 if self.workspace_entry is not None and adapter_enabled else 1)
         total_nll = 0.0
         total_sup = 0
+        questions = []
         try:
             with torch.no_grad():
                 for ex in examples:
@@ -1442,16 +1612,21 @@ class TorchStreamingBackend(StreamingBackend):
                             h_t, use_ckpt=False, loop_passes=passes, anchor_only=anchor_only
                         )
                     )
+                    matches = [] if track_questions and len(questions) < 32 else None
                     nll_sum, n_sup = torch_chunked_supervised_nll_sum(
-                        h_out, lbl, self.causal_lm.lm_head, chunk_tokens=chunk_tokens, use_checkpoint=False
+                        h_out, lbl, self.causal_lm.lm_head, chunk_tokens=chunk_tokens, matches=matches, use_checkpoint=False
                     )
-                    total_nll += float(nll_sum.item())
+                    loss = float(nll_sum.item())
+                    total_nll += loss
+                    if matches is not None:
+                        questions.append(dict(nll=round(loss / max(1,n_sup), 6), exact=bool(matches) and all(matches)))
                     total_sup += n_sup
         finally:
             self._set_adapters_enabled(True)
 
         mean_nll = total_nll / max(1, total_sup)
         return {
+            **({"questions": questions} if questions else {}),
             "nll": round(mean_nll, 6),
             "perplexity": round(math.exp(min(20.0, mean_nll)), 4),
             "supervised_tokens": total_sup,

@@ -229,7 +229,7 @@ class CacheEntryMeta:
     length: int
     sha256: str
     quant_meta: dict[str, Any]
-    ref_logprob: float | None = None  # Optional cached base reference logprob for DPO!
+    ref_logprob: float | None = None  # Legacy metadata without a label mask. Never used for DPO.
 
 
 def token_row_key(input_ids: list[int] | np.ndarray) -> str:
@@ -276,8 +276,12 @@ class PackedBoundaryCache:
 
         self.entries: dict[str, CacheEntryMeta] = {}
         self.total_bytes = 0
+        self.generation_bytes = sum(f.stat().st_size for f in (self.dir / "generation-v1").glob("*.bin"))
         self._active_pack_idx = 0
         self._mmaps: dict[str, np.memmap] = {}
+        # The trainer opens a fresh cache instance for each run. Scores also depend
+        # on its suffix weights and target mask, neither of which binds the packs.
+        self._run_refs: dict[tuple[str, str], float] = {}
 
         if self.index_path.is_file():
             raw_idx = json.loads(self.index_path.read_text())
@@ -336,9 +340,9 @@ class PackedBoundaryCache:
             hidden_state, mode=self.cache_dtype, group_size=self.group_size
         )
         nbytes = len(raw_bytes)
-        if self.total_bytes + nbytes > self.quota_bytes:
+        if self.total_bytes + self.generation_bytes + nbytes > self.quota_bytes:
             raise RuntimeError(
-                f"Boundary cache disk quota exceeded ({(self.total_bytes + nbytes) / (1024**3):.2f} GB > "
+                f"Boundary cache disk quota exceeded ({(self.total_bytes + self.generation_bytes + nbytes) / (1024**3):.2f} GB > "
                 f"{self.quota_bytes / (1024**3):.2f} GB). Increase disk_quota_gb or use int4/fp8."
             )
 
@@ -391,7 +395,7 @@ class PackedBoundaryCache:
 
     def get_bf16_u16(self, key: str, *, verify_checksum: bool = False) -> np.ndarray:
         """Read boundary activation directly as compact 2-byte `uint16` BF16 bit-patterns (`0` float32 retention)."""
-        hit = self.l1_cache.get_u16(key)
+        hit = None if verify_checksum else self.l1_cache.get_u16(key)
         if hit is not None:
             return hit
         raw_slice, meta = self._read_raw_slice(key, verify_checksum=verify_checksum)
@@ -405,7 +409,7 @@ class PackedBoundaryCache:
 
     def get(self, key: str, *, verify_checksum: bool = False) -> np.ndarray:
         """Read and dequantize a boundary activation `[seq_len, ...]` float32 (via BF16 L1 LRU -> L2 mmap)."""
-        hit = self.l1_cache.get_u16(key)
+        hit = None if verify_checksum else self.l1_cache.get_u16(key)
         if hit is not None:
             return bf16_u16_to_f32(hit)
 
@@ -414,13 +418,20 @@ class PackedBoundaryCache:
         self.l1_cache.put(key, arr)
         return arr
 
-    def get_ref_logprob(self, key: str) -> float | None:
+    def get_ref_logprob(self, key: str, *, labels: list[int] | None = None) -> float | None:
+        """Look up this run's DPO score, or legacy metadata when labels are omitted."""
+        if labels is not None:
+            return self._run_refs.get((key, token_row_key(labels)))
         meta = self.entries.get(key)
         return meta.ref_logprob if meta is not None else None
 
-    def set_ref_logprob(self, key: str, value: float) -> None:
+    def set_ref_logprob(self, key: str, value: float, *, labels: list[int] | None = None) -> None:
+        """Keep labeled reference scores in memory, separate from the shared index."""
         if key not in self.entries:
             raise KeyError(key)
+        if labels is not None:
+            self._run_refs[key, token_row_key(labels)] = float(value)
+            return
         self.entries[key].ref_logprob = float(value)
 
     def summary(self) -> dict[str, Any]:
@@ -430,14 +441,16 @@ class PackedBoundaryCache:
             0,
         )
         bf16_equiv = total_tokens * width * 2
+        disk_bytes = self.total_bytes + self.generation_bytes
         return {
             "cache_dir": str(self.dir),
             "cache_dtype": self.cache_dtype,
             "num_entries": len(self.entries),
             "total_tokens": total_tokens,
-            "disk_bytes": self.total_bytes,
-            "disk_mb": round(self.total_bytes / (1024**2), 2),
-            "disk_gb": round(self.total_bytes / (1024**3), 4),
+            "generation_bytes": self.generation_bytes,
+            "disk_bytes": disk_bytes,
+            "disk_mb": round(disk_bytes / (1024**2), 2),
+            "disk_gb": round(disk_bytes / (1024**3), 4),
             "bf16_equivalent_gb": round(bf16_equiv / (1024**3), 4),
             "compression_ratio": round(bf16_equiv / max(1, self.total_bytes), 2) if bf16_equiv else 1.0,
             "stem_l1_cache": self.l1_cache.stats(),
@@ -520,13 +533,15 @@ def discover_caches(root_dir: str | Path) -> list[dict[str, Any]]:
             cdir = bp.parent
             idx_file = cdir / "index.json"
             idx_data = json.loads(idx_file.read_text()) if idx_file.is_file() else {}
-            disk_b = sum(f.stat().st_size for f in cdir.glob("pack_*.bin"))
+            generation_bytes = sum(f.stat().st_size for f in (cdir / "generation-v1").glob("*.bin"))
+            disk_b = sum(f.stat().st_size for f in cdir.glob("pack_*.bin")) + generation_bytes
             found.append(
                 {
                     "cache_dir": str(cdir),
                     "cache_dtype": idx_data.get("cache_dtype", "unknown"),
                     "num_entries": idx_data.get("num_entries", 0),
                     "disk_bytes": disk_b,
+                    "generation_bytes": generation_bytes,
                     "disk_mb": round(disk_b / (1024**2), 2),
                     "disk_gb": round(disk_b / (1024**3), 4),
                     "binding": bdata.get("binding", {}),

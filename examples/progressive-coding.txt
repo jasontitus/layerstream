@@ -1,0 +1,654 @@
+# Original coding exercises for the DeepSeek progression. First line is task, last line is an assertion. Groups of twelve follow in increasing difficulty.
+@frequencies | Return the most frequent hashable badge in a nonempty log, breaking ties by earliest occurrence.
+from collections import Counter
+def badge(log):
+    counts = Counter(log)
+    return max(counts, key=counts.get)
+assert badge("bcacb") == "b" and badge("zz") == "z"
+
+@gaps | Return the smallest missing nonnegative ticket number in a list that may contain duplicates and negative numbers. Use linear time.
+def missing(tickets):
+    used = set(tickets)
+    x = 0
+    while x in used:
+        x += 1
+    return x
+assert missing([-2,0,0,1,3]) == 2 and missing([]) == 0
+
+@sweep | Merge the union of integer outage intervals [start,end] with start <= end, joining adjacent outages too. Return sorted pairs as lists.
+def outages(periods):
+    ans = []
+    for s, e in sorted(periods):
+        if ans and s <= ans[-1][1] + 1:
+            ans[-1][1] = max(e,ans[-1][1])
+        else:
+            ans.append([s,e])
+    return ans
+assert outages([(4,6),(1,3),(2,2),(8,9)]) == [[1,6],[8,9]] and outages([])==[]
+
+@bounds | Given a sorted list of timestamps and half-open time windows [a,b), return one hit count per window in logarithmic time per query.
+from bisect import bisect_left
+def hits(times, windows):
+    return [bisect_left(times,b)-bisect_left(times,a) for a,b in windows]
+assert hits([1,2,2,3],[(2,3),(1,1),(0,5)]) == [2,0,4]
+
+@reservoir | Count nonempty contiguous segments of signed meter changes that sum to the target. Use expected linear time.
+def segments(changes, target):
+    counts = {0:1}
+    total = answer = 0
+    for x in changes:
+        total += x
+        answer += counts.get(total-target,0)
+        counts[total] = counts.get(total,0)+1
+    return answer
+assert segments([0,0,0],0)==6 and segments([-1,3,-1],2)==2
+
+@ranking | Assign each reading its zero-based rank among the distinct values in ascending order. Preserve input order.
+def ranks(a):
+    table = {v:i for i,v in enumerate(sorted(set(a)))}
+    return [table[v] for v in a]
+assert ranks([9,-1,9,2]) == [2,0,2,1] and ranks([]) == []
+
+@balance | Return whether all three types of brackets in text nest correctly. Ignore other characters.
+def nested(text):
+    stack = []
+    match = {')':'(',']':'[','}':'{'}
+    for c in text:
+        if c in '([{':
+            stack.append(c)
+        elif c in match and (not stack or stack.pop()!=match[c]):
+            return False
+    return not stack
+assert nested("x{[]()}") and not nested("([)]") and not nested("(")
+
+@pairs | Count unordered pairs of distinct sensor indices whose readings sum to k. Duplicate readings are allowed. Avoid sorting.
+def pairs(a,k):
+    seen = {}
+    total = 0
+    for x in a:
+        total += seen.get(k-x,0)
+        seen[x] = seen.get(x,0)+1
+    return total
+assert pairs([2,2,2],4)==3 and pairs([-1,4,0,3],3)==2
+
+@divisors | Return all positive divisors of a positive batch size n in ascending order. No floating point.
+from math import isqrt
+def divisors(n):
+    lo,hi=[],[]
+    for d in range(1,isqrt(n)+1):
+        if n%d==0:
+            lo.append(d)
+            if d*d!=n:
+                hi.append(n//d)
+    return lo+hi[::-1]
+assert divisors(36)==[1,2,3,4,6,9,12,18,36] and divisors(1)==[1]
+
+@queue | For each day return the number of days until a strictly higher reading, or zero if none. Use a linear time stack.
+def delay(a):
+    todo = []
+    out = [0]*len(a)
+    for i,x in enumerate(a):
+        while todo and a[todo[-1]] < x:
+            j = todo.pop()
+            out[j] = i-j
+        todo.append(i)
+    return out
+assert delay([4,4,2,5,5])==[3,2,1,0,0] and delay([])==[]
+
+@bottles | Return the minimum number of boats needed for given positive passenger weights. Each weight is at most limit. A boat takes at most two passengers with combined weight at most limit.
+def boats(weights, limit):
+    a = sorted(weights)
+    i,j=0,len(a)-1
+    ans=0
+    while i<=j:
+        if i<j and a[i]+a[j]<=limit:
+            i+=1
+        j-=1
+        ans+=1
+    return ans
+assert boats([2,2,1,3],3)==3 and boats([],1)==0
+
+@difference | Starting from n zero levels apply additions (l,r,x) to half-open zero-based ranges. Return the final levels in linear total time.
+from itertools import accumulate
+def levels(n,updates):
+    delta = [0]*(n+1)
+    for l,r,x in updates:
+        delta[l]+=x
+        delta[r]-=x
+    return list(accumulate(delta[:-1]))
+assert levels(4,[(0,4,3),(2,3,-5),(0,0,4)])==[3,3,-2,3]
+
+@grid | Return the fewest moves from top left to bottom right of a nonempty rectangular grid of dots and # walls. Move to orthogonal neighbors. Return -1 when blocked.
+from collections import deque
+def path(g):
+    n,m=len(g),len(g[0])
+    if g[0][0]=='#':
+        return -1
+    q=deque([(0,0,0)])
+    seen={(0,0)}
+    while q:
+        i,j,d=q.popleft()
+        if (i,j)==(n-1,m-1):
+            return d
+        for a,b in ((i-1,j),(i+1,j),(i,j-1),(i,j+1)):
+            if 0<=a<n and 0<=b<m and g[a][b]=='.' and (a,b) not in seen:
+                seen.add((a,b))
+                q.append((a,b,d+1))
+    return -1
+assert path(["..","#."])==2 and path(["#"])==-1 and path(["."])==0
+
+@subsequence | Return the length of the longest strictly increasing subsequence of readings in O(n log n).
+from bisect import bisect_left
+def rise(a):
+    ends=[]
+    for x in a:
+        i=bisect_left(ends,x)
+        if i==len(ends):
+            ends.append(x)
+        else:
+            ends[i]=x
+    return len(ends)
+assert rise([5,1,1,3,2,4])==3 and rise([])==0
+
+@packing | Each (weight,score) item may be used at most once. Weights and capacity are nonnegative integers. Return the maximum score within capacity using O(capacity) space.
+def pack(items,capacity):
+    dp=[0]*(capacity+1)
+    for w,s in items:
+        for k in range(capacity,w-1,-1):
+            dp[k]=max(dp[k],dp[k-w]+s)
+    return dp[-1]
+assert pack([(2,5),(3,6),(0,2)],4)==8 and pack([(2,1)],1)==0
+
+@runs | Return the maximum sum of a nonempty contiguous portion of a nonempty signed list, using constant extra storage.
+def surge(a):
+    it=iter(a)
+    best=end=next(it)
+    for x in it:
+        end=max(x,end+x)
+        best=max(best,end)
+    return best
+assert surge([-5,-1,-9])==-1 and surge([1,-1,8,2,-4])==10
+
+@meetings | Given (start,end) reservations of positive length, return the maximum count that one hall can accommodate. An end can equal the next start.
+def hall(bookings):
+    count=0
+    free=None
+    for s,e in sorted(bookings,key=lambda p:p[1]):
+        if free is None or s>=free:
+            count+=1
+            free=e
+    return count
+assert hall([(-3,-1),(-1,4),(2,3),(3,4)])==3 and hall([])==0
+
+@colors | For each width-k window of a list of integer tags return the count of distinct tags. Assume k is positive.
+def colors(a,k):
+    freq={}
+    result=[]
+    for i,x in enumerate(a):
+        freq[x]=freq.get(x,0)+1
+        if i>=k:
+            y=a[i-k]
+            freq[y]-=1
+            if freq[y]==0:
+                del freq[y]
+        if i+1>=k:
+            result.append(len(freq))
+    return result
+assert colors([2,2,1,3,3],2)==[1,2,2,1] and colors([],2)==[]
+
+@shifts | For positive loads in a fixed order find the smallest maximum shift load achievable by splitting them into at most k contiguous shifts. Inputs are nonempty and k is positive.
+def shifts(loads,k):
+    lo,hi=max(loads),sum(loads)
+    while lo<hi:
+        m=(lo+hi)//2
+        used=1
+        current=0
+        for x in loads:
+            if current+x>m:
+                current=0
+                used+=1
+            current+=x
+        if used<=k:
+            hi=m
+        else:
+            lo=m+1
+    return lo
+assert shifts([3,1,5,2],2)==7 and shifts([5,3],6)==5
+
+@cache | Count misses in an initially empty least recently used page cache of capacity k, including zero capacity. Pages are integers.
+from collections import OrderedDict
+def misses(pages,k):
+    cache=OrderedDict()
+    n=0
+    for p in pages:
+        if p not in cache:
+            n+=1
+        cache[p]=True
+        cache.move_to_end(p)
+        if len(cache)>k:
+            cache.popitem(last=False)
+    return n
+assert misses([1,2,1,3,2],2)==4 and misses([2,2],0)==2
+
+@steps | Given a list of allowed distinct positive stride lengths, count ordered stride sequences covering exactly d meters modulo 1000000007. Include the empty sequence for d=0.
+def routes(d,strides):
+    dp=[1]+[0]*d
+    for i in range(1,d+1):
+        dp[i]=sum(dp[i-s] for s in strides if s<=i)%1000000007
+    return dp[d]
+assert routes(4,[1,2])==5 and routes(0,[])==1
+
+@power | Return the last k decimal digits of base raised to a nonnegative exponent, as a zero-padded string. k is positive. Use modular arithmetic.
+def suffix(base,exponent,k):
+    return str(pow(base,exponent,10**k)).zfill(k)
+assert suffix(10,1000000,3)=="000" and suffix(4,0,2)=="01"
+
+@streams | Merge sorted iterables of event times and return the first k distinct timestamps without loading the full streams. k is nonnegative.
+from heapq import merge
+def earliest(streams,k):
+    if not k:
+        return []
+    out=[]
+    for x in merge(*streams):
+        if not out or x!=out[-1]:
+            out.append(x)
+            if len(out)==k:
+                break
+    return out
+assert earliest([[1,1,4],[1,2,3]],3)==[1,2,3] and earliest([],0)==[]
+
+@components | Count connected components including isolated nodes of an undirected graph on vertices zero to n-1. Avoid recursion.
+def clusters(n,edges):
+    adj=[[] for _ in range(n)]
+    for a,b in edges:
+        adj[a].append(b)
+        adj[b].append(a)
+    seen=set()
+    count=0
+    for i in range(n):
+        if i in seen:
+            continue
+        count+=1
+        seen.add(i)
+        stack=[i]
+        while stack:
+            for y in adj[stack.pop()]:
+                if y not in seen:
+                    seen.add(y)
+                    stack.append(y)
+    return count
+assert clusters(5,[(0,1),(1,2),(2,0),(4,4)])==3 and clusters(0,[])==0
+
+@weighted | Each (start,end,value) rental uses one camera over a half-open interval of positive duration. Find the maximum total value achievable with one camera. Use O(n log n).
+from bisect import bisect_right
+def rentals(jobs):
+    ends=[]
+    dp=[0]
+    for s,e,v in sorted(jobs,key=lambda j:j[1]):
+        i=bisect_right(ends,s)
+        dp.append(max(dp[-1],dp[i]+v))
+        ends.append(e)
+    return dp[-1]
+assert rentals([(0,2,8),(1,4,9),(2,4,7)])==15 and rentals([(2,4,-1)])==0
+
+@distances | Given adjacency lists of (neighbor,positive delay) pairs for directed links, return shortest delays from root, using None for unreachable vertices.
+from heapq import heappush, heappop
+def delays(adj,root):
+    dist=[None]*len(adj)
+    dist[root]=0
+    heap=[(0,root)]
+    while heap:
+        d,u=heappop(heap)
+        if dist[u]!=d:
+            continue
+        for v,w in adj[u]:
+            if dist[v] is None or d+w<dist[v]:
+                dist[v]=d+w
+                heappush(heap,(d+w,v))
+    return dist
+assert delays([[(1,9),(2,2)],[],[(1,1)],[]],0)==[0,3,2,None]
+
+@bipartite | Can the vertices of an undirected graph given by symmetric adjacency lists be split into two groups with every edge crossing groups? Handle disconnected graphs.
+def split(adj):
+    color={}
+    for s in range(len(adj)):
+        if s in color:
+            continue
+        color[s]=0
+        todo=[s]
+        while todo:
+            u=todo.pop()
+            for v in adj[u]:
+                if v not in color:
+                    color[v]=1-color[u]
+                    todo.append(v)
+                elif color[v]==color[u]:
+                    return False
+    return True
+assert split([[],[2],[1]]) and not split([[1,2],[0,2],[0,1]])
+
+@windowmax | Return the maximum reading for every consecutive window of width k, in linear time. Assume k is positive.
+from collections import deque
+def peaks(a,k):
+    q=deque()
+    out=[]
+    for i,x in enumerate(a):
+        while q and q[0]<=i-k:
+            q.popleft()
+        while q and a[q[-1]]<=x:
+            q.pop()
+        q.append(i)
+        if i>=k-1:
+            out.append(a[q[0]])
+    return out
+assert peaks([2,1,5,4,3],2)==[2,5,5,4] and peaks([],1)==[]
+
+@primes | Return the count of primes up to n for n between zero and a million using a sieve.
+from math import isqrt
+def prime_count(n):
+    p=[True]*(n+1)
+    for i in range(2,isqrt(n)+1):
+        if p[i]:
+            for j in range(i*i,n+1,i):
+                p[j]=False
+    return sum(p[2:])
+assert prime_count(0)==0 and prime_count(49)==15
+
+@cycle | Given a nonempty successor array where each node has one outgoing edge, return the node reached after k jumps from s. k can be 10**18.
+def jump(nxt,s,k):
+    seen={}
+    path=[]
+    while s not in seen:
+        seen[s]=len(path)
+        path.append(s)
+        s=nxt[s]
+    first=seen[s]
+    if k<len(path):
+        return path[k]
+    return path[first+(k-first)%(len(path)-first)]
+assert jump([1,2,3,2],0,10**18)==2 and jump([1,1],0,0)==0
+
+@edits | Find the minimum number of single character insertions, deletions, or replacements converting string a to b. Use one previous row.
+def edits(a,b):
+    row=list(range(len(b)+1))
+    for i,x in enumerate(a,1):
+        nxt=[i]
+        for j,y in enumerate(b,1):
+            nxt.append(min(row[j]+1,nxt[-1]+1,row[j-1]+(x!=y)))
+        row=nxt
+    return row[-1]
+assert edits("tap","trap")==1 and edits("","kite")==4 and edits("bat","bar")==1
+
+@bundles | Given up to 28 positive weights and a capacity, return the maximum subset sum within capacity. Use two half-size enumerations.
+from bisect import bisect_right
+def bundle(a,cap):
+    def sums(part):
+        s=[0]
+        for v in part:
+            s += [x+v for x in s if x+v<=cap]
+        return s
+    m=len(a)//2
+    b=sorted(sums(a[m:]))
+    return max(x+b[bisect_right(b,cap-x)-1] for x in sums(a[:m]))
+assert bundle([4,3,5],8)==8 and bundle([],0)==0
+
+@loopfree | Given prerequisite edges (parent,child) on n numbered vertices, return the lexicographically smallest valid processing order or None on a cycle.
+from heapq import heapify,heappush,heappop
+def plan(n,edges):
+    adj=[[] for _ in range(n)]
+    degree=[0]*n
+    for u,v in edges:
+        adj[u].append(v)
+        degree[v]+=1
+    q=[i for i,x in enumerate(degree) if not x]
+    heapify(q)
+    ans=[]
+    while q:
+        u=heappop(q)
+        ans.append(u)
+        for v in adj[u]:
+            degree[v]-=1
+            if not degree[v]:
+                heappush(q,v)
+    return ans if len(ans)==n else None
+assert plan(4,[(1,0)])==[1,0,2,3] and plan(2,[(0,1),(1,0)]) is None
+
+@circular | Find the maximum sum of a nonempty contiguous section of a nonempty circular list of signed profits, using each entry at most once.
+def circular(a):
+    hi=lo=best=worst=a[0]
+    for x in a[1:]:
+        hi=max(x,hi+x)
+        lo=min(x,lo+x)
+        best=max(best,hi)
+        worst=min(worst,lo)
+    return best if best<0 else max(best,sum(a)-worst)
+assert circular([5,-4,5])==10 and circular([-7,-1])==-1
+
+@bitset | Given nonnegative chip values, can a subset add up to exactly target (a nonnegative integer)? Use one integer as a reachability bitset bounded by target.
+def possible(chips,target):
+    mask=(1<<(target+1))-1
+    bits=1
+    for v in chips:
+        if v<=target:
+            bits=(bits|(bits<<v))&mask
+    return bool(bits>>target)
+assert possible([5,8,3],11) and not possible([4],8) and possible([],0)
+
+@fractions | Given m positive denominators d, return the minimum positive integer k for which the sum of ceil(d/k) is at most budget. Return -1 when impossible. The list is nonempty.
+def divisor(ds,budget):
+    if len(ds)>budget:
+        return -1
+    lo,hi=1,max(ds)
+    while lo<hi:
+        k=(lo+hi)//2
+        if sum((d+k-1)//k for d in ds)<=budget:
+            hi=k
+        else:
+            lo=k+1
+    return lo
+assert divisor([3,5,9],6)==3 and divisor([1,2],1)==-1
+
+@fenwick | Count pairs i<j with a[i]>a[j] in O(n log n) with duplicates and negative values.
+def inversions(a):
+    ranks={x:i+1 for i,x in enumerate(sorted(set(a)))}
+    bit=[0]*(len(ranks)+1)
+    ans=0
+    for x in reversed(a):
+        i=ranks[x]-1
+        while i:
+            ans+=bit[i]
+            i-=i&-i
+        i=ranks[x]
+        while i<len(bit):
+            bit[i]+=1
+            i+=i&-i
+    return ans
+assert inversions([2,-1,2,0])==3 and inversions([1,1])==0
+
+@kruskal | Given n>=1 sites and links (a,b,cost) with nonnegative integer costs, find the cheapest way to connect all sites. Return total cost or -1 if disconnected.
+def connect(n,links):
+    parent=list(range(n))
+    size=[1]*n
+    def find(i):
+        while i!=parent[i]:
+            parent[i]=parent[parent[i]]
+            i=parent[i]
+        return i
+    total=0
+    for u,v,w in sorted(links,key=lambda e:e[2]):
+        a,b=find(u),find(v)
+        if a==b:
+            continue
+        if size[a]<size[b]:
+            a,b=b,a
+        parent[b]=a
+        size[a]+=size[b]
+        total+=w
+    return total if size[find(0)]==n else -1
+assert connect(3,[(0,1,4),(1,2,3),(0,2,2)])==5 and connect(2,[])==-1
+
+@matching | Given an n by n matrix of worker assignment costs for n<=16, minimize total cost of a bijection from workers to jobs.
+def assign(cost):
+    n=len(cost)
+    dp=[0]+[float('inf')]*((1<<n)-1)
+    for mask in range(1<<n):
+        i=mask.bit_count()
+        for j in range(n):
+            bit=1<<j
+            if not mask&bit:
+                dp[mask|bit]=min(dp[mask|bit],dp[mask]+cost[i][j])
+    return dp[-1]
+assert assign([[7,2],[3,8]])==5 and assign([])==0
+
+@rectangle | Return the largest rectangular area under a histogram of unit width nonnegative bar heights in linear time.
+def area(h):
+    stack=[]
+    best=0
+    for i,x in enumerate(h+[0]):
+        start=i
+        while stack and stack[-1][1]>=x:
+            start,v=stack.pop()
+            best=max(best,v*(i-start))
+        stack.append((start,x))
+    return best
+assert area([2,1,5,6,2,3])==10 and area([2,2,2])==6 and area([])==0
+
+@paths | For each node of a nonempty undirected tree given by adjacency lists, return its rooted subtree size when rooted at node 0. Avoid recursion.
+def sizes(adj):
+    parent=[-1]*len(adj)
+    order=[0]
+    for u in order:
+        for v in adj[u]:
+            if v!=parent[u]:
+                parent[v]=u
+                order.append(v)
+    count=[1]*len(adj)
+    for v in order[:0:-1]:
+        count[parent[v]]+=count[v]
+    return count
+assert sizes([[1,2],[0,3],[0],[1]])==[4,2,1,1] and sizes([[]])==[1]
+
+@zeros | Given a directed adjacency list of (neighbor, cost) with edge costs zero or one, find shortest cost from s to t or -1. Use a deque.
+from collections import deque
+def toll(g,s,t):
+    d=[float('inf')]*len(g)
+    d[s]=0
+    q=deque([s])
+    while q:
+        u=q.popleft()
+        for v,w in g[u]:
+            if d[v]>d[u]+w:
+                d[v]=d[u]+w
+                if w:
+                    q.append(v)
+                else:
+                    q.appendleft(v)
+    return -1 if d[t]==float('inf') else d[t]
+assert toll([[(1,1),(2,0)],[],[(1,0)]],0,1)==0 and toll([[],[]],1,0)==-1
+
+@modular | For integer a and positive m, return the smallest nonnegative solution to a*x congruent to b modulo m, or None if none exists. m need not be prime.
+from math import gcd
+def congruence(a,b,m):
+    g=gcd(a,m)
+    if b%g:
+        return None
+    a,b,m=a//g,b//g,m//g
+    return (b*pow(a,-1,m))%m
+assert congruence(6,9,15)==4 and congruence(6,1,15) is None and congruence(0,0,8)==0
+
+@stringborder | For every nonempty prefix of a string, return the length of its longest proper prefix which is also a suffix. Use linear time.
+def borders(s):
+    pi=[0]*len(s)
+    for i in range(1,len(s)):
+        j=pi[i-1]
+        while j and s[i]!=s[j]:
+            j=pi[j-1]
+        if s[i]==s[j]:
+            j+=1
+        pi[i]=j
+    return pi
+assert borders("ababab")==[0,0,1,2,3,4] and borders("")==[]
+
+@network | Find the smallest number of whole rounds to process tasks with unit duration, unlimited workers and given directed dependencies in adjacency list form. Return -1 on cycles.
+from collections import deque
+def rounds(g):
+    deg=[0]*len(g)
+    for row in g:
+        for v in row:
+            deg[v]+=1
+    q=deque(i for i,x in enumerate(deg) if not x)
+    seen=t=0
+    while q:
+        t+=1
+        for _ in range(len(q)):
+            seen+=1
+            for v in g[q.popleft()]:
+                deg[v]-=1
+                if deg[v]==0:
+                    q.append(v)
+    return t if seen==len(g) else -1
+assert rounds([[1,2],[3],[3],[]])==3 and rounds([[0]])==-1
+
+@prefixxor | In a list of nonnegative integers count contiguous nonempty slices whose bitwise xor is k. Expected linear time.
+def checksums(a,k):
+    freq={0:1}
+    cur=ans=0
+    for v in a:
+        cur^=v
+        ans+=freq.get(cur^k,0)
+        freq[cur]=freq.get(cur,0)+1
+    return ans
+assert checksums([1,2,3],3)==2 and checksums([0,0],0)==3
+
+@combinations | Count ways to form a target amount using unlimited copies of each distinct positive coin value. Order does not matter. Target is nonnegative.
+def combinations(coins,target):
+    dp=[1]+[0]*target
+    for c in coins:
+        for s in range(c,target+1):
+            dp[s]+=dp[s-c]
+    return dp[target]
+assert combinations([1,2,5],5)==4 and combinations([],0)==1
+
+@shapes | Given matrix dimensions d where matrix i has shape d[i] by d[i+1], return minimum scalar multiplications using optimal parenthesization. There are at least two dimensions.
+def chain(d):
+    n=len(d)-1
+    dp=[[0]*n for _ in range(n)]
+    for width in range(2,n+1):
+        for i in range(n-width+1):
+            j=i+width-1
+            dp[i][j]=min(dp[i][k]+dp[k+1][j]+d[i]*d[k+1]*d[j+1] for k in range(i,j))
+    return dp[0][-1]
+assert chain([10,20,30,5])==4000 and chain([3,2])==0
+
+@validation_median | For a nonempty list of integer elevations return the minimum sum of absolute changes needed to equalize all elevations to a single integer.
+def flatten(a):
+    target=sorted(a)[len(a)//2]
+    return sum(abs(x-target) for x in a)
+assert flatten([-3,2,3,4])==8 and flatten([7])==0
+
+@validation_break | Count decompositions of a string into an ordered sequence of words from a supplied set of nonempty words. Return one for the empty string.
+def decompositions(s,words):
+    dp=[1]+[0]*len(s)
+    for i in range(1,len(s)+1):
+        dp[i]=sum(dp[i-len(w)] for w in words if i>=len(w) and s.startswith(w,i-len(w)))
+    return dp[-1]
+assert decompositions("aaaa",{"a","aa"})==5 and decompositions("",set())==1
+
+@validation_distance | Given an undirected tree as adjacency lists, return its diameter in edges. Handle a single vertex.
+def diameter(g):
+    def far(s):
+        todo=[(s,-1,0)]
+        best=(0,s)
+        while todo:
+            u,p,d=todo.pop()
+            best=max(best,(d,u))
+            todo.extend((v,u,d+1) for v in g[u] if v!=p)
+        return best
+    return far(far(0)[1])[0]
+assert diameter([[1],[0,2,3],[1],[1]])==2 and diameter([[]])==0
+
+@validation_calendar | Return the earliest nonnegative time all machines sound together, if each machine sounds at positive multiples of its period. The first sound is after zero. The list is nonempty.
+from math import lcm
+def chime(periods):
+    return lcm(*periods)
+assert chime([3,4,6])==12 and chime([5])==5

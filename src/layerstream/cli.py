@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 from .config import (
-     VALID_BACKENDS,
+    VALID_BACKENDS,
     VALID_CACHE_DTYPES,
     VALID_EVAL_ENGINES,
     VALID_OBJECTIVES,
@@ -18,7 +19,7 @@ from .config import (
     EvalConfig,
     RunConfig,
 )
-from .evaluator import build_engine_launch_commands, run_external_engine_evaluation
+from .evaluator import HTTP_ENGINES, build_engine_launch_commands, run_external_engine_evaluation
 from .hardware import detect_hardware, plan_training_fit
 from .quant_cache import discover_caches, purge_cache_dir
 from .server import serve_studio
@@ -52,7 +53,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         _print_json({"hardware": hw.to_dict(), "plan": plan.to_dict()})
         return 0
 
-    verdict = "FITS IN MEMORY" if plan.fits_in_memory else "EXCEEDS TARGET MEMORY"
+    verdict = "ESTIMATED FIT" if plan.fits_in_memory else "EXCEEDS TARGET MEMORY"
     if plan.two_tier_streaming and plan.fits_in_memory:
         verdict += " (TWO-TIER SUFFIX STREAMING)"
     print(f"=== LayerStream Hardware & Fit Plan [{verdict}] ===")
@@ -115,6 +116,8 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
             prog_margin_w=args.prog_margin_w,
             pass_tokens=args.pass_tokens,
             per_doc_ce=args.per_doc_ce,
+            cache_only=args.cache_only,
+            require_cache=args.require_cache,
             warmstart_from=args.warmstart_from,
             steps=args.steps,
             batch_size=args.batch_size,
@@ -123,6 +126,9 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
             max_seq_len=args.max_seq_len,
             ce_chunk_tokens=args.ce_chunk_tokens,
             save_every_steps=args.save_every,
+            early_stopping_patience=args.early_stopping_patience,
+            phone_gradient=args.phone_gradient,
+            phone_target=args.phone_target,
             tracker=args.tracker,
             cache=CacheConfig(
                 cache_dir=args.cache_dir,
@@ -135,16 +141,65 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
                 engine=args.eval_engine,
                 eval_every_steps=args.eval_every,
                 server_url=args.eval_url,
+                server_model=args.eval_model,
                 lm_eval_tasks=[t.strip() for t in args.eval_tasks.split(",") if t.strip()] if args.eval_tasks else [],
                 custom_command=args.eval_cmd,
                 compare_generations=bool(args.gen_compare and not args.no_gen_compare),
             ),
         )
+    if args.stq_resident_gb is not None:
+        cfg.stq_resident_gb = args.stq_resident_gb
+    if args.loop_eval_depths is not None:
+        cfg.eval.loop_eval_depths = args.loop_eval_depths
+    if args.min_train_passes is not None:
+        cfg.min_train_passes = args.min_train_passes
+    if args.max_train_passes is not None:
+        cfg.max_train_passes = args.max_train_passes
+    if args.t2_prob is not None:
+        cfg.t2_prob = args.t2_prob
+    if args.generate_bank:
+        if args.no_gen_compare:
+            raise ValueError("Choose either --generate-bank or --no-gen-compare")
+        cfg.eval.generate_bank = cfg.eval.compare_generations = True
+        cfg.eval.max_new_tokens = args.answer_tokens or 16
+    elif args.answer_tokens:
+        raise ValueError("--answer-tokens requires --generate-bank")
+    # Keep YAML/JSON values unless the user supplied explicit native overrides.
+    for key in ("native_workspace", "native_model", "native_target", "native_rows", "native_timeout"):
+        override = getattr(args, key, None)
+        if override is not None:
+            setattr(cfg, key, override)
+    if args.native_workspace is not None:
+        cfg.native_verify = True
+        if args.backend != "auto":
+            cfg.backend = args.backend
+    if args.native_trust_results:
+        cfg.native_verify = False
+    if cfg.native_workspace is not None:
+        if args.phone_gradient:
+            raise ValueError("Choose either native sharing or browser tiles")
+        cfg.validate()
+        # Keep the same coordinator when a detached or resumed process changes cwd.
+        cfg.native_workspace = str(Path(cfg.native_workspace).expanduser().resolve())
+    elif any(getattr(args, key, None) is not None for key in (
+        "native_model", "native_target", "native_rows", "native_timeout"
+    )) or args.native_trust_results:
+        raise ValueError("Supply --native-workspace to opt in before setting native sharing options")
+    for key in ("deepseek_group_size", "deepseek_expert_cache_gb", "deepseek_skip_prompt_experts"):
+        if getattr(args, key, None) is not None:
+            setattr(cfg, key, getattr(args, key))
     return cfg
 
 
 def cmd_train(args: argparse.Namespace) -> int:
     cfg = _build_run_config_from_args(args)
+    ring = None
+    if args.deepseek_rows is not None:
+        from .deepseek_ring import Ring
+
+        if args.detach or args.resume:
+            raise ValueError("Run all MLX ranks together in the foreground without --resume")
+        ring = Ring(cfg, args.deepseek_rows)
     if args.detach:
         sup = JobSupervisor(".")
         info = sup.launch_run(cfg, resume=args.resume)
@@ -152,6 +207,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         return 0
 
     trainer = LayerStreamTrainer(cfg)
+    trainer.deepseek_ring = ring
     summary = trainer.run(resume=args.resume)
     _print_json(
         {
@@ -213,6 +269,27 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_verify(args: argparse.Namespace) -> int:
+    from .verify import verify_adapter
+
+    _print_json(verify_adapter(Path(args.run_dir).expanduser().resolve()))
+    return 0
+
+
+def _eval_count(value: str) -> int:
+    if value.lower() == "all":
+        return -1
+    if not value.isdecimal() or int(value) > 10000:
+        raise argparse.ArgumentTypeError("Choose all or a count from 0 to 10000")
+    return int(value)
+
+
+def _eval_tokens(value: str) -> int:
+    if not value.isdecimal() or not 1 <= int(value) <= 128:
+        raise argparse.ArgumentTypeError("Choose a token limit from 1 to 128")
+    return int(value)
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).expanduser().resolve()
     cfg = RunConfig.load(run_dir / "run_config.json")
@@ -220,6 +297,96 @@ def cmd_eval(args: argparse.Namespace) -> int:
         cfg.eval.engine = args.engine
     if args.server_url:
         cfg.eval.server_url = args.server_url
+    if args.server_model:
+        cfg.eval.server_model = args.server_model
+    if args.prompts:
+        cfg.eval.prompt_file = args.prompts
+    if (
+        args.server_url or args.server_model or args.prompts
+    ) and cfg.eval.engine not in HTTP_ENGINES:
+        raise ValueError(
+            "Select an HTTP runner with --engine before setting server or prompt options"
+        )
+    if args.direct or args.replica_url or args.answer_tokens is not None or args.request_timeout is not None:
+        if args.fresh or cfg.eval.engine not in HTTP_ENGINES:
+            raise ValueError("Replica and server options require an HTTP engine without --fresh")
+        if args.replica_url and (not args.server_url or not args.prompts):
+            raise ValueError("For replicas pass explicit --server-url and --prompts")
+        if args.answer_tokens is not None:
+            if not 1 <= args.answer_tokens <= 65536:
+                raise ValueError("Choose 1–65536 tokens per external answer")
+            cfg.eval.max_new_tokens = args.answer_tokens
+    if args.fresh:
+        if args.model_dir and cfg.quant_mode != "stq_175":
+            raise ValueError("--model-dir only applies to native DeepSeek rescoring")
+        if args.prompts or args.server_model or args.server_url:
+            raise ValueError(
+                "Use --dataset with --fresh. Server and prompt-file options require an HTTP runner."
+            )
+        import time
+
+        from .studio_eval import main as evaluate_job
+        from .trainer import _atomic_write_json
+
+        if cfg.eval.engine != "builtin":
+            raise ValueError("--fresh uses --engine builtin")
+        generate = args.generate if args.generate is not None else (-1 if args.answers_only else 0)
+        if args.answers_only and not generate:
+            raise ValueError("--answers-only requires generation. Omit --generate or set a positive count.")
+        if args.tokens is not None and not generate:
+            raise ValueError("--tokens requires --generate all or a positive count")
+        if args.limit is not None and not 1 <= args.limit <= 10000:
+            raise ValueError("--limit must be from 1 to 10000")
+        request = dict(
+            engine="builtin",
+            model_dir=args.model_dir,
+            checkpoints=["final"],
+            limit=args.limit if args.limit is not None else 32,
+            dataset=args.dataset,
+            generate=generate,
+            answers_only=args.answers_only,
+            tokens=args.tokens or 16,
+        )
+        job = run_dir / "evaluations" / str(time.time_ns())
+        job.mkdir(parents=True)
+        if generate:
+            print(
+                "Generating greedy answers. Uncached prompts can require repeated reads of "
+                "the frozen layers. See progress in Studio or " + str(job / "status.json"),
+                file=sys.stderr,
+            )
+        _atomic_write_json(
+            job / "status.json",
+            dict(id=job.name, request=request, created=time.time(), state="initializing"),
+        )
+        last = 0.0
+
+        def progress(record):
+            nonlocal last
+            now = time.monotonic()
+            if now - last < 1 and record["state"] == "running":
+                return
+            last = now
+            phase = record.get("phase", "working") if record["state"] == "running" else record["state"]
+            count = f" {record.get('done', 0)}/{record['total']}" if record.get("total") else ""
+            stats = record.get("generation") or {}
+            cache = (
+                f" · {stats.get('prefix_passes', 0)} frozen passes"
+                f" · {stats.get('answer_hits', 0)} answers reused"
+                if stats else ""
+            )
+            print(f"{phase}{count}{cache}", file=sys.stderr, flush=True)
+
+        if sys.stderr.isatty():
+            evaluate_job(job, on_progress=progress)
+        else:
+            evaluate_job(job)
+        _print_json(json.loads((job / "report.json").read_text()))
+        return 0
+    if args.answers_only or any(
+        v is not None for v in (args.dataset, args.limit, args.model_dir, args.generate, args.tokens)
+    ):
+        raise ValueError("Dataset, row limit, model directory and generation options require --fresh")
     if args.tasks:
         cfg.eval.lm_eval_tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     if args.custom_cmd:
@@ -243,9 +410,41 @@ def cmd_eval(args: argparse.Namespace) -> int:
         _print_json(rep)
         return 0
 
-    res = run_external_engine_evaluation(cfg, exports, run_dir)
-    _print_json(res)
-    return 0
+    import time
+
+    from .trainer import _atomic_write_json
+
+    job = run_dir / "evaluations" / str(time.time_ns())
+    job.mkdir(parents=True)
+    status = dict(
+        id=job.name,
+        request=dict(engine=cfg.eval.engine),
+        created=time.time(),
+        state="running",
+        pid=os.getpid(),
+    )
+    _atomic_write_json(job / "status.json", status)
+    try:
+        def answered(item, done, total):
+            status.update(phase="Generating answers", done=done, total=total)
+            _atomic_write_json(job / "status.json", status)
+            print(f"Generated {done}/{total} · question {item['index'] + 1}",file=sys.stderr,flush=True)
+
+        res = run_external_engine_evaluation(
+            cfg, exports, job, replicas=args.replica_url,
+            timeout=args.request_timeout if args.request_timeout is not None else 120,
+            on_answer=answered, direct=args.direct,
+        )
+        _atomic_write_json(job / "report.json", dict(external=res))
+        ok = res.get("status") in ("ok", "completed", "success")
+        status.update(state="completed" if ok else "failed")
+        _print_json(res)
+        return 0 if ok else 1
+    except Exception as exc:
+        status.update(state="failed", error=str(exc))
+        raise
+    finally:
+        _atomic_write_json(job / "status.json", status)
 
 
 def cmd_cache(args: argparse.Namespace) -> int:
@@ -274,6 +473,21 @@ def build_parser() -> argparse.ArgumentParser:
         description="Train models larger than device memory via space-efficient frozen-prefix pre-caching (Apple Silicon MLX + Linux CUDA).",
     )
     sub = p.add_subparsers(dest="command", required=True)
+
+    from .native_service import add_commands as add_native
+    add_native(sub)
+    from .gguf_export import add_commands as add_gguf
+    add_gguf(sub)
+    from .relay import add_commands
+    add_commands(sub)
+    from . import feedback
+    feedback.add_commands(sub)
+    from . import livecodebench
+    livecodebench.add_commands(sub)
+
+    verify = sub.add_parser("verify", help="Reload an exported MLX LoRA adapter and compare validation loss")
+    verify.add_argument("run_dir")
+    verify.set_defaults(func=cmd_verify)
 
     # plan
     sp_plan = sub.add_parser("plan", help="Auto-plan boundary layer K, RCO/STQ quantization, memory fit, and disk cache size")
@@ -312,12 +526,28 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--freeze-readout-layers", type=int, default=0)
     sp_train.add_argument("--train-full-suffix", action="store_true")
     sp_train.add_argument("--loop-core-span", default=None)
+    sp_train.add_argument("--min-train-passes", type=int, help="Minimum depth before long-row caps. Set equal to maximum for fixed depth")
+    sp_train.add_argument("--max-train-passes", type=int, help="Maximum recurrent depth for looped SFT")
+    sp_train.add_argument("--t2-prob", type=float, help="Share of two-pass steps, with the rest uniform over deeper passes")
+    sp_train.add_argument("--loop-eval-depths", nargs="+", type=int, help="Pass counts to score on each loop validation")
+    sp_train.add_argument("--stq-resident-gb", type=float, help="GiB of decoded frozen Qwen4 STQ suffix weights to keep in memory")
     sp_train.add_argument("--freeze-lora-steps", type=int, default=0, help="Phase-A frozen LoRA steps while gates open")
     sp_train.add_argument("--no-delta-rms-match", action="store_true", help="Disable RMS-matched workspace entry delta")
     sp_train.add_argument("--anchor-dropout", type=float, default=0.0, help="50%% partial-span forced state carry probability")
     sp_train.add_argument("--prog-margin-w", type=float, default=0.0, help="Sequence-Mean Dual Progressive Margin weight")
     sp_train.add_argument("--pass-tokens", type=int, default=24576, help="Token-budget micro-batch cap (0 = disabled)")
     sp_train.add_argument("--per-doc-ce", choices=("mean", "sqrt"), default="mean")
+    sp_train.add_argument("--cache-only", action="store_true", help="Produce the frozen prefix cache and stop")
+    sp_train.add_argument("--require-cache", action="store_true", help="Verify all cache records, refuse misses")
+    sp_train.add_argument("--early-stopping-patience", type=int, default=0, help="Stop after N validations without improvement, 0 disables")
+    sp_train.add_argument("--phone-gradient", action="store_true", help="Share private LoRA gradient tiles with paired browsers")
+    sp_train.add_argument("--native-workspace", help="Opt in to sharing tensors through this LAN broker workspace")
+    sp_train.add_argument("--native-model", help="Paired model alias")
+    sp_train.add_argument("--native-target", help="Torch projection path or suffix, MLX head only")
+    sp_train.add_argument("--native-rows", type=int, help="Rows per native job (default 128)")
+    sp_train.add_argument("--native-timeout", type=float, help="Seconds per native microbatch (default 300)")
+    sp_train.add_argument("--native-trust-results", action="store_true", help="Skip independent local gradient verification")
+    sp_train.add_argument("--phone-target", default="", help="Restrict browser tiles to a projection suffix, e.g. q_proj")
     sp_train.add_argument("--warmstart-from", default=None, help="Donor checkpoint path with loud copied/skipped audit")
     sp_train.add_argument("--steps", type=int, default=100)
     sp_train.add_argument("--batch-size", type=int, default=1)
@@ -327,11 +557,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--ce-chunk-tokens", type=int, default=256)
     sp_train.add_argument("--save-every", type=int, default=25)
     sp_train.add_argument("--tracker", default="jsonl", choices=("jsonl", "trackio", "wandb"))
+    sp_train.add_argument("--deepseek-group-size", type=int, choices=range(1, 9), help="Share expert reads across DeepSeek rows during prefix caching and gradient accumulation")
+    sp_train.add_argument("--deepseek-expert-cache-gb", type=int, choices=range(9), help="Enable experimental DeepSeek prefetch and keep up to 0–8 GB of decoded suffix experts in memory (0 for prefetch alone)")
+    sp_train.add_argument("--deepseek-skip-prompt-experts", action="store_true", default=None, help="Experimental DeepSeek final-layer optimization for short answers. Retain full attention and skip routed experts at unsupervised positions")
+    sp_train.add_argument("--deepseek-rows", help="Per-rank row counts for MLX ring training, e.g. 2,1 with --grad-accum 3")
     sp_train.add_argument("--cache-dir", default=None)
     sp_train.add_argument("--cache-dtype", choices=VALID_CACHE_DTYPES, default="fp8")
     sp_train.add_argument("--stem-ram-gb", type=float, default=None)
     sp_train.add_argument("--disk-quota-gb", type=float, default=256.0)
     sp_train.add_argument("--purge-prefix-shards", action="store_true")
+    sp_train.add_argument("--eval-model",help="Model ID on the evaluation server")
     sp_train.add_argument("--eval-engine", choices=VALID_EVAL_ENGINES, default="builtin")
     sp_train.add_argument("--eval-every", type=int, default=25)
     sp_train.add_argument("--eval-url", default=None)
@@ -339,6 +574,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--eval-cmd", default=None)
     sp_train.add_argument("--gen-compare", action="store_true", help="Opt into layer-streamed sample generations after training")
     sp_train.add_argument("--no-gen-compare", action="store_true")
+    sp_train.add_argument("--generate-bank", action="store_true",
+                          help="Generate direct answers to all selected validation questions after Qwen4 MLX SFT")
+    sp_train.add_argument("--answer-tokens", type=_eval_tokens, help="Per-answer limit for --generate-bank (default 16)")
     sp_train.add_argument("--resume", action="store_true")
     sp_train.add_argument("--detach", action="store_true", help="Run in background supervised worker")
     sp_train.set_defaults(func=cmd_train)
@@ -371,6 +609,31 @@ def build_parser() -> argparse.ArgumentParser:
     sp_eval.add_argument("run_dir")
     sp_eval.add_argument("--engine", choices=VALID_EVAL_ENGINES, default=None)
     sp_eval.add_argument("--server-url", default=None)
+    sp_eval.add_argument("--prompts",help="Local JSONL generation bank with prompt and optional answer")
+    sp_eval.add_argument("--replica-url",action="append",default=[],help="Additional URL serving the same model and adapter. Repeat for multiple replicas")
+    sp_eval.add_argument("--answer-tokens",type=int, help="Maximum output tokens for an HTTP runner")
+    sp_eval.add_argument("--request-timeout",type=int,help="Seconds allowed for an HTTP completion")
+    sp_eval.add_argument("--direct",action="store_true",help="Ask a compatible HTTP runner to disable thinking")
+    sp_eval.add_argument("--server-model", help="Exact served model name or alias")
+    sp_eval.add_argument("--model-dir", help="Relocated identical DeepSeek pack for --fresh")
+    sp_eval.add_argument("--fresh", action="store_true", help="Score base and final adapter again in a new evaluation job")
+    sp_eval.add_argument("--dataset", help="Independent holdout for --fresh (default: saved validation split)")
+    sp_eval.add_argument("--limit", type=int, help="Rows for --fresh (default: 32)")
+    sp_eval.add_argument(
+        "--generate", type=_eval_count, metavar="N|all",
+        help="With --fresh, generate greedy answers for the first N or all selected rows "
+        "(0–10000, default 0). --limit still applies. Uncached generation can be slow.",
+    )
+    sp_eval.add_argument(
+        "--tokens", type=_eval_tokens, metavar="N",
+        help="Maximum new tokens per generated answer (1–128, default 16)",
+    )
+    sp_eval.add_argument(
+        "--answers-only", action="store_true",
+        help="With --fresh, skip statistical scoring and generate answers for all selected "
+        "questions unless --generate N is given (Qwen4 MLX). Closes a trailing empty "
+        "<think> block for direct answers. Use --generate alone to retain the original prompt.",
+    )
     sp_eval.add_argument("--tasks", default=None)
     sp_eval.add_argument("--custom-cmd", default=None)
     sp_eval.set_defaults(func=cmd_eval)
@@ -382,6 +645,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cache.set_defaults(func=cmd_cache)
 
     # ui
+    from .nodes import serve_node
+    node = sub.add_parser("node", help="Join a trusted shared LayerStream workspace as a training worker")
+    node.add_argument("--workspace", required=True)
+    node.add_argument("--name", required=True)
+    node.add_argument("--keep-warm", type=int, default=0, metavar="SECONDS", help="Keep compatible Qwen4 MLX suffix resident between cached trials")
+    node.add_argument("--replica", nargs=2, metavar=("SHARED_PATH","LOCAL_PATH"), help="Use a verified local replica of this shared cache")
+    node.set_defaults(func=serve_node)
+
     sp_ui = sub.add_parser("ui", help="Launch LayerStream Observatory local web dashboard")
     sp_ui.add_argument("--host", default="127.0.0.1")
     sp_ui.add_argument("--port", type=int, default=8765)
