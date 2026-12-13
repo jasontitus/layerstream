@@ -8,9 +8,9 @@ in f32, rounded to f16, times 4096 in f32, rounded to f16):
 - spec1 / std1 (tabled hash-mask): v = hss((cw * mult) & mask), (mult, mask) = the table row of the bank's rate;
 - pair1: ring slots 2j and 2j+1 both decode from the codeword of slot 2j+1: p = cw * mult, w[2j] = hss(p & mask0),
   w[2j+1] = hss(rotl32(p, rot) & mask1).
-The decode is a 65536 (hash-mask) or 2x65536 (pair1) fp16 LUT indexed by the raw codeword (the window mask is folded
-into the LUT) plus a per-weight ring-window extraction in a Metal kernel (one thread per weight); off Apple GPUs the
-same extraction runs as array ops (decode_ops) or, with STQ_DECODE=cuda, as a CUDA kernel (decode_backend()).
+Metal decodes four weights per thread from a shared tile with inline codebook arithmetic.
+The CUDA and array implementations use a lookup table indexed by the raw codeword.
+The optional fused Metal matmul uses half inputs with float accumulation.
 
 The tables are copied from dsv41/stq.py (our own code); no sushi source is copied.
 """
@@ -307,7 +307,7 @@ _DECODE_SRC = r"""
     uint t_col = tg_id - t_row * TN;
 
     threadgroup ushort s_pack[128];
-    uint tile_base = (t_row * TN_FULL + (TN_OFF + t_col)) * N;
+    size_t tile_base = (size_t(t_row) * TN_FULL + (TN_OFF + t_col)) * N;
     for (uint k = tid; k < N; k += 64u) {
         s_pack[k] = (ushort)packed[tile_base + k];
     }
@@ -320,7 +320,7 @@ _DECODE_SRC = r"""
     half v2 = stq_decode_elem(s_pack, r, c0 + 2u, N, WIN_MASK, MULT, ROT, MASK0, MASK1, PAIR);
     half v3 = stq_decode_elem(s_pack, r, c0 + 3u, N, WIN_MASK, MULT, ROT, MASK0, MASK1, PAIR);
 
-    uint out_idx = (t_row * 16u + r) * (TN * 16u) + (t_col * 16u + c0);
+    size_t out_idx = (size_t(t_row) * 16u + r) * (TN * 16u) + (t_col * 16u + c0);
     device T_OUT* dst = out + out_idx;
     if (sizeof(T_OUT) == 2) {
         *((device half4*)dst) = half4(v0, v1, v2, v3);
@@ -372,12 +372,12 @@ _STQ_MM_SRC = r"""
 
     for (uint t_red = 0u; t_red < T_RED_TILES; ++t_red) {
         if (tid < N_RATE) {
-            uint idx0 = TRANSPOSE ? ((t_out0 * TN + t_red) * N_RATE + tid)
-                                  : ((t_red * TN + t_out0) * N_RATE + tid);
+            size_t idx0 = TRANSPOSE ? ((size_t(t_out0) * TN + t_red) * N_RATE + tid)
+                                  : ((size_t(t_red) * TN + t_out0) * N_RATE + tid);
             s_pack[0][tid] = (ushort)packed[idx0];
             if (has_t1) {
-                uint idx1 = TRANSPOSE ? (((t_out0 + 1u) * TN + t_red) * N_RATE + tid)
-                                      : ((t_red * TN + (t_out0 + 1u)) * N_RATE + tid);
+                size_t idx1 = TRANSPOSE ? (((size_t(t_out0) + 1u) * TN + t_red) * N_RATE + tid)
+                                      : ((size_t(t_red) * TN + (t_out0 + 1u)) * N_RATE + tid);
                 s_pack[1][tid] = (ushort)packed[idx1];
             }
         }
@@ -387,8 +387,8 @@ _STQ_MM_SRC = r"""
         uint xc = (tid & 3u) << 2;   // 0, 4, 8, 12
         uint gm = m0 + xr;
         if (gm < M) {
-            const device half* xp = X + gm * IN_COLS + x_col_base + xc;
-            half4 xv = *((const device half4*)xp);
+            const device half* xp = X + size_t(gm) * IN_COLS + x_col_base + xc;
+            half4 xv = half4(xp[0], xp[1], xp[2], xp[3]);
             s_X[xr][xc + 0u] = xv.x;
             s_X[xr][xc + 1u] = xv.y;
             s_X[xr][xc + 2u] = xv.z;
@@ -464,24 +464,16 @@ _STQ_MM_SRC = r"""
     uint orow = tid >> 2;          // 0..31
     uint ocol = (tid & 3u) << 3;   // 0, 8, 16, 24
     uint gm = m0 + orow;
-    if (gm < M) {
-        device float* yp = Y + gm * OUT_COLS + col0 + ocol;
-        if (col0 + ocol + 7u < OUT_COLS) {
-            *((device float4*)(yp + 0u)) = float4(
-                s_out[orow][ocol + 0u], s_out[orow][ocol + 1u],
-                s_out[orow][ocol + 2u], s_out[orow][ocol + 3u]
-            );
-            *((device float4*)(yp + 4u)) = float4(
-                s_out[orow][ocol + 4u], s_out[orow][ocol + 5u],
-                s_out[orow][ocol + 6u], s_out[orow][ocol + 7u]
-            );
-        } else {
-            for (uint j = 0u; j < 8u; ++j) {
-                if (col0 + ocol + j < OUT_COLS) {
-                    yp[j] = s_out[orow][ocol + j];
-                }
-            }
-        }
+    if (gm < M && col0 + ocol < OUT_COLS) {
+        device float* yp = Y + size_t(gm) * OUT_COLS + col0 + ocol;
+        *((device float4*)(yp + 0u)) = float4(
+            s_out[orow][ocol + 0u], s_out[orow][ocol + 1u],
+            s_out[orow][ocol + 2u], s_out[orow][ocol + 3u]
+        );
+        *((device float4*)(yp + 4u)) = float4(
+            s_out[orow][ocol + 4u], s_out[orow][ocol + 5u],
+            s_out[orow][ocol + 6u], s_out[orow][ocol + 7u]
+        );
     }
 """
 _KERNEL = None
@@ -637,7 +629,9 @@ def decode(
     check_rate(n)
     tn = tn_full - tn_off if tn_count is None else tn_count
     if tn_off < 0 or tn <= 0 or tn_off + tn > tn_full:
-        raise ValueError(f"Invalid STQ tile slice tn_off={tn_off}, tn_count={tn} for tn_full={tn_full}")
+        raise ValueError(
+            f"Invalid STQ tile slice tn_off={tn_off}, tn_count={tn} for tn_full={tn_full}"
+        )
     backend = decode_backend()
     if backend == "ops":
         src = packed if (tn_off == 0 and tn == tn_full) else packed[:, tn_off : tn_off + tn, :]
@@ -678,8 +672,12 @@ def stq_mm(x: mx.array, packed: mx.array, dec: StqDecode, *, transpose: bool = F
     orig_shape = x.shape
     in_cols = orig_shape[-1]
     expected_in = (tn * 16) if transpose else (tk * 16)
+    if not tk or not tn:
+        raise ValueError("STQ matmul requires nonempty tile dimensions")
     if in_cols != expected_in:
-        raise ValueError(f"STQ matmul input dim {in_cols} != expected {expected_in} (transpose={transpose})")
+        raise ValueError(
+            f"STQ matmul input dim {in_cols} != expected {expected_in} (transpose={transpose})"
+        )
     if decode_backend() != "metal":
         w = decode(packed, dec, out_dtype=mx.float32)
         return x.astype(mx.float32) @ (w.T if transpose else w)

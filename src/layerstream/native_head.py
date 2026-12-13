@@ -29,7 +29,9 @@ def weight_tiles(head, mx):
         for i in range(0, head.output_dims, 4096):
             tn_off = i // 16
             tn_cnt = min(4096, head.output_dims - i) // 16
-            m = decode(head.trellis, head.decoder, tn_off=tn_off, tn_count=tn_cnt, out_dtype=mx.float32)
+            m = decode(
+                head.trellis, head.decoder, tn_off=tn_off, tn_count=tn_cnt, out_dtype=mx.float32
+            )
             transposed = hadamard128(hadamard128(m).T)
             yield transposed * head.suh[None, :] * head.svh[i : i + 4096, None]
     elif type(head) is nn.QuantizedLinear and "bias" not in head:
