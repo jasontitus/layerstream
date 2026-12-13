@@ -27,8 +27,9 @@ def weight_tiles(head, mx):
     if isinstance(head, STQLinear) and not head.routed:
         # H128 is symmetric. For x S_u H M H S_v store S_v H M.T H S_u.
         for i in range(0, head.output_dims, 4096):
-            tile = head.trellis[:, i // 16 : (i + 4096) // 16]
-            m = decode(tile, head.decoder).astype(mx.float32)
+            tn_off = i // 16
+            tn_cnt = min(4096, head.output_dims - i) // 16
+            m = decode(head.trellis, head.decoder, tn_off=tn_off, tn_count=tn_cnt, out_dtype=mx.float32)
             transposed = hadamard128(hadamard128(m).T)
             yield transposed * head.suh[None, :] * head.svh[i : i + 4096, None]
     elif type(head) is nn.QuantizedLinear and "bias" not in head:

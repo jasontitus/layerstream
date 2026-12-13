@@ -5,11 +5,17 @@ the trellis and scales persist across steps. An optional bounded cache
 keeps frozen matrices in the same FP32 compute format used by the VJP.
 """
 
+import os
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .decode import StqDecode, decode, hadamard128
+from .decode import StqDecode, decode, hadamard128, stq_mm
+
+
+def _stq_fused_enabled() -> bool:
+    return os.environ.get("LAYERSTREAM_STQ_FUSED", "").strip().lower() in ("1", "true", "yes", "on")
 
 
 class STQLinear(nn.Module):
@@ -41,14 +47,17 @@ class STQLinear(nn.Module):
 
     def cache_frozen_matrix(self):
         if self.routed:
-            matrix = decode(self.trellis.flatten(0, 1), self.decoder)
-            weights = matrix.reshape(-1, self.input_dims, self.output_dims).astype(mx.float32)
+            matrix = decode(self.trellis.flatten(0, 1), self.decoder, out_dtype=mx.float32)
+            weights = matrix.reshape(-1, self.input_dims, self.output_dims)
             mx.eval(weights)
         else:
             weights = []
             for start in range(0, self.output_dims, 8192):
-                tile = self.trellis[:, start // 16 : (start + 8192) // 16]
-                weights.append(decode(tile, self.decoder).astype(mx.float32))
+                tn_off = start // 16
+                tn_cnt = min(8192, self.output_dims - start) // 16
+                weights.append(
+                    decode(self.trellis, self.decoder, tn_off=tn_off, tn_count=tn_cnt, out_dtype=mx.float32)
+                )
                 mx.eval(weights[-1])
         object.__setattr__(self, "_resident", (self.trellis, weights))
 
@@ -59,31 +68,48 @@ class STQLinear(nn.Module):
         h = hadamard128(x.astype(mx.float32) * left)
         pinned = self._resident
         weights = pinned[1] if pinned is not None and pinned[0] is self.trellis else None
+        fused = _stq_fused_enabled()
         if self.routed:
             if weights is None:
                 routes = np.asarray(ids)
                 active, inverse = np.unique(routes, return_inverse=True)
                 pack = self.trellis[mx.array(active)].flatten(0, 1)
-                m = decode(pack, self.decoder).reshape(-1, self.input_dims, self.output_dims)
+                w_dtype = mx.float16 if fused else mx.float32
+                m = decode(pack, self.decoder, out_dtype=w_dtype).reshape(-1, self.input_dims, self.output_dims)
                 local = mx.array(inverse.reshape(routes.shape).astype(np.int32))
             else:
-                m = weights
+                m = weights.astype(mx.float16) if fused else weights
                 local = ids.astype(mx.int32)
             if transpose:
                 m = m.swapaxes(-1, -2)
-            y = mx.gather_mm(h, m.astype(mx.float32), rhs_indices=local)
+            if fused:
+                y = mx.gather_mm(h.astype(mx.float16), m, rhs_indices=local).astype(mx.float32)
+            else:
+                y = mx.gather_mm(h, m, rhs_indices=local)
         else:
-            # Tile the vocabulary axis. Tile boundaries coincide with H128 blocks.
-            parts = []
-            for start in range(0, self.output_dims, 8192):
-                if weights is None:
-                    tile = self.trellis[:, start // 16 : (start + 8192) // 16]
-                    m = decode(tile, self.decoder).astype(mx.float32)
-                else:
-                    m = weights[start // 8192]
-                parts.append(h[..., start : start + 8192] @ m.T if transpose else h @ m)
+            if weights is None and fused:
+                y = stq_mm(h, self.trellis, self.decoder, transpose=transpose)
+            else:
+                # Tile the vocabulary axis. Tile boundaries coincide with H128 blocks.
+                parts = []
+                h_in = h.astype(mx.float16) if fused else h
+                for start in range(0, self.output_dims, 8192):
+                    if weights is None:
+                        tn_off = start // 16
+                        tn_cnt = min(8192, self.output_dims - start) // 16
+                        m = decode(
+                            self.trellis,
+                            self.decoder,
+                            tn_off=tn_off,
+                            tn_count=tn_cnt,
+                            out_dtype=mx.float32,
+                        )
+                    else:
+                        m = weights[start // 8192].astype(mx.float16) if fused else weights[start // 8192]
+                    part = h_in[..., start : start + 8192] @ m.T if transpose else h_in @ m
+                    parts.append(part.astype(mx.float32) if fused else part)
 
-            y = sum(parts) if transpose else mx.concatenate(parts, axis=-1)
+                y = sum(parts) if transpose else mx.concatenate(parts, axis=-1)
         return (hadamard128(y) * right).astype(x.dtype)
 
     def __call__(self, x, indices=None, *, sorted_indices=False):
