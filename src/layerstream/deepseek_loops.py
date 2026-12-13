@@ -2,9 +2,11 @@
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from .backends.deepseek_stq import _view
@@ -109,7 +111,48 @@ def cache_rows(args, dataset, view, log, tokenizer):
     ]
 
 
+@contextmanager
+def _block_decoder(block, mode):
+    """Override only the decoder used by the isolated trainer's layer blocks."""
+    if mode == "trainer":
+        yield
+        return
+    if mode not in ("metal", "metal-f32"):
+        raise ValueError("LAYERSTREAM_DEEPSEEK_DECODE must be trainer, metal or metal-f32")
+    import mlx.core as mx
+
+    from .models.stq.decode import decode
+
+    original = block.stq
+    if not mx.metal.is_available() or original.decode_backend() != "metal":
+        raise RuntimeError("DeepSeek Metal decode needs an active Metal backend")
+
+    class BlockSTQ:
+        # Preserve the trainer's reader, including its pair-major unpacking.
+        def __getattr__(self, name):
+            return getattr(original, name)
+
+        def decode(self, packed, decoder):
+            wide = mode == "metal-f32" and decoder.is_pair
+            return decode(packed, decoder, out_dtype=mx.float32 if wide else mx.float16)
+
+    block.stq = BlockSTQ()
+    try:
+        yield
+    finally:
+        block.stq = original
+
+
 def fit(args, log):
+    from exl3_mlx import block
+
+    mode = os.environ.get("LAYERSTREAM_DEEPSEEK_DECODE", "trainer")
+    with _block_decoder(block, mode):
+        log("decoder", mode=mode)
+        return _fit(args, log, mode)
+
+
+def _fit(args, log, mode):
     import mlx.core as mx
     from exl3_mlx import block, loop, loop_sft
     from exl3_mlx.precision import require_tier_a
@@ -163,7 +206,12 @@ def fit(args, log):
         balanced=getattr(args, "balance", False),
     )
     mx.clear_cache()
-    block.set_fast(prefetch=4, lazy_decode=True, expert_cache_gb=args.resident_gb)
+    block.set_fast(
+        prefetch=4,
+        lazy_decode=True,
+        expert_cache_gb=args.resident_gb,
+        expert_f32=mode == "metal-f32",
+    )
     spec = loop.LoopSpec(
         24,
         36,
@@ -235,7 +283,15 @@ def fit(args, log):
             log("paused", step=i)
             raise SystemExit(75)
         used = [r["id"] for group, _ in trainer.plan(i) for r in group]
+        segments = dict(getattr(block, "PROF", {}))
+        counters = dict(getattr(block, "STATS", {}))
         metrics = trainer.train_step()
+        metrics["block_seconds"] = {
+            k: v - segments.get(k, 0) for k, v in getattr(block, "PROF", {}).items()
+        }
+        metrics["block_counters"] = {
+            k: v - counters.get(k, 0) for k, v in getattr(block, "STATS", {}).items()
+        }
         log("update", step=i + 1, rows=used, metrics=metrics, peak_gib=mx.get_peak_memory() / 2**30)
         if interval and (i + 1) % interval == 0:
             ckpt = trainer.save()

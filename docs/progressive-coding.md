@@ -77,3 +77,28 @@ Use `--candidate NEW_STUDY` with the probe to compare two trained T=6 checkpoint
 
 
 Pass `--loaded` to the speculation probe to keep the DSpark weights resident in both processes and change only `enable_mtp` on each request. The default compares a load without DSpark to a load with DSpark. Those two load configurations can use different numerical kernels. Compare the channel digests and first divergent positions before attributing an answer change to speculation. Use `--start 1` to repeat just the second prompt.
+
+### Profiling the DeepSeek trainer on Apple silicon
+
+DeepSeek recurrence uses the external trainer's layer blocks. The Qwen STQ projection switch alone has no effect on these blocks. Set `LAYERSTREAM_DEEPSEEK_DECODE` on the isolated study process to select a decoder.
+
+| Setting | Behavior |
+|---|---|
+| `trainer` (default) | The installed trainer keeps its normal decoder. |
+| `metal` | LayerStream decodes the packed weights to FP16 and preserves the trainer's FP32 compute. |
+| `metal-f32` | The Metal decoder widens each reconstructed FP16 expert value directly to FP32. This avoids a conversion dispatch. The same byte budget now holds fewer decoded experts. |
+
+The opt-in modes temporarily override the layer block's decoder in its worker process. They preserve pack parsing, tile reordering, forward and backward math and adapter format. Run one study per process. The separate `LAYERSTREAM_STQ_FUSED=1` flag enables approximate half-input matmul on uncached dense LayerStream projections. Leave it unset for exact comparisons.
+
+On an idle Apple GPU, use the same environment as the training script, with `mlx-stq-trainer/src` on `PYTHONPATH`. The following probe reads 32 real layer-24 experts spanning four rates. It uses deterministic synthetic activations, routes and incoming gradients. Five forward/reverse rounds compare elapsed wall time after warmup, checking output, input gradient and routing gradient digests on every pass. Decoded expert caching is off to isolate misses. With Metal X-Ray installed, profile a single pass for each mode separately.
+
+```sh
+view=runs/contest-1017/fit-6/view
+.venv/bin/python scripts/probe-deepseek-metal.py "$view"
+for mode in trainer metal metal-f32; do
+  metal-xray dispatch-profile --per-op --chip local --json-out "runs/$mode.json" -- \
+    "$PWD/.venv/bin/python" scripts/probe-deepseek-metal.py "$view" --single "$mode"
+done
+```
+
+For an existing study, request a pause with `touch "$study/PAUSE"`. Wait for the worker to report `paused` and exit. Keep the saved state and move the marker aside. Resume with `LAYERSTREAM_DEEPSEEK_DECODE=metal-f32 caffeinate -s .venv/bin/python -u scripts/progress-1017.py "$study"`. Confirm the decoder, cache reuse and resumed step in `fit-6/events.jsonl`. The study keeps the same data and optimizer schedule. Each update now records the trainer's block segment durations and counters. Read wait is part of routed compute time, and background reads overlap GPU work. Avoid adding those times together or interpreting lazy decode submission time as kernel time.

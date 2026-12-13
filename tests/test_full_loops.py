@@ -231,3 +231,47 @@ def test_workbench_routes_fit_to_eval_and_reuses_saved_export(tmp_path, monkeypa
     assert commands[2][commands[2].index("--adapter") + 1] == export
     assert commands[2][commands[2].index("--depth") + 1] == "3"
     assert commands[2][commands[2].index("--omega") + 1] == "0.3"
+
+
+def test_deepseek_decoder_is_scoped_and_rejects_unknown_mode():
+    from types import SimpleNamespace
+
+    from layerstream.deepseek_loops import _block_decoder
+
+    block = SimpleNamespace(stq=object())
+    original = block.stq
+    with _block_decoder(block, "trainer"):
+        assert block.stq is original
+    with pytest.raises(ValueError, match="LAYERSTREAM_DEEPSEEK_DECODE"):
+        with _block_decoder(block, "unknown"):
+            pytest.fail("unsupported mode")
+    assert block.stq is original
+
+
+@pytest.mark.parametrize("mode", ["metal", "metal-f32"])
+def test_deepseek_decoder_keeps_reader_and_exact_weights_on_resume(mode):
+    from types import SimpleNamespace
+
+    mx = pytest.importorskip("mlx.core")
+    if not mx.metal.is_available():
+        pytest.skip("requires Apple GPU")
+    from layerstream.deepseek_loops import _block_decoder
+    from layerstream.models.stq.decode import StqDecode, decode_ops
+
+    reader = object()
+    original = SimpleNamespace(decode_backend=lambda: "metal", reader=reader)
+    block = SimpleNamespace(stq=original)
+    with pytest.raises(SystemExit):
+        with _block_decoder(block, mode):
+            assert block.stq.reader is reader
+            for dec, rate in [
+                (StqDecode("pair1", 16, "pair1-w16-v1"), 26),
+                (StqDecode("spec1", 15, "spec1-w15"), 64),
+            ]:
+                x = mx.arange(15 * rate).reshape(3, 5, rate).astype(mx.int16)
+                actual = block.stq.decode(x, dec)
+                wide = dec.is_pair and mode == "metal-f32"
+                assert actual.dtype == (mx.float32 if wide else mx.float16)
+                assert mx.array_equal(actual, decode_ops(x, dec).astype(actual.dtype)).item()
+            raise SystemExit(75)
+    assert block.stq is original
