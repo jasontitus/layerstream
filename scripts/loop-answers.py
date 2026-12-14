@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from layerstream.livecodebench import load
-from layerstream.loop_panel import HARD, grade_public, render
+from layerstream.loop_panel import HARD, grade_public, prompt_ids, verify_prompt_usage
 from layerstream.progression import finish_cause
 
 
@@ -102,13 +102,14 @@ def run(args):
                 q = bank[qid]
                 payload = dict(
                     model=model,
-                    prompt=render(args.family, q),
+                    prompt=prompt_ids(args.model, args.family, q),
                     max_tokens=512,
                     temperature=0.0,
                     stop=["```"],
                 )
                 tick = time.monotonic()
                 response = request(port, "/v1/completions", payload)
+                verify_prompt_usage(response, payload["prompt"])
                 elapsed = time.monotonic() - tick
                 if args.depth > 1:
                     span = "12..27" if args.family == "qwen" else "24..35"
@@ -121,7 +122,10 @@ def run(args):
                     depth=args.depth,
                     family=args.family,
                     omega=args.omega,
-                    prompt_sha256=hashlib.sha256(payload["prompt"].encode()).hexdigest(),
+                    prompt_sha256=hashlib.sha256(
+                        json.dumps(payload["prompt"]).encode()
+                    ).hexdigest(),
+                    prompt_tokens=len(payload["prompt"]),
                     text=choice["text"],
                     finish_reason=choice["finish_reason"],
                     finish_cause=finish_cause(choice),

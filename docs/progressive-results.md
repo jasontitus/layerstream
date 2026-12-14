@@ -1,5 +1,35 @@
 # Progressive DeepSeek coding results
 
+## Round two · 14 December 2026
+
+**Both models solved the same four of eight development problems.** T=6 gained zero passes and lost zero passes against stock on the public examples. The eight holdout questions stayed closed. A tie on eight selected tasks gives little information about the general difference between the models.
+
+| Hard LiveCodeBench Lite v6 development set | Stock | T=6 with LoopCD |
+|---|---:|---:|
+| Passed the public tests | 4 | 4 |
+| Finished but failed public tests | 0 | 1 |
+| Reached the completion limit | 4 | 2 |
+| Repetitive final answer cut short | 0 | 1 |
+| Reached the reasoning cap, including some passes | 5 | 5 |
+| Generated tokens | 215,399 | 203,308 |
+| Generation time | 5 h 32 min | 10 h 28 min |
+
+Both arms ran the same 1.75 bpw pack, Sushi revision `81f6adee`, serial greedy decoding, 46 GiB budget, 36,864 context and 32,768 completion tokens including up to 28,672 reasoning tokens. T=6 used all six passes and previous-pass LoopCD with weight 0.30. The runner, data and budgets changed between rounds. The change in stock's score illustrates why comparing the two training recipes across rounds would be misleading.
+
+The continuation made 15 updates at T=6 with nine contest solutions and six original method exercises. All five recurrent transitions received updates. Training including validation took 2 h 25 min of active time, with a peak of 30.6 GiB reported by MLX. T=6 loss on four separate validation tasks fell from 0.5169 to 0.5123. This did not produce a new development pass. Generating and grading the answers took 16 h, about 87% of combined active time.
+
+On the eighth tuned answer, Sushi stopped a repetitive tail inside an open Python block. The original grader saw a normal stop and reported a public-test failure. The table above uses the corrected classification and retains the original pass count. On the fifth answer, Sushi detected repetitive reasoning, closed the thinking channel, and the program still reached the completion limit.
+
+### Checking the cost of a repeat
+
+We replayed the saved responses through the [development screen](progressive-coding.md#screen-a-change-before-a-long-comparison) and regraded them in Docker. The eight stock answers passed the reuse checks. After all four stock misses also failed at T=6, even four more T=6 passes would only tie stock. The screen correctly skipped those four remaining generations. Reusing the stock answers would save 5 h 32 min and skipping the remaining T=6 generations would save another 3 h 55 min. At the recorded rates, a new checkpoint with this same pattern of failures would still need about 6 h 33 min for those four full-length answers. These are estimates from a replay. The replay itself generated no new tokens.
+
+### Short diagnostic excluded
+
+The first code-only retry of the fifth problem used a rendered chat prompt as plain text at Sushi's raw completions endpoint. On this build the server treats template markers in raw text as user input. Stock received 872 prompt tokens instead of the 853 produced by the training encoder. We excluded this retry. The full comparisons above used the chat endpoint and were unaffected.
+
+Both short-test scripts now pass token IDs and check the returned prompt count. On the three loop diagnostics and eight development items, all 11 DeepSeek input sequences matched the training encoder exactly. We also checked Qwen's control tokens on those prompts. The corrected path still needs a new generation check. The new cache lives under `quick-check/token-ids/`, separate from the excluded run.
+
 ## Round one · 13 December 2026
 
 **The trained T=6 adapter did not beat stock.** On eight hard LiveCodeBench Lite v6 development questions, both passed four, stock alone passed one and neither passed three. The only discordant pair favored stock. The paired two-sided exact sign test gives p = 1.0. This small public-test comparison cannot establish a general accuracy gap. The eight independent holdout questions remain unused. No private results enter training.

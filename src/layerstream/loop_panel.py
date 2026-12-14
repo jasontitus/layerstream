@@ -18,6 +18,35 @@ def render(family, question):
     return text + "```python\n"
 
 
+def prompt_ids(model, family, question):
+    """Raw Sushi completion text escapes template markers. Pass the pack's IDs."""
+    from pathlib import Path
+
+    from tokenizers import Tokenizer
+
+    tok = Tokenizer.from_file(str(Path(model) / "tokenizer.json"))
+    task = prompt(question)
+    for token in tok.get_added_tokens_decoder().values():
+        if token.content in task and (
+            token.special or token.content.startswith(("<｜", "<|", "<think>", "</think>"))
+        ):
+            raise ValueError("Chat control in task")
+    encoded = tok.encode(render(family, question), add_special_tokens=False)
+    markers = (
+        ("<|im_start|>", "<think>", "</think>")
+        if family == "qwen"
+        else ("<｜begin▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "</think>")
+    )
+    if any(marker not in encoded.tokens for marker in markers):
+        raise ValueError("Model tokenizer did not preserve chat markers")
+    return encoded.ids
+
+
+def verify_prompt_usage(result, ids):
+    if result["usage"]["prompt_tokens"] != len(ids):
+        raise RuntimeError("Sushi prompt token count differs from the model tokenizer")
+
+
 def public_match(qid, raw, output, expected, method):
     """One of the three problems accepts multiple witnesses."""
     from .livecodebench import matches

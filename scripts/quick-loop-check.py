@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from layerstream.livecodebench import load
-from layerstream.loop_panel import grade_public, render
+from layerstream.loop_panel import grade_public, prompt_ids, verify_prompt_usage
 from layerstream.progression import digest, finish_cause, receipt_digest
 
 api = runpy.run_path(str(Path(__file__).with_name("loop-followup.py")))
@@ -33,6 +33,7 @@ def first_shared_timeout(root, p):
 def submit(port, body):
     started = time.monotonic()
     result = call(port, "/v1/completions", body, timeout=300)
+    verify_prompt_usage(result, body["prompt"])
     choice = result["choices"][0]
     tokens = result["usage"]["completion_tokens"]
     if choice["finish_reason"] not in {"stop", "length"} or not 0 < tokens <= body["max_tokens"]:
@@ -42,6 +43,7 @@ def submit(port, body):
         finish_reason=choice["finish_reason"],
         finish_cause=finish_cause(choice),
         tokens=tokens,
+        prompt_tokens=len(body["prompt"]),
         seconds=time.monotonic() - started,
     )
 
@@ -49,7 +51,7 @@ def submit(port, body):
 def run(root, arms, task=None):
     p = api["source"](root)
     weights = api["checked_weights"](root)
-    out = root / "quick-check"
+    out = root / "quick-check" / "token-ids"
     if task is None:
         key, index = first_shared_timeout(root, p)
         q = next(q for q in load(p["bank"], entire=True) if q["question_id"] == key)
@@ -64,7 +66,7 @@ def run(root, arms, task=None):
         api["no_coda"](root, out / "no-coda")
     body = dict(
         model=Path(p["model"]).name,
-        prompt=render("deepseek", q),
+        prompt=prompt_ids(p["model"], "deepseek", q),
         max_tokens=768,
         temperature=0.0,
         seed=p["seed"],

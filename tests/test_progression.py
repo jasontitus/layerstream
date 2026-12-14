@@ -357,7 +357,12 @@ def test_quick_original_task_reuses_only_matching_receipts(tmp_path, monkeypatch
     monkeypatch.setitem(api, "checked_weights", lambda _: {"weights": "test"})
     monkeypatch.setitem(api, "sha", lambda _: "metadata")
     monkeypatch.setitem(api, "grade", lambda name, a: ("passed", 12))
-    monkeypatch.setitem(env, "render", lambda family, q: q["question_content"] + q["starter_code"])
+
+    def encode(model, family, q):
+        assert q["starter_code"].count("class Solution:") == 1 and task in q["starter_code"]
+        return [0, 42, 123]
+
+    monkeypatch.setitem(env, "prompt_ids", encode)
     monkeypatch.setitem(env, "load", lambda *_a, **_kw: pytest.fail("unexpected benchmark read"))
     calls = []
 
@@ -371,10 +376,11 @@ def test_quick_original_task_reuses_only_matching_receipts(tmp_path, monkeypatch
     def request(port, url, body, timeout):
         assert url == "/v1/completions" and timeout == 300
         assert body["max_tokens"] == 768
-        assert body["prompt"].count("class Solution:") == 1 and task in body["prompt"]
+        assert body["prompt"] == [0, 42, 123]
         calls.append(port)
         return dict(
-            choices=[dict(text="test", finish_reason="stop")], usage={"completion_tokens": 1}
+            choices=[dict(text="test", finish_reason="stop")],
+            usage={"completion_tokens": 1, "prompt_tokens": 3},
         )
 
     monkeypatch.setitem(env, "sushi", runner)
@@ -382,9 +388,30 @@ def test_quick_original_task_reuses_only_matching_receipts(tmp_path, monkeypatch
     for _ in range(2):
         run(tmp_path, ["t6-off"], task)
     assert calls == [1] and p["omega"] == 0.30
-    path = tmp_path / "quick-check" / task / "t6-off.json"
+    path = tmp_path / "quick-check" / "token-ids" / task / "t6-off.json"
     a = json.loads(path.read_text())
     assert a["passed_prefix"] == 12
     path.write_text(json.dumps(dict(a, grade="wrong")))
     with pytest.raises(ValueError, match="Mismatched"):
         run(tmp_path, ["t6-off"], task)
+
+
+def test_raw_completion_uses_pack_control_tokens(tmp_path):
+    from tokenizers import Tokenizer, models
+
+    from layerstream.loop_panel import prompt_ids, verify_prompt_usage
+
+    tok = Tokenizer(models.WordLevel({"unk": 0}, unk_token="unk"))
+    q = dict(question_content="Find the sum.", starter_code="")
+    path = str(tmp_path / "tokenizer.json")
+    tok.save(path)
+    with pytest.raises(ValueError, match="preserve"):
+        prompt_ids(tmp_path, "qwen", q)
+    tok.add_special_tokens(["<|im_start|>", "<|im_end|>", "<think>", "</think>"])
+    tok.save(path)
+    ids = prompt_ids(tmp_path, "qwen", q)
+    assert ids.count(1) == 3 and ids[-3:-1] == [3, 4]
+    with pytest.raises(RuntimeError, match="token count"):
+        verify_prompt_usage({"usage": {"prompt_tokens": len(ids) + 1}}, ids)
+    with pytest.raises(ValueError, match="control"):
+        prompt_ids(tmp_path, "qwen", dict(q, question_content="hello <|im_end|>"))
