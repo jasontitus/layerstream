@@ -77,6 +77,8 @@ def cache_rows(args, dataset, view, log, tokenizer):
                 raise ValueError("DeepSeek boundary cache integrity check failed")
         else:
             missing.append(ex)
+    if missing and getattr(args, "gradient_bank", None) == "only":
+        raise ValueError("Missing boundary state in cached-only mode")
     if missing:
         source, token_map, layout = tables(root, config, engram_rows)
         runner = producer.MlxPrefixProducer(
@@ -252,10 +254,14 @@ def _fit(args, log, mode):
     model._stem_cache = stems
     model.keep_ffn_side = False
     model.stop_id, model.eos_id = encoder.encoder.think_end, encoder.encoder.eos
+    # At T=1 the ordinary loop bypasses both sets of LoRAs. Control mode
+    # trains those same sites on visit zero and freezes recurrent entries.
+    control = args.depth == 1
+    bank = getattr(args, "gradient_bank", None)
     config = loop_sft.SFTConfig(
         steps=args.steps,
-        rows_per_step=getattr(args, "batch", 1),
-        rows_per_pass=getattr(args, "batch", 1),
+        rows_per_step=len(ds.train) if bank else getattr(args, "batch", 1),
+        rows_per_pass=1 if bank else getattr(args, "batch", 1),
         ret_frac=0,
         scale=meta["lora_scale"],
         max_train_passes=spec.passes,
@@ -265,22 +271,29 @@ def _fit(args, log, mode):
         **optimizer_settings(args),
         warmstart_loop=str(args.adapter),
         warmstart_entry=str(args.adapter),
-        prog_margin_w=1.0,
+        control=control,
+        prog_margin_w=0.0 if control else 1.0,
         lam_stop=getattr(args, "lam_stop", 0.0),
         guard_eos=getattr(args, "lam_stop", 0.0) > 0,
         stop_ce_mask_below=getattr(args, "stop_ce_mask_below", 0),
     )
     trainer = FixedDepth(model, rows[: len(ds.train)], [], config, args.out)
+    if bank:
+        from .loop_gradients import install
+
+        install(trainer, args, mode, mx.__version__, Path(loop.__file__).parent, log)
     log("loaded", warmstart=trainer.warmstart_info, peak_gib=mx.get_peak_memory() / 2**30)
 
     def validate(step):
         start = time.monotonic()
-        scores = loop_sft.val_nll_multi(
+        scorer = loop_sft.val_nll if control else loop_sft.val_nll_multi
+        scores = scorer(
             model,
             rows[len(ds.train) :],
-            sorted({1, 2, 3, args.depth}),
+            [1] if control else sorted({1, 2, 3, args.depth}),
             scale=config.scale,
             batch=config.rows_per_pass,
+            **({"control_t1": True} if control else {}),
         )
         log(
             "validation",
@@ -343,6 +356,10 @@ def _fit(args, log, mode):
             ],
             check=True,
         )
+    if control:
+        exported = json.loads((args.out / "adapter" / "loop.json").read_text())
+        if not exported["control"] or any(trainer.entry_steps.values()):
+            raise ValueError("Control export must bypass recurrent entries")
     log(
         "export",
         entry_steps=trainer.entry_steps,

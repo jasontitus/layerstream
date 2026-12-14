@@ -108,3 +108,134 @@ With the 1.75 bpw Flash 1017 pack and Sushi 81f6adee, both short stock generatio
 The fit took 379 seconds including 21 seconds to cache one new row. The frozen first pass and teacher each recorded one miss and one hit. Fresh generation and grading took 78 seconds for the pair. Replaying both unchanged generations and grades took 0.2 seconds inside the evaluator, excluding process startup and checking the parent study. With changed recurrent weights, both completions require fresh decoding.
 
 Holding the loop connections and core at their earlier values and keeping only the newly trained changes on layers 36–37 yielded 1/16 and 3/16. This checks the contribution of part of a jointly trained update. It leaves open whether training just those layers separately would work.
+
+### Does recurrence help?
+
+Use four controls on the same prompts and token budget. Stock bypasses all new weights. Single-pass LoRA applies the same learned core and coda matrices once without recurrent entries. Varying depth on the same weights tests the effect of repeated computation at inference. A separate one-pass training run checks whether a cheaper training recipe can learn the same task.
+
+```sh
+parent=runs/contest-1017
+out=runs/rapid-1017
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --depth 1
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --candidate "$out/learn" --depth 1 --single-pass-lora
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --candidate "$out/learn" --depth 3 --omega 0
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --candidate "$out/learn" --depth 6 --omega 0
+```
+
+For the LoopCD comparison, repeat the depth 3 and 6 commands with `--omega 0.3`. Keep the chosen depth fixed when interpreting this comparison. Run `--stress` on the same arguments to test the cached outputs on larger inputs. The single-pass command creates a separate metadata view with Sushi's control flag enabled. It checks the weight hashes and requires the runner to confirm one active pass, zero extra rings and a control export. The original checkpoint stays unchanged.
+
+For the training comparison, repeat the two-update `loop-fit.py` command above with `--depth 1` and `--out "$out/one-trained/fit-6"`. The folder keeps the six-pass source layout. In control mode the trainer applies LoRA on the first visit, freezes all recurrent entries, disables the inter-pass margin and reuses the layer-20 cache. The original frozen first pass cannot be reused because the control updates that pass. Grade with the following command.
+
+```sh
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --candidate "$out/one-trained" --depth 1 --single-pass-lora
+```
+
+Both training runs start from the same previously loop-trained checkpoint. This isolates the recent two updates within that setup. A full comparison of training strategies would require matched training from an earlier common starting point, multiple seeds and more independent problems.
+
+The one-pass control took 127 seconds for two updates. It also passed both 16-case exercises. Applying the six-pass checkpoint at one, three or six passes passed both exercises too, with the same result at LoopCD 0 and 0.30 for depths three and six. Those exercises establish that the trainer can move the model. They give no reason to prefer recurrence.
+
+### Compare training mixes from the same weights
+
+Use `--transfer` for two original questions on expiring window entries and simultaneous balance, parity and divisibility constraints. Use `--dependencies` for a job graph and a counting problem with exclusions. None of these four tasks appears in the curriculum. `--check-passes` runs 12 more cases on each program that passes the first 16, including two at the input limit. Read the final grade. For example, a quadratic solution can pass all small cases and time out on the larger ones.
+
+The following commands assume the parent, model, output and learned adapter above. Prepare the independent exercises once. Each reference must pass 12 isolated tests. Use a fresh output directory per fit. The single shared cache must stay on a trusted local disk because it contains model states and gradients.
+
+```sh
+.venv/bin/python scripts/rapid-curriculum.py "$parent" "$out"
+screen_mix() {
+  mix=$1
+  depth=$2
+  bank=$3
+  gate=${4:-shortDebts}
+  first_check=${5:-finishTime}
+  second_check=${6:-blankBursts}
+  candidate="$out/$mix-t$depth"
+  LAYERSTREAM_DEEPSEEK_DECODE=metal-f32 gtimeout -k 8 330 .venv/bin/python scripts/loop-fit.py \
+    --family deepseek --depth "$depth" --model "$model" --adapter "$out/learn/fit-6/adapter" \
+    --bank runs/livecodebench-v6/test6.jsonl --cache "$out/curriculum/cache" \
+    --data "$out/curriculum/$mix.jsonl" --validation examples/deepseek-python-val.jsonl \
+    --out "$candidate/fit-6" --steps 1 --lr 0.00065 --gate-mult 3 --seed 1017 \
+    --resident-gb 12 --max-tokens 512 --skip-loss-validation --gradient-bank "$bank" || return 1
+  set --
+  if [ "$depth" = 1 ]; then set -- --single-pass-lora; fi
+  gtimeout -k 5 175 .venv/bin/python scripts/rapid-loop.py "$parent" "$out" \
+    --candidate "$candidate" --depth "$depth" --omega 0 "$@" --panel "$gate" "$first_check" "$second_check" --gate "$gate"
+}
+screen_mix expiry 1 populate
+screen_mix expiry 6 populate
+```
+
+Repeat with `state` at each depth. Once both exercises have been cached at a given depth, run `screen_mix both 1 only` or `screen_mix both 6 only`. Stop a failing recipe early. For any apparent win, compare the same weights with `--depth 1 --single-pass-lora`, check retention and require a fresh problem before expanding training.
+
+The `partner` exercise covers looking up the opposite connector type in a rack. For a targeted screen, use `--question balancedParity` with `--transfer` in place of the panel and gate. The evaluator uses the same answer and grade keys when expanding back to the whole pair.
+
+With `--gradient-bank populate` each training row gets its own deterministic microbatch. The bank stores each gradient before accumulation, clipping and Adam. `only` rejects a missing boundary or gradient. The trainer still averages all rows and runs its normal optimizer and export. Reuse is limited to one update at the same initial weights, depth, supervision and objective. Changing the mix or learning rate is safe within that update. Recompute gradients after weights change. Without this flag the standard multistep trainer is unchanged.
+
+Each of these rows costs about 143 MiB of gradient storage per depth. In the local run, a cached repeat of the single-pass tag update took 3.7 seconds including export, down from 69.2 seconds cold. The entry, core and coda files matched byte for byte. A different mix still requires decoding fresh answers because the loop changes earlier layers.
+
+### Local transfer screen · 14 December 2026
+
+One additional update per arm from the same six-pass learning checkpoint, fixed greedy decoding, LoopCD off, 256 tokens per question. T=1 applies both LoRA groups once. T=6 trains with the inter-pass objective and updates the recurrent connections. The first row isolates the effect of inference depth alone. The other rows compare complete training recipes.
+
+| Training change | Window T=1 | Window T=6 | Parity T=1 | Parity T=6 |
+| --- | ---: | ---: | ---: | ---: |
+| No further updates | 9 | 5 | 3 | 4 |
+| Recent equal tags | 16* | 6 | 3 | 3 |
+| Rover path | 16* | 4 | 3 | 4 |
+| Both exercises | 16* | 4 | 3 | 3 |
+| Opposite connector type | — | — | 3 | 4 |
+| Connector and rover | — | — | 3 | 6 |
+
+Each number counts small cases passed out of 16 for a single generated program. The three starred answers passed only 11 of 12 stress cases. The first was rechecked with `--stress` separately. All three fail the full task. The connector trials targeted parity alone. These are synthetic development probes. The cases within each problem do not measure independent wins.
+
+On the separate dependency pair, T=1 passed 16 small and 12 stress cases for the scheduling graph, so T=6 skipped it. Both depths passed 12/16 subset cases. Both returned one extra choice on all four zero-target cases. An independent reserved-ID update left both at 12/16. No loop-specific solve justified broader training.
+
+Combining the two cached rows took 5.0 seconds at T=1 and 4.4 at T=6 including export. Generating and grading the pair took another 80.3 and 93.0 seconds respectively. The extra checks run only on apparent passes. Timings exclude Python startup and apply only to short direct answers on the local machine.
+
+### Screen multiple variants
+
+Choose one development question that the control failed and the proposed change should fix. Use the same question and ordered regression panel across comparable variants. The first question must pass small and stress cases before the rest run. A failed screen leaves the other questions unmeasured. Run a full ungated comparison on survivors and controls before interpreting a score.
+
+```sh
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --depth 6 --omega 0 \
+  --candidate "$out/learn" --candidate "$out/expiry-t6" --candidate "$out/state-t6" \
+  --candidate "$out/both-t6" --candidate "$out/partner-t6" \
+  --panel balancedParity shortDebts blankBursts finishTime spacedWays \
+  --gate balancedParity --replay-only
+```
+
+Remove `--replay-only` to generate missing answers. Remove `--gate balancedParity` and add `--check-passes` for the full comparison. For active T=1 adapters use `--depth 1 --single-pass-lora` and one-pass candidates. This diagnostic supports the six named synthetic questions. Keep the memorized `debtBands` example separate from generalization scores. Use the dedicated study runner for benchmark questions.
+
+The command tokenizes the panel once and reuses saved answers across single-question, pair and panel runs. It verifies the weights per candidate and opens Sushi only on a cache miss. Sushi runs one request at a time with the same weights. After the gate, one CPU worker grades in Docker while Sushi generates the next answer. Each candidate has a 340-second timeout. The command updates a `sweep-*.json` file after every completed candidate, including elapsed time, grades, cache hits and skipped questions. Rerun the same command to reuse completed work after an interruption.
+
+In the local replay all five candidates failed the first question, leaving 20 questions skipped. The sweep took 16.65 seconds with saved answers and cold grades and 1.12 seconds with both caches warm. These times include startup and exclude any new decoding.
+
+### Choose training examples by skill
+
+Use one ungated T=1 baseline sweep. Pass its printed JSON path to the curriculum planner. A new study needs fresh generation for missing answers. Omit the first command when reusing an existing baseline.
+
+```sh
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --candidate "$out/learn" \
+  --depth 1 --single-pass-lora --omega 0 --check-passes \
+  --panel shortDebts balancedParity spacedWays finishTime blankBursts
+.venv/bin/python scripts/rapid-curriculum.py "$parent" "$out" --baseline "$baseline"
+```
+
+| Skill | Probe | Independent training exercises |
+| --- | --- | --- |
+| Expiring window entries | shortDebts | Tag distance, sensor ranges, circular beams |
+| Composite keys and parity | balancedParity | Connector matching, rover paths, toggling signals |
+| Counting with exclusions | spacedWays | Reserved IDs, paint transitions, tree lighting |
+| Propagating dependencies | finishTime | Functional graph visits, timetable routes, tree lighting |
+| Bit operations and state | blankBursts | Toggling signals, rover paths, connector matching |
+
+The 11 exercises form 28 single and mixed JSONL files, including one cross-skill mix. All 132 reference cases must pass in isolation. The preparation cache keys the exercise, tests and runner. The overlap scan runs on every invocation. Only aggregate grades drive selection. The planner excludes the memorized control, retains stress-tested passes for regression checks and proposes data only for failed tasks. An unfinished response requires a separate budget or formatting diagnosis.
+
+The local `curriculum/plan-*.json` records the baseline digest, source, data hashes and a queue of matched one-update trials. Each round offers one mix per failing skill, preferring cached gradients and then more small cases passed. Completed fits at both depths are omitted. A history match is a hint about local cache contents. The trainer still verifies every gradient. Use `only` for a warm mix, `populate` when introducing a new row. We ran the first local suggestion with the following commands.
+
+```sh
+screen_mix partner-state 1 only balancedParity
+screen_mix partner-state 6 only balancedParity
+```
+
+The cached fits took 3.05 and 3.06 seconds. Generating and grading one answer took another 41 and 56 seconds. Both programs failed and skipped two regression questions each. The next queue prioritized pigment transitions, rolling sensor ranges and toggling signal lines. Inspect the gate before spending time on another update. Re-run the planner after the pair. Keep a separate final assessment for a fixed candidate. A diagnostic gate selected from known failures cannot measure general coding accuracy.

@@ -17,7 +17,13 @@ def main():
     for name in ("model", "adapter", "bank", "data", "validation", "cache", "out"):
         parser.add_argument("--" + name, required=True, type=Path)
     parser.add_argument("--family", choices=["qwen", "deepseek"], required=True)
-    parser.add_argument("--depth", required=True, type=int, choices=range(2, 9))
+    parser.add_argument(
+        "--depth",
+        required=True,
+        type=int,
+        choices=range(1, 9),
+        help="DeepSeek depth 1 trains a single-pass control with the core and coda LoRAs active.",
+    )
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--lr", type=float, default=0.0001)
     parser.add_argument("--gate-mult", type=float, default=5)
@@ -25,14 +31,21 @@ def main():
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--gradient-bank",
+        choices=["populate", "only"],
+        help="DeepSeek screening. Average every training row in one optimizer update. Cache each row gradient or require all hits.",
+    )
+    parser.add_argument(
         "--skip-loss-validation",
         action="store_true",
         help="DeepSeek only. Keep the split checks, skip validation forwards and evaluate generated answers separately.",
     )
     args = parser.parse_args()
+    if args.gradient_bank and (args.family != "deepseek" or args.steps != 1):
+        parser.error("--gradient-bank requires --family deepseek --steps 1")
     if args.skip_loss_validation and args.family != "deepseek":
         parser.error("--skip-loss-validation requires DeepSeek")
-    if args.family == "qwen" and args.depth > 3:
+    if args.family == "qwen" and args.depth not in (2, 3):
         parser.error("The Qwen4 bridge has two trained transitions. Choose two or three passes.")
     if (
         args.steps < 1
