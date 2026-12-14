@@ -63,7 +63,11 @@ def cache_rows(args, dataset, view, log, tokenizer):
         args.cache / hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
     )
     folder.mkdir(exist_ok=True, parents=True)
-    examples = dataset.train + dataset.val
+    examples = (
+        dataset.train
+        if getattr(args, "skip_loss_validation", False)
+        else dataset.train + dataset.val
+    )
     missing = []
     for ex in {item.cache_key: item for item in examples}.values():
         dest = folder / ex.cache_key
@@ -293,7 +297,8 @@ def _fit(args, log, mode):
             ckpt = paths[-1].parent
             trainer.load(ckpt)
             log("resumed", step=trainer.step)
-    if not trainer.step and not getattr(args, "skip_initial", False):
+    validate_loss = not getattr(args, "skip_loss_validation", False)
+    if validate_loss and not trainer.step and not getattr(args, "skip_initial", False):
         validate(0)
     interval = getattr(args, "checkpoint_interval", 0)
     for i in range(trainer.step, args.steps):
@@ -343,7 +348,8 @@ def _fit(args, log, mode):
         entry_steps=trainer.entry_steps,
         sha=sha(args.out / "adapter" / "entry.safetensors"),
     )
-    validate(args.steps)
+    if validate_loss:
+        validate(args.steps)
     log("first_pass", disk_hits=stems.disk_hits, disk_writes=stems.disk_writes, **stems.stats())
 
 

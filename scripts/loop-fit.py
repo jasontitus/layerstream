@@ -24,7 +24,14 @@ def main():
     parser.add_argument("--resident-gb", type=float, default=6)
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--skip-loss-validation",
+        action="store_true",
+        help="DeepSeek only. Keep the split checks, skip validation forwards and evaluate generated answers separately.",
+    )
     args = parser.parse_args()
+    if args.skip_loss_validation and args.family != "deepseek":
+        parser.error("--skip-loss-validation requires DeepSeek")
     if args.family == "qwen" and args.depth > 3:
         parser.error("The Qwen4 bridge has two trained transitions. Choose two or three passes.")
     if (

@@ -61,3 +61,50 @@ Public examples are a fast development signal. The multiple-solution problem acc
 See the [Mac pilot results](loop-lab-results.md) for the per-question results, exact settings and timing breakdown. Under Training settings, the resident weights field sets the weight cache budget. Leave room for activations, optimizer state, the OS and other processes. A zero value disables this optional weight residency. It does not make every part of the model streamable.
 
 For a chained T=3 through T=6 run with a locked reasoning budget and a gated holdout, see the [progressive coding study](progressive-coding.md).
+
+## Two-question T=6 diagnostic
+
+On a completed [DeepSeek contest study](progressive-coding.md), use this check before starting another large panel. The baseline is the existing T=6 checkpoint. The first task, `debtBands`, is deliberately included in training. The second, `blankBursts`, is a separate related exercise. Both ask for a linear-time counting algorithm. Small exhaustive oracles grade 16 inputs per task in isolated Docker processes. Inspect the complexity of a passing answer separately. Neither task contributes to a benchmark score.
+
+Use the loop lab environment above and keep the original runner and pack unchanged. Prepare and baseline first. Stop if the model already solves both.
+
+```sh
+parent=runs/contest-1017
+out=runs/rapid-1017
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --prepare
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out"
+```
+
+For the learning check, run two updates on the verified solution. The higher learning rate is specific to this memorization test. The split and contamination checks still run with `--skip-loss-validation`. The trainer omits the validation forwards and caches only training examples. This example uses GNU timeout installed as gtimeout on macOS.
+
+```sh
+model=$(.venv/bin/python -c 'import json,sys;print(json.load(open(sys.argv[1]))["model"])' "$parent/plan.json")
+LAYERSTREAM_DEEPSEEK_DECODE=metal-f32 gtimeout -k 8 595 .venv/bin/python -u scripts/loop-fit.py \
+  --family deepseek --depth 6 --model "$model" --adapter "$parent/fit-6/adapter" \
+  --bank runs/livecodebench-v6/test6.jsonl --cache "$parent/cache" \
+  --data "$out/train.jsonl" --validation examples/deepseek-python-val.jsonl \
+  --out "$out/learn/fit-6" --steps 2 --lr 0.001 --gate-mult 3 --seed 1017 \
+  --resident-gb 12 --max-tokens 512 --skip-loss-validation
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --candidate "$out/learn"
+```
+
+Every evaluation uses up to 256 generated tokens per question, a single Sushi process for cache misses and a 340-second timeout for the pair. The cache checks the actual token IDs, weights, depth, LoopCD setting and pinned runner settings. Only identical requests can reuse generations. The grading cache is separate, so unchanged submissions can reuse their tests across weight changes. The two questions have fixed input order. All evaluation files stay local under the chosen output directory.
+
+To isolate a component without another training job, keep the original loop connections and take the updated core and coda LoRAs. The output must be a fresh directory.
+
+```sh
+.venv/bin/python scripts/loop-mix.py "$parent" "$out/learn" "$out/lora" --entry 0
+.venv/bin/python scripts/rapid-loop.py "$parent" "$out" --candidate "$out/lora"
+```
+
+The three coefficients `--entry`, `--core` and `--coda` independently scale changes to the parameters. Zero takes the parent file and one takes the trained file. Intermediate values interpolate each parameter, including each LoRA factor separately. Values up to two extrapolate. These are inference experiments with a saved update. They do not simulate a new optimizer run. Use a new output directory for each mixture. Do not publish a checkpoint trained on the diagnostic task as a general coding model.
+
+Use `--stress` with the same checkpoint and decoding options to grade saved submissions on 12 more inputs per task. It refuses a cache miss. Two inputs per task contain 200,000 elements and one count per task exceeds a signed 32-bit integer. No new generation or training occurs.
+
+### Local sanity check · 14 December 2026
+
+With the 1.75 bpw Flash 1017 pack and Sushi 81f6adee, both short stock generations reached the 256-token cap. The existing contest T=6 adapter with LoopCD 0.30 passed 3/16 and 1/16 cases. After two updates on just the first program, both fresh submissions passed 16/16 and another 12/12 each. The first reproduced the synthetic training solution. The second applied the same counting pattern to XOR and a different constraint. This is one example of transfer within the same problem family. It cannot establish a gain on independent benchmark problems or the benefit of six passes over fewer passes.
+
+The fit took 379 seconds including 21 seconds to cache one new row. The frozen first pass and teacher each recorded one miss and one hit. Fresh generation and grading took 78 seconds for the pair. Replaying both unchanged generations and grades took 0.2 seconds inside the evaluator, excluding process startup and checking the parent study. With changed recurrent weights, both completions require fresh decoding.
+
+Holding the loop connections and core at their earlier values and keeping only the newly trained changes on layers 36–37 yielded 1/16 and 3/16. This checks the contribution of part of a jointly trained update. It leaves open whether training just those layers separately would work.
