@@ -21,6 +21,22 @@ layerstream practice --model "$model" --output runs/routing --rank 8 --max-seq-l
 
 This checks the files, trains for 48 updates, reloads the adapter and compares actual answers to six validation questions. Inspect `runs/routing/practice.json` for changed predictions, exact matches, unfinished answers and timings. Use a fresh output directory for each trial.
 
+## Find useful training data
+
+Give [automatic search](docs/automatic-search.md) a pool of prompt and completion pairs plus independent validation questions. It compares learning rates, removes one source at a time and trains the most promising choices for longer. Open the local HTML report to see which generated answers improved, regressed or hit the token limit.
+
+```sh
+layerstream search --model "$model" --data pool.jsonl --val-data dev.jsonl \
+  --output runs/search-01 --scan-layers --rates 0.0001 0.0003 \
+  --screen-steps 48 --steps 192 --confirm-top 2
+```
+
+This compares the whole suffix and each half at two rates, checks which data sources help the leading configuration, then trains the top two configurations longer. Use [custom layers, ranks and projections](docs/automatic-search.md#scan-lora-layers) to narrow the next pass.
+
+Choose questions where stock makes enough mistakes to measure progress. `--min-dev-gain 3` stops after one trial if a three-answer improvement is impossible. The [harder Emotion layer scan](docs/automatic-search.md#layer-search-on-a-harder-development-bank) starts with 26 stock errors for Qwen4 and 28 for Inkling Mini on the same 48 questions.
+
+Add `--plan-only` for the model fit and trial budget. Reserve `--test-data` for a single final check. The [Emotion study](docs/automatic-search.md#emotion-study) records tested recipes and times. The [Banking77 study](docs/banking-study.md) separates formatting gains from routing decisions and compares a small text classifier. The [print-room study](docs/press-study.md) checks whether generated calls apply the correct settings to unseen jobs.
+
 ## Choosing a workflow
 
 - To edit examples, save a question bank and compare runs, see [Observatory and the data editor](docs/observatory.md). Start the local UI with `layerstream ui --port 8765` in the activated environment.

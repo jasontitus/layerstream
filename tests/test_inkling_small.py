@@ -119,6 +119,20 @@ def test_inkling_train_and_reload(tmp_path, mini):
     assert len(events) == (42 if mini else 47)
     backend.setup_suffix(boundary, cfg)
     backend._set_adapters_enabled(False)
+    if mini:
+        retained = {}
+        for row in (example, other):
+            [(index, actual)] = backend.inkling.prefill(
+                [row.input_ids], backend, recurrent_layers=retained
+            )
+            assert index == 0 and set(retained) == set(range(6, 18))
+            assert mx.array_equal(actual, backend._get_cached_mx(cache, row.cache_key)).item()
+        old_limit = backend.usable_limit_gb
+        backend.usable_limit_gb = 8
+        low = {}
+        list(backend.inkling.prefill([other.input_ids], backend, recurrent_layers=low))
+        assert low == {}
+        backend.usable_limit_gb = old_limit
     for row in (example, other):
         hidden = backend._get_cached_mx(cache, row.cache_key)
         assert hidden.shape == (1, len(row.input_ids), streams * 128)
@@ -127,6 +141,16 @@ def test_inkling_train_and_reload(tmp_path, mini):
         assert mx.allclose(got, ref, atol=0.02, rtol=0.01).item(), mx.max(mx.abs(got - ref)).item()
     assert LayerStreamTrainer(cfg).run()["state"] == "completed"
     assert verify_adapter(out)["loaded_tensors"] == (48 if mini else 8)
+    if mini:
+        # Non-adjacent adapters must survive training, serialization and a fresh reload.
+        sparse = tmp_path / "sparse"
+        cfg.output_dir = str(sparse)
+        cfg.lora_layers = [18, 21]
+        cfg.boundary_layer = 18
+        assert LayerStreamTrainer(cfg).run()["state"] == "completed"
+        assert verify_adapter(sparse)["loaded_tensors"] == 16
+        saved = json.loads((sparse / "exported_adapters/peft/adapter_config.json").read_text())
+        assert saved["layers_to_transform"] == [18, 21]
 
 
 def test_expert_conversion_uses_file_backed_views(tmp_path):
@@ -157,3 +181,21 @@ def test_expert_conversion_uses_file_backed_views(tmp_path):
                 source = source.view(np.uint32)
             np.testing.assert_array_equal(actual, source[:, j::2] if j < 2 else source)
         np.testing.assert_array_equal(mapped[f"mlp.switch_mlp.{op}_proj.weight_scale_2"], [2, 4])
+
+
+def test_inkling_ordered_gather_matches_forward_and_sums_each_route():
+    from layerstream.backends import _mlx_runtime_usable
+
+    if not _mlx_runtime_usable():
+        pytest.skip("Requires MLX")
+    mx = pytest.importorskip("mlx.core")
+    original = pytest.importorskip("mlx_vlm.models.switch_layers")._gather_sort
+    from layerstream.models.inkling import _ordered_gather
+
+    indices = mx.array([[[2, 4, 3], [2, 0, 1], [4, 2, 0]]])
+    x = mx.arange(15).reshape(1, 3, 1, 1, 5).astype(mx.bfloat16)
+    got = _ordered_gather(x, indices)
+    for actual, expected in zip(got, original(x, indices), strict=True):
+        assert mx.array_equal(actual, expected).item()
+    grad = mx.grad(lambda v: _ordered_gather(v, indices)[0].sum())(x)
+    assert mx.all(grad == 3).item()

@@ -400,6 +400,7 @@ def evaluate(run, job, request, update, sampler):
                     truncated=not complete and len(tokens) == cfg.eval.max_new_tokens,
                 )
 
+            started = time.perf_counter()
             generated = session.generate(
                 inputs,
                 sha,
@@ -407,6 +408,7 @@ def evaluate(run, job, request, update, sampler):
                 prepare=prepare if answers_only else None,
                 preview=show if answers_only else None,
             )
+            session.stats.setdefault("seconds", {})[label] = round(time.perf_counter() - started, 6)
             result["comparisons"] = []
             for r, ids in zip(rows[:gen], generated, strict=True):
                 result["comparisons"].append(

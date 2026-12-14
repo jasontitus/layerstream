@@ -148,6 +148,7 @@ def test_greedy_tree_cross_adapter_divergence_and_batching(tmp_path):
     assert b.generate(ids, "variant", 8) == [[2, 4, 0], [0], [2, 4, 0]]
     assert b.stats["hits"] == 3 and b.stats["misses"] == 1
     assert backend.loads == 8 and backend.training and backend.enabled
+    cfg.lora_alpha = 1.0  # Identical CLI and Python recipes must share generated answers.
     c = session()
     assert c.generate(
         [[1]], "variant", 1, prepare=lambda: pytest.fail("cache hit loaded model")
@@ -164,3 +165,7 @@ def test_greedy_tree_cross_adapter_divergence_and_batching(tmp_path):
     assert c.generate(ids, "changed", 9) == [[2, 3, 0], [0], [2, 3, 0]]
     assert backend.loads == 8
     assert c.store.get(("boundary", digest([1]), [2, 4])) is not None
+    cfg.lora_layers = [2]
+    masked = session()
+    assert masked.generate(ids, "variant", 8) == [[2, 3, 0], [0], [2, 3, 0]]
+    assert masked.stats["answer_hits"] == 0 and backend.loads == 8

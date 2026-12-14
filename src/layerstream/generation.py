@@ -280,8 +280,17 @@ class Session:
             mx.eval(hidden)
             work.append((q, inputs, hidden))
         del emb
+        predecode = (
+            getattr(b, "prefix_stq_gb", 0) > 0
+            and len(work) >= 4
+            and sum(len(q.prompt) for q, _, _ in work if not q.tokens) >= 256
+        )
         for i in range(b.boundary_layer):
             layer = b._load_single_layer(i)
+            if predecode:
+                self.stats["decoded_prefix_bytes_peak"] = max(
+                    self.stats.get("decoded_prefix_bytes_peak", 0), b._cache_routed_layer(layer)
+                )
             for q, inputs, hidden in work:
                 key = ("prompt", q.root, i)
                 if i == len(q.frozen):
@@ -319,6 +328,9 @@ class Session:
         """
         b, mx = self.b, self.b.mx
         active = branches
+        # One batch, one model. Release the frozen modules before loading
+        # another adapter. Keep six GiB available for workspaces and streaming.
+        recurrent_layers = {}
         for step in range(limit):
             missing = []
             for q in active:
@@ -333,9 +345,10 @@ class Session:
                 self.stats["prefix_passes"] += 1
                 rows = [q.prompt + q.tokens for q in missing]
                 self.progress(phase=f"Inkling prefix for token {step + 1}/{limit}")
-                for i, h in b.inkling.prefill(rows, b):
+                for i, h in b.inkling.prefill(rows, b, recurrent_layers=recurrent_layers):
                     missing[i].h = h
                     self.store.write(missing[i].key, {"h": h})
+                self.stats["resident_recurrent_layers"] = len(recurrent_layers)
             remaining = []
             for q in active:
                 if q.h is None or q.h.shape != (1, len(q.prompt) + step, b.spec.boundary_width):
@@ -417,9 +430,11 @@ class Session:
                 "tuned",
                 adapter_sha,
                 self.cfg.lora_rank,
-                self.cfg.lora_alpha,
+                # CLI flags parse as floats, Python recipes may supply integers.
+                float(self.cfg.lora_alpha),
                 self.cfg.target_modules,
                 self.cfg.freeze_readout_layers,
+                *([self.cfg.lora_layers] if getattr(self.cfg, "lora_layers", None) else []),
             )
         )
         self.stats["questions"] += len(prompts)
@@ -430,6 +445,10 @@ class Session:
             if key in result or key in todo:
                 continue
             cached = self.store.answer(key, variant, sorted(self.stop), limit)
+            if cached is None and adapter_sha is not None and variant[3].is_integer():
+                # Earlier Python runs wrote "8" where a CLI run wrote "8.0".
+                legacy = (*variant[:3], int(variant[3]), *variant[4:])
+                cached = self.store.answer(key, legacy, sorted(self.stop), limit)
             if cached is not None:
                 tokens = json.loads(cached)
                 if (

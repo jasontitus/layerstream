@@ -256,6 +256,8 @@ def inspect_export(directory: Path, *, model_dir: Path | None = None) -> dict:
         or not all(isinstance(i, int) and k <= i < k + n for i in layers)
     ):
         raise ValueError("Adapter targets outside the trained suffix")
+    if cfg.lora_layers is not None and sorted(layers) != cfg.lora_layers:
+        raise ValueError("Exported layers do not match the requested LoRA layers")
     paths, inactive = _check_factors(root, manifest, cfg, layers)
     if inactive == manifest["num_lora_tensors"] // 2 or scale == 0:
         warnings.append("All LoRA updates are zero. Check supervision and optimizer settings.")

@@ -109,7 +109,7 @@ def add_parser(sub):
     p.set_defaults(func=cmd_practice)
 
 
-def _pairs(base, adapted):
+def _pairs(base, adapted, *, normalize=str.strip):
     """Pair actual predictions, counting unfinished predictions as misses."""
     if not base or len(base) != len(adapted):
         raise ValueError("Missing or unpaired responses")
@@ -126,8 +126,12 @@ def _pairs(base, adapted):
             raise ValueError("The question banks differ, repeat prompts or lack reference text")
         seen.add(left["prompt"])
 
+        reference = normalize(left["expected"])
+        if reference is None:
+            raise ValueError("Invalid grading reference")
+
         def match(row):
-            return row["truncated"] is False and row["output"].strip() == row["expected"].strip()
+            return row["truncated"] is False and normalize(row["output"]) == reference
 
         detail.append(
             dict(

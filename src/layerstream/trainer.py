@@ -62,6 +62,7 @@ def _structural_signature(cfg: RunConfig, boundary_k: int) -> dict[str, Any]:
         "lora_rank": int(cfg.lora_rank),
         "lora_alpha": float(cfg.lora_alpha),
         "target_modules": sorted(cfg.target_modules),
+        **({"lora_layers": cfg.lora_layers} if cfg.lora_layers is not None else {}),
         "freeze_readout_layers": int(cfg.freeze_readout_layers),
         "loop_core_span": cfg.loop_core_span,
         "delta_rms_match": bool(cfg.delta_rms_match),
@@ -214,8 +215,21 @@ class LayerStreamTrainer:
                 cur = json.loads(self.status_path.read_text())
             except Exception:
                 cur = {}
+        if fields.get("state") == "initializing":
+            cur.pop("timings", None)
         if "phase" in fields and hasattr(self, "sampler"):
             self.sampler.phase = fields["phase"]
+            if hasattr(self, "_phase_start"):
+                now = time.perf_counter()
+                phase = self._timed_phase
+                self._durations[phase] = self._durations.get(phase, 0) + now - self._phase_start
+                self._phase_start = now
+                self._timed_phase = "generating" if "generation" in fields else fields["phase"]
+                if fields.get("state") in ("completed", "failed", "stopped"):
+                    fields["timings"] = {
+                        "wall_sec": round(now - self._run_start, 6),
+                        "phases_sec": {k: round(v, 6) for k, v in self._durations.items()},
+                    }
         cur.update(fields)
         cur["updated_at"] = round(time.time(), 3)
         cur["pid"] = os.getpid()
@@ -274,6 +288,9 @@ class LayerStreamTrainer:
 
     def run(self, *, resume: bool = False) -> dict[str, Any]:
         """Monitor all stages, including initialization failures before the first step."""
+        self._run_start = self._phase_start = time.perf_counter()
+        self._timed_phase = "initializing"
+        self._durations = {}
         with Sampler(self.out_dir) as sampler:
             self.sampler = sampler
             try:
@@ -285,6 +302,11 @@ class LayerStreamTrainer:
                 sampler.backend = None
 
     def _run(self, *, resume: bool) -> dict[str, Any]:
+        if self.config.lora_layers is not None:
+            if not self.spec.model_type.startswith(("qwen4", "inkling2")):
+                raise ValueError("Explicit layer selection supports Qwen4 and Inkling on MLX")
+            if max(self.config.lora_layers) >= self.spec.num_layers:
+                raise ValueError("Requested LoRA layer outside model")
         if self.config.stq_resident_gb and (
             not self.spec.model_type.startswith("qwen4") or self.spec.native_quant != "stq_4"
         ):
@@ -372,6 +394,8 @@ class LayerStreamTrainer:
             reserve_memory_gb=self.config.reserve_memory_gb,
         )
         self.sampler.backend = backend
+        if self.config.cache_only and self.config.stq_resident_gb and backend.name == "mlx":
+            backend.prefix_stq_gb = self.config.stq_resident_gb
         self.spec = backend.spec
         tokenizer = (self.resident and self.resident.tokenizer) or SimpleTokenizerAdapter.load(
             backend.streamer.model_dir, vocab_size_hint=self.spec.vocab_size
@@ -401,6 +425,8 @@ class LayerStreamTrainer:
             self.config.freeze_readout_layers = plan.freeze_readout_layers
 
         boundary_k = int(self.config.boundary_layer)
+        if self.config.lora_layers is not None and min(self.config.lora_layers) < boundary_k:
+            raise ValueError("A requested LoRA layer is inside the frozen prefix")
         if self.spec.model_type.startswith("qwen4"):
             text_cfg = backend.streamer.config.get("text_config", backend.streamer.config)
             if any(i > boundary_k for i in (text_cfg.get("ple_layer_ids") or [])):
@@ -535,8 +561,10 @@ class LayerStreamTrainer:
         self._emit_event("precache_complete", {"stats": precache_stats, "cache": cache_summary, "purged": purge_stats})
 
         if self.config.cache_only:
-            self._update_status(state="completed", phase="cache_ready", cache=cache_summary, step=0)
-            return {"state": "completed", "step": 0, "cache": cache_summary}
+            return self._update_status(
+                state="completed", phase="cache_ready", cache=cache_summary, step=0,
+                precache=precache_stats,
+            )
 
         # Materialize ONLY suffix layers K..N-1 + norm + lm_head
         self._update_status(phase="loading_trainable_suffix", cache=cache_summary)
@@ -608,14 +636,21 @@ class LayerStreamTrainer:
                 })
         if val_subset and stock_t1_cache is None:
             self._update_status(phase="validating")
-            stock_t1_cache = backend.evaluate_nll(
-                val_subset,
-                cache,
-                chunk_tokens=self.config.ce_chunk_tokens,
-                adapter_enabled=False,
-                track_questions=track_questions,
-                loop_depth=1,
-            )
+            previous = getattr(self.resident, "stock_validation", None)
+            if previous is not None and previous[0] == validation_key:
+                stock_t1_cache = previous[1]
+                self._emit_event("stock_validation_reused", {"key": validation_key})
+            else:
+                stock_t1_cache = backend.evaluate_nll(
+                    val_subset,
+                    cache,
+                    chunk_tokens=self.config.ce_chunk_tokens,
+                    adapter_enabled=False,
+                    track_questions=track_questions,
+                    loop_depth=1,
+                )
+                if self.resident is not None:
+                    self.resident.stock_validation = (validation_key, stock_t1_cache)
             if start_step == 0:
                 best_val_nll = stock_t1_cache["nll"]
                 self._emit_event("validation", {"step": 0, "stock_t1": True, **stock_t1_cache})
@@ -799,7 +834,7 @@ class LayerStreamTrainer:
                     break
 
             # Export Universal Adapters (PEFT + MLX-LM + Sushi + Fused BF16 Pairs) & Run Evaluation
-            self._update_status(phase="exporting_and_evaluating")
+            self._update_status(phase="exporting")
             export_manifest = backend.export_adapters(self.export_root, self.config)
             from .verify import seal_export
 
@@ -808,6 +843,7 @@ class LayerStreamTrainer:
             export_manifest["launch_commands"] = build_engine_launch_commands(self.config, export_manifest)
             _atomic_write_json(self.out_dir / "export_manifest.json", export_manifest)
 
+            self._update_status(phase="evaluating")
             builtin_eval = run_builtin_evaluation(
                 backend,
                 tokenizer,
@@ -823,6 +859,7 @@ class LayerStreamTrainer:
             )
             ext_eval = None
             if self.config.eval.engine != "builtin" and not stopped_early:
+                self._update_status(phase="external_evaluation")
                 ext_eval = run_external_engine_evaluation(
                     self.config, export_manifest, self.out_dir, val_examples=dataset.val
                 )

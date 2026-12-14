@@ -255,7 +255,7 @@ def _extract_sft_pair(rec: dict[str, Any]) -> tuple[str, str, str]:
         if pk in rec and (not rk or rk in rec):
             p = "" if not rk else str(rec[pk])
             r = str(rec[pk]) if not rk else str(rec[rk])
-            if p and not p.endswith(("\n", " ")):
+            if p and not p.endswith(("\n", " ")) and rec.get("preserve_prompt") is not True:
                 p = p + "\n"
             return p, r, group or hashlib.sha1((p or r[:64]).encode()).hexdigest()[:12]
     raise ValueError(f"Unrecognized SFT record keys: {sorted(rec.keys())}")

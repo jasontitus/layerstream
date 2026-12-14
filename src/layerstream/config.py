@@ -326,6 +326,21 @@ MODEL_PRESETS["deepseek-v4.1-1214"] = dataclasses.replace(
 )
 
 
+def parse_lora_layers(text: str) -> list[int]:
+    """Absolute zero-based layer IDs, e.g. 18,20-22."""
+    layers = set()
+    for item in text.split(","):
+        if not re.fullmatch(r"[0-9]{1,4}(?:-[0-9]{1,4})?", item):
+            raise ValueError("Use layer IDs or inclusive ranges like 18,20-22")
+        parts = item.split("-")
+        first, last = int(parts[0]), int(parts[-1])
+        ids = range(first, last + 1)
+        if first > last or not layers.isdisjoint(ids):
+            raise ValueError("Use increasing ranges without repeated layers")
+        layers.update(ids)
+    return sorted(layers)
+
+
 def lora_targets(model_type: str, sites: str) -> list[str]:
     """Map a named override to projections before any expensive cache build."""
     if model_type.startswith("deepseek"):
@@ -565,6 +580,7 @@ class RunConfig:
     lora_rank: int = 16
     lora_alpha: float = 32.0
     lora_dropout: float = 0.0
+    lora_layers: list[int] | None = None  # Absolute IDs. Other suffix layers still run frozen.
     target_modules: list[str] = field(
         default_factory=lambda: ["q_proj", "k_proj", "v_proj", "o_proj", "up_proj", "down_proj"]
     )
@@ -632,6 +648,16 @@ class RunConfig:
     eval: EvalConfig = field(default_factory=EvalConfig)
 
     def validate(self) -> None:
+        if self.lora_layers is not None:
+            layers = self.lora_layers
+            if (not isinstance(layers, list) or not layers or
+                    any(type(i) is not int or i < 0 for i in layers) or layers != sorted(set(layers))):
+                raise ValueError("lora_layers must be a sorted nonempty list of unique layer IDs")
+            if (self.backend == "torch" or self.objective != "sft" or self.train_full_suffix
+                    or self.freeze_readout_layers or self.native_workspace or self.phone_gradient):
+                raise ValueError("Explicit LoRA layers need local MLX LoRA SFT without a frozen readout override")
+            if self.boundary_layer is None or layers[0] < self.boundary_layer:
+                raise ValueError("Set a boundary layer at or before the first requested LoRA layer")
         if type(self.deepseek_group_size) is not int or not 1 <= self.deepseek_group_size <= 8:
             raise ValueError("DeepSeek group size must be 1–8")
         size = self.deepseek_expert_cache_gb
@@ -679,7 +705,7 @@ class RunConfig:
             raise ValueError("Use a finite nonnegative STQ memory budget")
         if self.stq_resident_gb and (
             self.backend not in ("auto", "mlx") or self.quant_mode not in ("auto", "stq_4")
-            or self.train_full_suffix or self.cache_only
+            or self.train_full_suffix
         ):
             raise ValueError("Decoded weight caching needs frozen Qwen4 STQ matrices on MLX")
         if self.objective == "looped_sft" and (

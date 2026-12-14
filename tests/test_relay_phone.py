@@ -161,6 +161,14 @@ def test_warm_eligibility_and_identity(tmp_path):
     key = warm.signature(cfg)
     cfg.learning_rate *= 2
     assert warm.signature(cfg) == key
+    cfg.stq_resident_gb = 5
+    assert warm.signature(cfg) != key
+    cfg.stq_resident_gb = 0
+    cfg.quant_mode = "nvfp4"
+    assert not warm.compatible(cfg)
+    cfg.boundary_layer = 18
+    assert warm.compatible(cfg)
+    cfg.quant_mode, cfg.boundary_layer = "stq_4", 38
     cfg.lora_rank += 1
     assert warm.signature(cfg) != key
     cfg.phone_gradient = True

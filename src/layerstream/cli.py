@@ -19,6 +19,7 @@ from .config import (
     EvalConfig,
     RunConfig,
     lora_targets,
+    parse_lora_layers,
     resolve_model_spec,
 )
 from .evaluator import HTTP_ENGINES, build_engine_launch_commands, run_external_engine_evaluation
@@ -163,6 +164,8 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
                 compare_generations=bool(args.gen_compare and not args.no_gen_compare),
             ),
         )
+    if getattr(args, "lora_layers", None) is not None:
+        cfg.lora_layers = parse_lora_layers(args.lora_layers)
     if getattr(args, "lora_sites", None):
         if cfg.train_full_suffix or cfg.lora_rank < 1:
             raise ValueError("--lora-sites requires positive-rank LoRA training")
@@ -235,6 +238,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             "step": summary.get("step"),
             "output_dir": cfg.output_dir,
             "best_val_nll": summary.get("best_val_nll"),
+            "timings": summary.get("timings"),
             "exports": summary.get("exports"),
             "eval_builtin": (summary.get("eval_report") or {}).get("builtin"),
         }
@@ -512,6 +516,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     from .practice import add_parser
     add_parser(sub)
+    from .search import add_search
+    add_search(sub)
 
     verify = sub.add_parser("verify", help="Check an exported adapter or reload it and compare validation loss")
     verify.add_argument("run_dir")
@@ -561,6 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--objective", choices=VALID_OBJECTIVES, default="sft")
     sp_train.add_argument("--lora-rank", type=int, default=16)
     sp_train.add_argument("--lora-sites", choices=["attention", "mlp"], help="Restrict LoRA to a projection family")
+    sp_train.add_argument("--lora-layers", help="Train only these zero-based layers within the MLX suffix, e.g. 18,20-22")
     sp_train.add_argument("--lora-alpha", type=float, default=32.0)
     sp_train.add_argument("--freeze-readout-layers", type=int, default=0)
     sp_train.add_argument("--train-full-suffix", action="store_true")
@@ -569,7 +576,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--max-train-passes", type=int, help="Maximum recurrent depth for looped SFT")
     sp_train.add_argument("--t2-prob", type=float, help="Share of two-pass steps, with the rest uniform over deeper passes")
     sp_train.add_argument("--loop-eval-depths", nargs="+", type=int, help="Pass counts to score on each loop validation")
-    sp_train.add_argument("--stq-resident-gb", type=float, help="GiB of decoded frozen Qwen4 STQ suffix weights to keep in memory")
+    sp_train.add_argument("--stq-resident-gb", type=float, help="GiB for decoded Qwen4 STQ suffix weights, or routed weights per layer with --cache-only")
     sp_train.add_argument("--freeze-lora-steps", type=int, default=0, help="Phase-A frozen LoRA steps while gates open")
     sp_train.add_argument("--no-delta-rms-match", action="store_true", help="Disable RMS-matched workspace entry delta")
     sp_train.add_argument("--anchor-dropout", type=float, default=0.0, help="50%% partial-span forced state carry probability")

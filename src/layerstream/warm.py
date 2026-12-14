@@ -11,11 +11,19 @@ from .config import RunConfig
 from .trainer import LayerStreamTrainer
 
 
+def supported_model(spec):
+    return (
+        spec.model_type.startswith("qwen4") and spec.native_quant == "stq_4"
+    ) or (
+        spec.model_type.startswith("inkling2_loop") and spec.native_quant == "nvfp4"
+    )
+
+
 def compatible(cfg, resume=False):
     return (
         not resume
         and cfg.backend == "mlx"
-        and cfg.quant_mode == "stq_4"
+        and (cfg.quant_mode == "stq_4" or (cfg.quant_mode == "nvfp4" and cfg.boundary_layer == 18))
         and cfg.boundary_layer is not None
         and cfg.require_cache
         and not cfg.cache_only
@@ -53,11 +61,13 @@ def signature(cfg):
         cfg.lora_rank,
         cfg.lora_alpha,
         tuple(cfg.target_modules),
+        tuple(cfg.lora_layers or ()),
         cfg.freeze_readout_layers,
         cfg.pin_suffix_layers,
         cfg.seed,
         cfg.target_memory_gb,
         cfg.reserve_memory_gb,
+        cfg.stq_resident_gb,
         cfg.cache.evict_os_page_cache,
     )
 
@@ -127,11 +137,8 @@ def run_job(workspace, config_file, replica):
     ):
         try:
             trainer = LayerStreamTrainer(cfg)
-            if (
-                not trainer.spec.model_type.startswith("qwen4")
-                or trainer.spec.native_quant != "stq_4"
-            ):
-                raise ValueError("Resident workers require a Qwen4 STQ 4bpw checkpoint")
+            if not supported_model(trainer.spec) or trainer.spec.native_quant != cfg.quant_mode:
+                raise ValueError("Resident workers require Qwen4 STQ 4bpw or Inkling 2 Mini NVFP4")
             trainer.resident = _session
             trainer.replica = replica
             trainer.run()

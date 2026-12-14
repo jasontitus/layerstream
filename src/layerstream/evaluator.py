@@ -207,8 +207,14 @@ def run_builtin_evaluation(
         adapter = Path(config.output_dir) / "exported_adapters/mlx_adapter/adapters.safetensors"
         with adapter.open("rb") as f:
             sha = hashlib.file_digest(f, "sha256").hexdigest()
+        started = time.perf_counter()
         base = session.generate(prompts, None, limit)
+        switched = time.perf_counter()
         tuned = session.generate(prompts, sha, limit)
+        session.stats["seconds"] = dict(
+            base=round(switched - started, 6),
+            final=round(time.perf_counter() - switched, 6),
+        )
         generation = session.stats
         for ex, a, b in zip(selected, base, tuned, strict=True):
             comparisons.append(dict(

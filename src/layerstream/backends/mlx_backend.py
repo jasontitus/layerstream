@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable
@@ -315,6 +316,7 @@ class MLXStreamingBackend(StreamingBackend):
         self.gate_optimizer: Any = None
         self.mixer_optimizer: Any = None
         self.rco_bit_map: dict[str, int] = {}
+        self.prefix_stq_gb = 0.0
         self._rng_streams = StepRNGStreams(42)
 
     @staticmethod
@@ -803,6 +805,26 @@ class MLXStreamingBackend(StreamingBackend):
         norm_mod.freeze()
         return norm_mod
 
+    def _cache_routed_layer(self, layer):
+        """Decode each routed expert bank once for a group of prefix rows.
+
+        The decoded arrays are owned by this layer only. Leave room for
+        activations and the largest temporary decode buffer.
+        """
+        from ..models.stq import STQLinear
+
+        used = 0
+        budget = self.prefix_stq_gb * 2**30
+        limit = (self.usable_limit_gb - 3) * 2**30
+        for _, mod in layer.named_modules():
+            if not isinstance(mod, STQLinear) or not mod.routed:
+                continue
+            size = mod.decoded_bytes
+            if used + size <= budget and self.mx.get_active_memory() + 1.5 * size <= limit:
+                mod.cache_frozen_matrix()
+                used += size
+        return used
+
     def precache_prefix(
         self,
         examples: list[TokenizedExample],
@@ -877,6 +899,12 @@ class MLXStreamingBackend(StreamingBackend):
             # Stages 1..K: Stream 1 frozen transformer block at a time (zero N-layer skeleton, zero float32 dict)!
             for lidx in range(boundary_layer):
                 layer = self._load_single_layer(lidx)
+                decoded = 0
+                decode_sec = 0.0
+                if self.prefix_stq_gb and self._layer_kw_qwen4 and len(uncached) >= 4:
+                    started = time.perf_counter()
+                    decoded = self._cache_routed_layer(layer)
+                    decode_sec = time.perf_counter() - started
                 for ckey, ex in uncached.items():
                     h_u16 = work_buf.read_u16(ckey)
                     h_mx = _u16_to_mlx_bf16(mx, h_u16[None, :, :])
@@ -900,6 +928,8 @@ class MLXStreamingBackend(StreamingBackend):
                             "stage": f"layer_{lidx}",
                             "layer": lidx,
                             "completed_stages": lidx + 2,
+                            "decoded_prefix_bytes": decoded,
+                            "prefix_predecode_sec": round(decode_sec, 6),
                             "total_stages": total_stages,
                             "rows": len(uncached),
                             "active_memory_gb": self.active_memory_gb(),
@@ -1062,6 +1092,8 @@ class MLXStreamingBackend(StreamingBackend):
         self.lora_paths.clear()
 
         for lidx in range(boundary_layer, adapt_end):
+            if config.lora_layers is not None and lidx not in config.lora_layers:
+                continue
             layer = self.suffix_layers[lidx]
             if config.train_full_suffix:
                 layer.unfreeze()
@@ -1102,6 +1134,8 @@ class MLXStreamingBackend(StreamingBackend):
                 self.lora_paths.append((lidx, mpath))
                 idx_counter += 1
 
+        if config.lora_layers is not None and set(config.lora_layers) != {i for i, _ in self.lora_paths}:
+            raise ValueError("Some requested layers have no matching LoRA projections")
         if config.objective == "sft" and not config.train_full_suffix and not self.lora_paths:
             raise ValueError("No trainable LoRA sites matched the requested suffix and target modules")
 
@@ -1179,6 +1213,9 @@ class MLXStreamingBackend(StreamingBackend):
             learning_rate=config.learning_rate, weight_decay=config.weight_decay
         )
 
+        # Use only the unspent part of the requested decode budget during
+        # grouped generation. The suffix remains resident across sweeps.
+        self.prefix_stq_gb = max(0.0, config.stq_resident_gb - resident_bytes / 2**30)
         self._check_memory_limit("setup_suffix")
         n_trainable = sum(int(v.size) for _, v in tree_flatten(self.container.trainable_parameters()))
         return {

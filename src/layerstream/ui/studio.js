@@ -513,7 +513,7 @@ function render() {
  ${metric('Progress', pre ? fmt(pct(ratio), 0) + '%' : integer(step), pre ? 'cached' : '/ ' + integer(total), pre ? 'Building boundary cache' : c.cache_only ? 'Cache only' : integer(st.suffix?.trainable_params) + ' trainable params')}
  ${metric('Elapsed time', duration(m.elapsed), '', eta ? esc(eta.scope) + ' · ' + time(eta.finish) : p.elapsed_sec != null ? 'Cache · ' + duration(p.elapsed_sec) : esc(st.phase), 'clock')}
  ${metric('Measured peak', fmt(m.peak), 'GiB', m.limit ? 'of ' + fmt(m.limit, 1) + ' GiB limit' : 'Device allocation', 'chip')}
- ${metric('Best validation', fmt(st.best_val_nll, 4), 'NLL', st.best_step ? 'Step ' + integer(st.best_step) + ' · Latest ' + fmt(final?.nll, 4) : 'Lower is better', 'loss')}</div>${bankSummary(s)}<div class="charts">${loss}${memory}</div>`,
+ ${metric('Best validation', fmt(st.best_val_nll, 4), 'NLL', st.best_step ? 'Step ' + integer(st.best_step) + ' · Latest ' + fmt(final?.nll, 4) : 'Lower is better', 'loss')}</div>${trialTiming(st.timings)}${bankSummary(s)}<div class="charts">${loss}${memory}</div>`,
     );
   } else {
     const used = lastMem('active_memory_gb'),
@@ -1370,11 +1370,30 @@ function savedAnswers(b, run) {
   const entries = pair.map((comparisons, i) => [i ? 'final' : 'base', { comparisons }]);
   return comparisons(entries, 'saved-' + run.name) + generationStats(b.generation);
 }
+function trialTiming(timing) {
+  if (!timing?.phases_sec || !Number.isFinite(timing.wall_sec)) return '';
+  const p = timing.phases_sec;
+  const parts = [
+    ['Prepare examples', (p.loading_tokenizer_and_data || 0) + (p.precaching_frozen_layers || 0)],
+    ['Train', p.training || 0],
+    ['Validate', p.validating || 0],
+    ['Save and export', (p.checkpointing || 0) + (p.exporting || 0)],
+    ['Evaluate', (p.evaluating || 0) + (p.generating || 0) + (p.external_evaluation || 0)],
+  ];
+  parts.push(['Setup and other work', Math.max(0, timing.wall_sec - parts.reduce((n, item) => n + item[1], 0))]);
+  return (
+    '<details class="panel"><summary>Run time · ' + duration(timing.wall_sec) + '</summary>' +
+    parts.filter(([, t]) => t > 0).map(([name, t]) => line(name, fmt(t, 2) + ' s')).join('') +
+    '<p class="muted">Latest training session. Separate evaluation jobs have their own times.</p></details>'
+  );
+}
+
 function generationStats(stats) {
   if (!stats || !stats.questions) return '';
   return (
     line('Answers requested', integer(stats.questions)) +
     line('Answers reused', integer(stats.answer_hits)) +
+    Object.entries(stats.seconds || {}).map(([label, t]) => line(esc(label) + ' generation', fmt(t, 2) + ' s')).join('') +
     '<details><summary>Generation cache</summary>' +
     line('Frozen layer passes', integer(stats.prefix_passes)) +
     line('Histories reused', integer(stats.hits)) +

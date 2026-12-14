@@ -39,6 +39,20 @@ def relative_bias(scores, size, sliding, extent):
     return mx.where(masked, mx.array(-1e30, scores.dtype), bias)
 
 
+def _ordered_gather(x, indices):
+    """Give each route its own slot so backward uses a fixed reduction.
+
+    Repeated gather indices otherwise accumulate low-precision gradients in
+    a scheduling-dependent order on Metal. Forward still sorts by expert.
+    """
+    routes = indices.shape[-1]
+    flat = indices.flatten()
+    order = mx.argsort(flat)
+    values = x.flatten(0, -3)
+    copies = mx.broadcast_to(values[:, None], (values.shape[0], routes, *values.shape[1:]))
+    return copies.flatten(0, 1)[order], flat[order], mx.argsort(order)
+
+
 def relative_mask(rel, proj, q_offset, size, sliding, extent, left_padding=None, shape_ref=None):
     """Differentiable uncached relative bias. The fused inference kernel has no VJP."""
     if q_offset != 0 or left_padding is not None:
@@ -314,7 +328,7 @@ class Inkling:
         )
         return self.read([k for k in names if k in self.s.weight_map])
 
-    def prefill(self, token_rows, backend, progress=None):
+    def prefill(self, token_rows, backend, progress=None, *, recurrent_layers=None):
         """Yield (original row index, BF16 boundary tensor) for ragged token lists.
 
         Each visit reads one frozen layer once for the group. No row padding,
@@ -359,7 +373,20 @@ class Inkling:
             del weights
 
             for visit, i in enumerate(self.prefix):
-                layer = self.layer(i, resident=True)
+                # Only immutable modules can cross visits. Residuals, attention
+                # and cross-pass messages belong to the current token history.
+                layer = recurrent_layers.get(i) if recurrent_layers is not None else None
+                if layer is None:
+                    layer = self.layer(i, resident=True)
+                    if (
+                        recurrent_layers is not None
+                        and self.experts != "dense"
+                        and self.cfg.loop_config
+                        and 6 <= i < 18
+                        and backend.usable_limit_gb >= 16
+                        and backend.active_memory_gb() < backend.usable_limit_gb - 6
+                    ):
+                        recurrent_layers[i] = layer
                 for row in rows:
                     if self.cfg.loop_config and i == 6:
                         if visit == 6:
@@ -417,13 +444,17 @@ class Inkling:
 
     def suffix(self, container, hidden, use_ckpt):
         from mlx.nn.utils import checkpoint
+        from mlx_vlm.models import switch_layers
 
         x, *blocks = mx.split(hidden, self.streams, axis=-1)
 
         def apply(module):
             def run(residual, prior):
                 depth = list(prior)
-                with patch.object(self.language, "banded_additive_mask", relative_mask):
+                with (
+                    patch.object(self.language, "banded_additive_mask", relative_mask),
+                    patch.object(switch_layers, "_gather_sort", _ordered_gather),
+                ):
                     out = module(residual, depth)
                 return out, tuple(depth)
 

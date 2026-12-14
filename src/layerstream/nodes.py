@@ -193,7 +193,7 @@ def serve_node(args):
                 use_warm = ttl > 0 and warm.compatible(cfg, job["resume"])
                 if use_warm:
                     spec = resolve_model_spec(cfg.model)
-                    use_warm = spec.model_type.startswith("qwen4") and spec.native_quant == "stq_4"
+                    use_warm = warm.supported_model(spec) and spec.native_quant == cfg.quant_mode
                 signature = warm.signature(cfg) if use_warm else None
                 if pool and signature != key:
                     pool.shutdown()
