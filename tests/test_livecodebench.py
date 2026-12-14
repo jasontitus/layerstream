@@ -206,3 +206,18 @@ def test_grade_receipt_only_attaches_to_matching_answer(tmp_path):
     (tmp_path / "base.json").write_bytes(raw + b" ")
     lcb.show_grades(tmp_path, report)
     assert "grade" not in row
+
+
+def test_unclosed_python_block_is_unfinished_even_at_eos(monkeypatch):
+    from layerstream.loop_panel import grade_public
+
+    monkeypatch.setattr(lcb, "run_case", lambda *_: pytest.fail("partial code executed"))
+    for prefix in ("", "```py\nprint(1)\n```\n"):
+        response = dict(finish_reason="stop", text=prefix + "```python\n# draft\nprint(2)")
+        assert lcb.extract(response) is None
+        assert lcb.grade_one({}, response) == "unfinished"
+        assert grade_public({}, response) == "unfinished"
+    assert grade_public({}, dict(finish_reason="stop", text="   ")) == "empty"
+    code = 'print("```")'
+    for text in (code, "```Python\r\n" + code + "\r\n```", "```\n" + code + "```"):
+        assert lcb.extract(dict(finish_reason="stop", text=text)) == code

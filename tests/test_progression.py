@@ -226,3 +226,165 @@ def test_agreement_records_only_prefix_lengths_and_aggregate_matches():
     assert changed["prefix"] == 2 and not changed["identical"]
     assert changed["old_length"] == 3 and changed["new_length"] == 4
     assert set(changed) == {"prefix", "old_length", "new_length", "identical", "lookup"}
+
+
+def test_early_stop_bound_matches_every_possible_finish():
+    from itertools import product
+
+    from layerstream.progression import elimination_bound
+
+    ids = ["a", "b"]
+    scores = ("failed_public", "passed_public", "unfinished")
+
+    # Two partial arms, including interleaving stock and T6.
+    def rows(grades):
+        return {k: answer(v) for k, v in zip(ids, grades, strict=True) if v}
+
+    for partial in product((None, *scores), repeat=4):
+        bound = elimination_bound(ids, rows(partial[:2]), rows(partial[2:]))
+        possible = any(
+            compare(ids, rows(c[:2]), rows(c[2:]))["improved"]
+            for c in product(*[(v,) if v else scores for v in partial])
+        )
+        assert (bound is None) == possible
+
+
+def test_early_stop_still_requires_comparable_requests():
+    from layerstream.progression import elimination_bound
+
+    with pytest.raises(ValueError, match="Unmatched"):
+        elimination_bound(["a"], {"a": answer(key="x")}, {"a": answer(key="y")})
+    with pytest.raises(ValueError, match="Ungraded"):
+        elimination_bound(["a"], {"a": {}}, {})
+
+
+def test_repetitive_stop_is_not_a_finished_submission():
+    from layerstream.livecodebench import extract
+
+    response = dict(
+        choices=[
+            dict(
+                message=dict(reasoning_content="hidden", content="print(1)"),
+                finish_reason="stop",
+                finish_details={"type": "repetition_loop", "continued_after_thought": True},
+            )
+        ],
+        usage=dict(prompt_tokens=1, completion_tokens=100),
+    )
+    row = completion(response, {"max_tokens": 128})
+    assert row["finish_cause"] == "repetition_loop"
+    assert extract(row) is None
+    response["choices"][0]["finish_details"] = {"type": "continued_after_thought"}
+    assert extract(completion(response, {"max_tokens": 128})) == "print(1)"
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_cached_screen_tries_misses_first_and_can_resume(tmp_path, monkeypatch, recovered):
+    evaluate = runpy.run_path("scripts/grade-progression.py")["evaluate"]
+    env = evaluate.__globals__
+    ids = ["a", "b", "c"]
+    p = {"dev": ids, "stock_reference": {}}
+    generated = []
+    graded = []
+
+    def reference(p, tag, key, body):
+        return dict(id=key, arm="stock", tokens=2, seconds=0, request_sha=digest(body))
+
+    def generate(root, p, depth, tag, body):
+        generated.append(tag)
+        return dict(tokens=2, request_sha=digest(body))
+
+    def grade(q, a, held):
+        graded.append((a["arm"], q))
+        passed = q != "b" or (recovered and a["arm"] == "t6")
+        return dict(grade="passed_public" if passed else "failed_public", grade_s=0)
+
+    for key, func in [
+        ("cached_stock", reference),
+        ("generate", generate),
+        ("payload", lambda p, q: {"q": q}),
+        ("score", grade),
+    ]:
+        monkeypatch.setitem(env, key, func)
+    args = tmp_path, p, {k: k for k in ids}, "dev", {}
+    result = evaluate(*args, early_stop=True)
+    assert graded[:3] == [("stock", k) for k in ids]
+    assert generated[0] == "dev-2-t6"
+    if recovered:
+        assert result["improved"] and result["gains"] == ["b"]
+        assert not (tmp_path / "screen.json").exists()
+    else:
+        assert result is None and generated == ["dev-2-t6"]
+        assert json.loads((tmp_path / "screen.json").read_text())["remaining"] == 2
+        assert not (tmp_path / "dev.json").exists()
+        assert not evaluate(*args)["improved"]
+    assert generated == ["dev-2-t6", "dev-1-t6", "dev-3-t6"]
+    assert len(graded) == 6
+
+
+def test_diagnostic_only_selects_a_valid_paired_dev_truncation(tmp_path, monkeypatch):
+    from layerstream.progression import receipt_digest
+
+    monkeypatch.syspath_prepend("scripts")
+    mod = runpy.run_path("scripts/quick-loop-check.py")
+    select = mod["first_shared_timeout"]
+    p = dict(dev=["a", "b"], holdout=["h"])
+    for i, key in enumerate(p["dev"], 1):
+        for arm in ("stock", "t6"):
+            reason = "stop" if i == 1 and arm == "t6" else "length"
+            row = dict(id=key, arm=arm, finish_reason=reason)
+            row["receipt_sha"] = receipt_digest(row)
+            path = tmp_path / f"dev-{i}-{arm}.json"
+            path.write_text(json.dumps(row))
+    assert select(tmp_path, p) == ("b", 2)
+    with pytest.raises(ValueError, match="No paired"):
+        select(tmp_path, dict(dev=["a"], holdout=["b"]))
+    path.write_text(json.dumps(dict(row, text="changed")))
+    with pytest.raises(ValueError, match="receipt"):
+        select(tmp_path, p)
+
+
+def test_quick_original_task_reuses_only_matching_receipts(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    monkeypatch.syspath_prepend("scripts")
+    run = runpy.run_path("scripts/quick-loop-check.py")["run"]
+    env = run.__globals__
+    api = env["api"]
+    task = "phaseToll"
+    p = dict(model="m", seed=5, omega=0.30)
+    monkeypatch.setitem(api, "source", lambda _: p)
+    monkeypatch.setitem(api, "checked_weights", lambda _: {"weights": "test"})
+    monkeypatch.setitem(api, "sha", lambda _: "metadata")
+    monkeypatch.setitem(api, "grade", lambda name, a: ("passed", 12))
+    monkeypatch.setitem(env, "render", lambda family, q: q["question_content"] + q["starter_code"])
+    monkeypatch.setitem(env, "load", lambda *_a, **_kw: pytest.fail("unexpected benchmark read"))
+    calls = []
+
+    @contextmanager
+    def runner(root, settings, tuned, tag, depth):
+        assert tuned and depth == 6 and settings["omega"] == 0.0
+        log = root / "sushi.log"
+        log.write_text("active at depth 6 (6 trained, cd_omega=0.00)")
+        yield 1, log
+
+    def request(port, url, body, timeout):
+        assert url == "/v1/completions" and timeout == 300
+        assert body["max_tokens"] == 768
+        assert body["prompt"].count("class Solution:") == 1 and task in body["prompt"]
+        calls.append(port)
+        return dict(
+            choices=[dict(text="test", finish_reason="stop")], usage={"completion_tokens": 1}
+        )
+
+    monkeypatch.setitem(env, "sushi", runner)
+    monkeypatch.setitem(env, "call", request)
+    for _ in range(2):
+        run(tmp_path, ["t6-off"], task)
+    assert calls == [1] and p["omega"] == 0.30
+    path = tmp_path / "quick-check" / task / "t6-off.json"
+    a = json.loads(path.read_text())
+    assert a["passed_prefix"] == 12
+    path.write_text(json.dumps(dict(a, grade="wrong")))
+    with pytest.raises(ValueError, match="Mismatched"):
+        run(tmp_path, ["t6-off"], task)

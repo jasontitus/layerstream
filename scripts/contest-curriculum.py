@@ -39,6 +39,10 @@ def protection(root):
             guard.protect(a["text"], answer=True)
     for p in root.glob("dev-*.json"):
         guard.protect(json.loads(p.read_text())["text"], answer=True)
+    for path in (root / "quick-check").rglob("*.json"):
+        text = json.loads(path.read_text()).get("text")
+        if text:
+            guard.protect(text, answer=True)
     for directory in [
         "data-loop-pilot",
         "data-loop-live",

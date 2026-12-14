@@ -39,6 +39,12 @@ def payload(p, q):
     )
 
 
+def finish_cause(choice):
+    """Sushi can end repetitive output with finish_reason=stop."""
+    details = choice.get("finish_details") or {}
+    return details.get("type") if isinstance(details, dict) else None
+
+
 def completion(response, body):
     choice = response["choices"][0]
     message = choice["message"]
@@ -54,6 +60,7 @@ def completion(response, body):
     return dict(
         text=text,
         finish_reason=reason,
+        finish_cause=finish_cause(choice),
         tokens=usage["completion_tokens"],
         prompt_tokens=usage["prompt_tokens"],
         request_sha=digest(body),
@@ -67,6 +74,35 @@ def score(q, answer, held):
     else:
         result = grade_public(q, answer)
     return dict(grade=result, grade_s=time.monotonic() - start)
+
+
+def elimination_bound(ids, stock, tuned):
+    """Return a certificate only when no possible remaining outcome can qualify."""
+    keys = set(ids)
+    if not keys or len(keys) != len(ids) or (stock.keys() | tuned.keys()) - keys:
+        raise ValueError("Invalid partial panel")
+    for key in stock.keys() & tuned.keys():
+        if stock[key]["request_sha"] != tuned[key]["request_sha"]:
+            raise ValueError("Unmatched generation settings")
+    if any(not row.get("grade") for rows in (stock, tuned) for row in rows.values()):
+        raise ValueError("Ungraded response")
+    minimum_stock = sum(a["grade"] == "passed_public" for a in stock.values())
+    maximum_tuned = len(ids) - sum(a["grade"] != "passed_public" for a in tuned.values())
+    incomplete = {"unfinished", "empty"}
+    minimum_incomplete = sum(a["grade"] in incomplete for a in tuned.values())
+    maximum_incomplete = len(ids) - sum(a["grade"] not in incomplete for a in stock.values())
+    if maximum_tuned > minimum_stock and minimum_incomplete <= maximum_incomplete:
+        return None
+    return dict(
+        reason="cannot_win" if maximum_tuned <= minimum_stock else "too_many_incomplete",
+        stock_min=minimum_stock,
+        t6_max=maximum_tuned,
+        t6_incomplete_min=minimum_incomplete,
+        stock_incomplete_max=maximum_incomplete,
+        remaining=2 * len(ids) - len(stock) - len(tuned),
+        completed_pairs=len(stock.keys() & tuned.keys()),
+        n=len(ids),
+    )
 
 
 def compare(ids, stock, tuned, held=False):
@@ -151,6 +187,10 @@ def stock_reference(root, p, bank):
             or a["arm"] != "stock"
             or a["request_sha"] != digest(body)
             or a["fingerprint"] != digest([old, "stock", key, weights, body])
+            or (
+                ("previous_plan" in old or "receipt_sha" in a)
+                and a.get("receipt_sha") != receipt_digest(a)
+            )
             or not isinstance(a["text"], str)
             or a["finish_reason"] not in ("length", "stop")
             or not 0 < a["tokens"] <= body["max_tokens"]
@@ -188,6 +228,8 @@ def cached_stock(p, tag, key, body):
     keep = ("text", "tokens", "prompt_tokens", "finish_reason", "request_sha", "id", "arm")
     return dict(
         {k: old[k] for k in keep},
+        finish_cause=old.get("finish_cause"),
+        reasoning_repetition=old.get("reasoning_repetition"),
         seconds=0.0,
         cached_generation_s=old["seconds"],
         reasoning_capped=ref.get("capped", {}).get(name),

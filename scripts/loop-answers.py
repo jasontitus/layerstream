@@ -11,6 +11,7 @@ from pathlib import Path
 
 from layerstream.livecodebench import load
 from layerstream.loop_panel import HARD, grade_public, render
+from layerstream.progression import finish_cause
 
 
 def request(port, path, payload=None, timeout=900):
@@ -123,6 +124,7 @@ def run(args):
                     prompt_sha256=hashlib.sha256(payload["prompt"].encode()).hexdigest(),
                     text=choice["text"],
                     finish_reason=choice["finish_reason"],
+                    finish_cause=finish_cause(choice),
                     tokens=response["usage"]["completion_tokens"],
                     seconds=elapsed,
                 )

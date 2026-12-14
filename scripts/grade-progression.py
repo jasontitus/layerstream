@@ -17,6 +17,7 @@ from layerstream.progression import (
     compare,
     completion,
     digest,
+    elimination_bound,
     pack_stamp,
     payload,
     receipt_digest,
@@ -32,8 +33,8 @@ def write(path, obj):
     tmp.replace(path)
 
 
-def call(port, path, body=None):
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=28800 if body else 3)
+def call(port, path, body=None, *, timeout=28800):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout if body else 3)
     try:
         conn.request(
             "POST" if body else "GET",
@@ -135,6 +136,9 @@ def generate(root, p, depth, tag, body):
             raise RuntimeError("Unexpected loop in stock")
         answer = completion(result, body)
         answer["reasoning_capped"] = "[think-bound] reasoning budget" in text
+        answer["reasoning_repetition"] = "[loop-recover]" in text
+        if "[loop-stop]" in text and "details=repetition_loop" in text:
+            answer["finish_cause"] = "repetition_loop"
         answer["speculation"] = speculation(text)
         if p.get("dspark") and answer["speculation"] is None:
             raise RuntimeError("Missing DSpark counters")
@@ -150,68 +154,89 @@ def speculation(text):
     }
 
 
-def evaluate(root, p, bank, split, weights):
+def schedule(ids, stock, *, misses_first):
+    if misses_first:
+        # Consume each reference through the same integrity checks and grader
+        # as a fresh answer. Only then is it safe to prioritize possible gains.
+        for i in range(len(ids)):
+            yield i, "stock"
+        for i in sorted(range(len(ids)), key=lambda i: stock[ids[i]]["grade"] == "passed_public"):
+            yield i, "t6"
+    else:
+        for i in range(len(ids)):
+            for arm in ("stock", "t6") if i % 2 == 0 else ("t6", "stock"):
+                yield i, arm
+
+
+def evaluate(root, p, bank, split, weights, *, early_stop=False):
     held = split == "holdout"
     ids = p[split]
     rows = {"stock": {}, "t6": {}}
-    for i, key in enumerate(ids):
+    misses_first = early_stop and not held and "stock_reference" in p
+    for i, arm in schedule(ids, rows["stock"], misses_first=misses_first):
+        key = ids[i]
         q = bank[key]
         body = payload(p, q)
-        # Alternate arm order and start with fresh runner state on both sides.
-        for arm in ("stock", "t6") if i % 2 == 0 else ("t6", "stock"):
-            if (root / "PAUSE").exists():
-                raise SystemExit(75)
-            tag = f"{split}-{i + 1}-{arm}"
-            path = root / (tag + ".json")
-            fingerprint = digest([p, arm, key, weights, body])
-            if path.exists():
-                answer = json.loads(path.read_text())
-                if (
-                    answer["fingerprint"] != fingerprint
-                    or answer["id"] != key
-                    or answer["arm"] != arm
-                    or answer["request_sha"] != digest(body)
-                    or (
-                        ("receipt_sha" in answer or "previous_plan" in p)
-                        and answer.get("receipt_sha") != receipt_digest(answer)
-                    )
-                ):
-                    raise ValueError("Unmatched prior answer")
-            elif not held and arm == "stock" and "stock_reference" in p:
-                answer = cached_stock(p, tag, key, body)
-                answer["fingerprint"] = fingerprint
-                answer["receipt_sha"] = receipt_digest(answer)
-                write(path, answer)
-            else:
-                print(time.ctime(), tag, "generating", flush=True)
-                write(root / "current.json", dict(tag=tag, started=time.time(), phase="generating"))
-                start = time.monotonic()
-                answer = generate(root, p, 6 if arm == "t6" else 1, tag, body)
-                answer.update(
-                    id=key, arm=arm, seconds=time.monotonic() - start, fingerprint=fingerprint
+        if (root / "PAUSE").exists():
+            raise SystemExit(75)
+        tag = f"{split}-{i + 1}-{arm}"
+        path = root / (tag + ".json")
+        fingerprint = digest([p, arm, key, weights, body])
+        if path.exists():
+            answer = json.loads(path.read_text())
+            if (
+                answer["fingerprint"] != fingerprint
+                or answer["id"] != key
+                or answer["arm"] != arm
+                or answer["request_sha"] != digest(body)
+                or (
+                    ("receipt_sha" in answer or "previous_plan" in p)
+                    and answer.get("receipt_sha") != receipt_digest(answer)
                 )
-                answer["receipt_sha"] = receipt_digest(answer)
-                write(path, answer)
-            if "grade" not in answer:
-                write(root / "current.json", dict(tag=tag, phase="grading", started=time.time()))
-                answer.update(score(q, answer, held))
-                answer["receipt_sha"] = receipt_digest(answer)
-                write(path, answer)
-            print(
-                time.ctime(),
-                tag,
-                answer["tokens"],
-                round(answer["seconds"], 1),
-                answer["grade"],
-                flush=True,
+            ):
+                raise ValueError("Unmatched prior answer")
+        elif not held and arm == "stock" and "stock_reference" in p:
+            answer = cached_stock(p, tag, key, body)
+            answer["fingerprint"] = fingerprint
+            answer["receipt_sha"] = receipt_digest(answer)
+            write(path, answer)
+        else:
+            print(time.ctime(), tag, "generating", flush=True)
+            write(root / "current.json", dict(tag=tag, started=time.time(), phase="generating"))
+            start = time.monotonic()
+            answer = generate(root, p, 6 if arm == "t6" else 1, tag, body)
+            answer.update(
+                id=key, arm=arm, seconds=time.monotonic() - start, fingerprint=fingerprint
             )
-            rows[arm][key] = answer
+            answer["receipt_sha"] = receipt_digest(answer)
+            write(path, answer)
+        if "grade" not in answer:
+            write(root / "current.json", dict(tag=tag, phase="grading", started=time.time()))
+            answer.update(score(q, answer, held))
+            answer["receipt_sha"] = receipt_digest(answer)
+            write(path, answer)
+        print(
+            time.ctime(),
+            tag,
+            answer["tokens"],
+            round(answer["seconds"], 1),
+            answer["grade"],
+            flush=True,
+        )
+        rows[arm][key] = answer
+        if early_stop and not held:
+            bound = elimination_bound(ids, rows["stock"], rows["t6"])
+            if bound and bound["remaining"]:
+                write(root / "screen.json", bound)
+                write(root / "current.json", dict(phase="eliminated", **bound))
+                print("Screen ended", json.dumps(bound), flush=True)
+                return None
     summary = compare(ids, rows["stock"], rows["t6"], held)
     write(root / (split + ".json"), summary)
     return summary
 
 
-def run(root):
+def run(root, *, early_stop=False):
     plan = root / "plan.json"
     if sha(plan) != (root / "plan.sha256").read_text():
         raise ValueError("Plan changed")
@@ -244,7 +269,11 @@ def run(root):
     weights = json.loads((root / "fit-6" / "done.json").read_text())["weights"]
     if any(sha(root / "fit-6" / "adapter" / k) != v for k, v in weights.items()):
         raise ValueError("Checkpoint changed")
-    dev = evaluate(root, p, bank, "dev", weights)
+    dev = evaluate(
+        root, p, bank, "dev", weights, early_stop=early_stop and not (root / "dev.json").exists()
+    )
+    if dev is None:
+        return
     result = dict(dev=dev, holdout=None)
     if dev["improved"]:
         pin = root / "selection.json"
@@ -262,4 +291,6 @@ def run(root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
-    run(parser.parse_args().root.resolve())
+    parser.add_argument("--stop-if-eliminated", action="store_true")
+    args = parser.parse_args()
+    run(args.root.resolve(), early_stop=args.stop_if_eliminated)

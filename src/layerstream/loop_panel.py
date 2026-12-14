@@ -38,11 +38,11 @@ def public_match(qid, raw, output, expected, method):
 def grade_public(question, response):
     import json
 
-    from .livecodebench import extract, run_case
+    from .livecodebench import extract, missing_grade, run_case
 
     code = extract(response)
     if not code:
-        return "unfinished" if response["finish_reason"] != "stop" else "empty"
+        return missing_grade(code)
     method = json.loads(question["metadata"]).get("func_name")
     tests = json.loads(question["public_test_cases"])
     if not tests:

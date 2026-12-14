@@ -89,11 +89,26 @@ def cases(row):
 
 
 def extract(response):
-    if response["finish_reason"] != "stop":
+    if response["finish_reason"] != "stop" or response.get("finish_cause") == "repetition_loop":
         return None
     text = response["text"].rsplit("</think>", 1)[-1]
-    blocks = re.findall(r"```(?:python3?|py)?[ \t]*\r?\n(.*?)```", text, re.S | re.I)
-    return (blocks[-1] if blocks else text).strip()
+    # Treat EOS inside an unfinished final block as incomplete, even after
+    # an earlier draft. A literal fence inside a Python expression is data.
+    opening = re.compile(r"^[ \t]*```(?:python3?|py)?[ \t]*\r?$(?:\n)?", re.M | re.I)
+    closing = re.compile(r"```[ \t]*\r?$", re.M)
+    offset, code = 0, text
+    while start := opening.search(text, offset):
+        end = closing.search(text, start.end())
+        if not end:
+            return None
+        code = text[start.end() : end.start()]
+        offset = end.end()
+    return code.strip()
+
+
+def missing_grade(code):
+    """extract returns None for truncation and an empty string for an empty answer."""
+    return "unfinished" if code is None else "empty"
 
 
 # No tests, answers, host paths, network access, or Docker socket in the guest.
@@ -186,7 +201,7 @@ def matches(output, expected, method):
 def grade_one(row, response, public_only=False):
     code = extract(response)
     if not code:
-        return "unfinished" if response["finish_reason"] != "stop" else "empty"
+        return missing_grade(code)
     method = json.loads(row["metadata"]).get("func_name")
     public, private = cases(row)
     for label, tests in [("public", public), ("private", private)]:

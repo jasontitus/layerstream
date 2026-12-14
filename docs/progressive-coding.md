@@ -103,16 +103,36 @@ done
 
 For an existing study, request a pause with `touch "$study/PAUSE"`. Wait for the worker to report `paused` and exit. Keep the saved state and move the marker aside. Resume with `LAYERSTREAM_DEEPSEEK_DECODE=metal-f32 caffeinate -s .venv/bin/python -u scripts/progress-1017.py "$study"`. Confirm the decoder, cache reuse and resumed step in `fit-6/events.jsonl`. The study keeps the same data and optimizer schedule. Each update now records the trainer's block segment durations and counters. Read wait is part of routed compute time, and background reads overlap GPU work. Avoid adding those times together or interpreting lazy decode submission time as kernel time.
 
+### Screen a change before a long comparison
+
+Start with the short check on a completed contest study. It uses the saved plan, binary, pack and trained adapter. It generates a fresh answer with thinking off, a Python block already open, a 768-token limit and a five-minute HTTP timeout. The first command selects the earliest development question on which both runs reached the completion limit. The second uses an independently authored task and 12 isolated checks. Both keep the results separate from the original study. No tests, prior answers or grading feedback enter the prompt.
+
+```sh
+study=runs/contest-1017
+.venv/bin/python scripts/quick-loop-check.py "$study" stock t6
+.venv/bin/python scripts/quick-loop-check.py "$study" stock t6 --task phaseToll
+```
+
+Inspect the grades before requesting any more runs. Add one of `t6-off` (disable LoopCD), `t3` (reduce the depth of the same checkpoint) or `no-coda` (omit just the trained adjustments on layers 36 and 37) to isolate one change. To test a newly trained follow-up, run its training command with `--fit-only` and pass `entry` or `concise` to the short check. Results and settings are pinned in `quick-check/`. Repeating a command reuses matching results. A changed receipt or configuration stops the check. Keep development diagnostics separate from estimates of generalization, particularly when choosing a task because it previously failed.
+
+Require a new pass on a separate exercise and check for lost passes before investing in another long comparison. A shorter submission or a lower validation loss alone is insufficient. The short prompt changes decoding, so it cannot establish an improvement at high reasoning effort.
+
+For a new locked comparison, run `scripts/progress-1017.py "$study" --stop-if-eliminated`. With a matching stock reference, the grader first verifies and regrades the saved stock answers, then tries the misses before the passes. With fresh controls it alternates the arms as before. After each development grade, it checks whether even a perfect finish could still give T=6 more passes with no more incomplete answers than stock. If that becomes impossible, it records the bounds in `screen.json`, shows the number skipped and leaves the holdout closed. Run again without the flag to complete the panel from saved answers. A partial screen is never a completed score. The flag does not shorten holdout evaluation.
+
+The grader treats a length cutoff, an unclosed final Python block or a Sushi repetition cutoff as unfinished. A forced end to repetitive reasoning can still yield a valid program. The dashboard reports this separately.
+
 ### Disentangling depth, adapter placement and training data
 
 The follow-up to the 1017 contest study lives under the study's `followup/` directory. Run each command in its own process after the main study is complete. The preparation step may run earlier. It checks the training rows again before every fit, since more answers may have become available. Keep Docker running and use the same MLX environment, pack, binary and study directory.
 
 ```sh
 study=runs/contest-1017
-for step in verify prepare base entry concise; do
+for step in verify prepare; do
   .venv/bin/python -u scripts/loop-followup.py "$study" "$step" || break
 done
 ```
+
+Choose each longer experiment explicitly. Run `scripts/loop-followup.py "$study" base` for the four controls. The `entry` and `concise` actions each train and evaluate one candidate unless you pass `--fit-only`. All three sets of answers are required for the combined report.
 
 Four independently authored tasks cover circular windows, constrained walks, interval optimization and tree paths. Only the problem and method signature go into the model prompt. These are diagnostics on generated code, with a smaller budget of 3,584 completion tokens including up to 2,048 reasoning tokens. Each pass requires a completed submission and all 12 small Docker checks. The tests target behavior and do not establish asymptotic efficiency. Use the full budget for the main LiveCodeBench comparison.
 

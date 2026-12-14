@@ -123,7 +123,7 @@ def train(root, p, depth):
     write(out / "done.json", dict(weights=result, elapsed_s=time.monotonic() - start + offset))
 
 
-def study(root, p):
+def study(root, p, *, early_stop=False):
     pause = root / "PAUSE"
     with (root / "worker.lock").open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -166,12 +166,18 @@ def study(root, p):
                     "-u",
                     str(Path(__file__).with_name("grade-progression.py")),
                     str(root),
+                    *(["--stop-if-eliminated"] if early_stop else []),
                 ],
                 stdin=subprocess.DEVNULL,
             )
             if job.returncode == 75:
                 return status("paused")
             job.check_returncode()
+            if (
+                early_stop
+                and json.loads((root / "current.json").read_text())["phase"] == "eliminated"
+            ):
+                return status("eliminated")
             status("complete")
         except BaseException:
             status("interrupted")
@@ -182,6 +188,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("--stage", type=int, choices=[3, 4, 5, 6])
+    parser.add_argument(
+        "--stop-if-eliminated",
+        action="store_true",
+        help="Stop development when even a perfect finish cannot qualify",
+    )
     args = parser.parse_args()
     root = args.root.resolve()
     plan = root / "plan.json"
@@ -200,4 +211,4 @@ if __name__ == "__main__":
     if args.stage:
         train(root, p, args.stage)
     else:
-        study(root, p)
+        study(root, p, early_stop=args.stop_if_eliminated)

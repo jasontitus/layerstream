@@ -15,7 +15,7 @@ from concise_methods import examples
 from loop_diagnostics import NAMES, cases, question
 
 from layerstream.deepseek_eval import sha
-from layerstream.livecodebench import extract, run_case
+from layerstream.livecodebench import extract, missing_grade, run_case
 from layerstream.progression import digest, pack_stamp, payload, receipt_digest
 
 HERE = Path(__file__).resolve().parent
@@ -187,7 +187,7 @@ def prepare(root, out, trial):
 def grade(name, answer):
     code = extract(answer)
     if not code:
-        return ("unfinished" if answer["finish_reason"] != "stop" else "empty"), 0
+        return missing_grade(code), 0
     passed = 0
     for args, expected in cases(name):
         result = run_case(code, name, raw(args))
@@ -312,7 +312,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
     parser.add_argument("action", choices=["verify", "prepare", "base", "entry", "concise"])
+    parser.add_argument("--fit-only", action="store_true", help="Stop before long generation")
     args = parser.parse_args()
+    if args.fit_only and args.action not in ("entry", "concise"):
+        parser.error("--fit-only requires entry or concise")
     root = args.root.resolve()
     out = root / "followup"
     out.mkdir(exist_ok=True)
@@ -341,6 +344,8 @@ def main():
             )
             if not (target / "fit-6" / "done.json").exists():
                 raise SystemExit(75)
+            if args.fit_only:
+                return
         evaluate(root, out, args.action)
 
 

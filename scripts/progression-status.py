@@ -54,6 +54,8 @@ def page(root):
         phase = f"{current['phase']} {current['tag']} · {elapsed(time.time() - current['started'])}"
         if current["phase"] == "generating":
             phase += generation_progress(root, current, plan["max_tokens"])
+    if phase == "eliminated":
+        phase = f"Screen ended · T=6 cannot qualify · {current['remaining']} generations skipped"
     contest = "previous_plan" in plan
     title = "Contest coding · T=6" if contest else "Progressive coding study"
     description = (
@@ -70,7 +72,7 @@ def page(root):
         )
         + f"Validation loss uses {plan.get('validation_rows', 4)} separate tasks."
     )
-    if worker and worker["phase"] not in {"paused", "complete", "interrupted"}:
+    if worker and worker["phase"] not in {"paused", "complete", "interrupted", "eliminated"}:
         try:
             os.kill(worker["pid"], 0)
         except ProcessLookupError:
@@ -114,7 +116,7 @@ def page(root):
                 if not (root / "selection.json").exists()
                 else "Final comparison underway"
             )
-            if (root / "results.json").exists():
+            if (root / "results.json").exists() or worker.get("phase") == "eliminated":
                 msg = "Unused because the development rule was not met"
             boards.append(heading + f"<p>{msg}.</p>")
             continue
@@ -135,6 +137,10 @@ def page(root):
                 css = "yes" if passed else ("no" if "grade" in a else "")
                 timing = "cached" if "cached_generation_s" in a else elapsed(a["seconds"])
                 reason = " · reasoning cap" if a.get("reasoning_capped") else ""
+                if a.get("reasoning_repetition"):
+                    reason += " · repetitive reasoning"
+                if a.get("finish_cause") == "repetition_loop":
+                    reason += " · repetitive answer cut short"
                 cells.append(
                     f'<td><details><summary class="{css}">{escape(grade.replace("_", " "))} · {a["tokens"]:,} tokens · {timing}{reason}</summary><pre>{escape(a["text"])}</pre></details></td>'
                 )
