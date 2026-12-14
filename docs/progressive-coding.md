@@ -102,3 +102,23 @@ done
 ```
 
 For an existing study, request a pause with `touch "$study/PAUSE"`. Wait for the worker to report `paused` and exit. Keep the saved state and move the marker aside. Resume with `LAYERSTREAM_DEEPSEEK_DECODE=metal-f32 caffeinate -s .venv/bin/python -u scripts/progress-1017.py "$study"`. Confirm the decoder, cache reuse and resumed step in `fit-6/events.jsonl`. The study keeps the same data and optimizer schedule. Each update now records the trainer's block segment durations and counters. Read wait is part of routed compute time, and background reads overlap GPU work. Avoid adding those times together or interpreting lazy decode submission time as kernel time.
+
+### Disentangling depth, adapter placement and training data
+
+The follow-up to the 1017 contest study lives under the study's `followup/` directory. Run each command in its own process after the main study is complete. The preparation step may run earlier. It checks the training rows again before every fit, since more answers may have become available. Keep Docker running and use the same MLX environment, pack, binary and study directory.
+
+```sh
+study=runs/contest-1017
+for step in verify prepare base entry concise; do
+  .venv/bin/python -u scripts/loop-followup.py "$study" "$step" || break
+done
+```
+
+Four independently authored tasks cover circular windows, constrained walks, interval optimization and tree paths. Only the problem and method signature go into the model prompt. These are diagnostics on generated code, with a smaller budget of 3,584 completion tokens including up to 2,048 reasoning tokens. Each pass requires a completed submission and all 12 small Docker checks. The tests target behavior and do not establish asymptotic efficiency. Use the full budget for the main LiveCodeBench comparison.
+
+- The baseline phase rotates stock, T=3 and T=6 using the same trained checkpoint for both recurrent arms. A fourth run uses the T=6 core and entry with the LoRA on layers 36–37 omitted. The base layers still run.
+- Both new candidates begin with the same contest checkpoint and a fresh optimizer. They share the model-bound input cache. Neither candidate continues from the other.
+- The entry experiment repeats the 15 contest training examples with LoRA learning rate zero. It ties each stream's gates, increases the entry and gate learning rates, enables partial carry dropout and span elision, and removes the one-sided penalty for ending reasoning early. The export check requires identical core and coda weight hashes and changed entry weights. This tests a recipe as a whole. It cannot attribute a gain to any single hyperparameter.
+- The concise experiment uses 12 independently authored short method exercises with direct code-only completions. The reference programs must pass 144 isolated checks. This arm updates both the loop entries and LoRA, and tests whether short examples transfer to reasoning-mode generation.
+
+Keep these trials outside the original model-selection rule. Compare exact task wins and losses. Advance a new checkpoint to extra project tests only if it beats both stock and the original T=6 on the four diagnostic tasks, keeps all original T=6 passes and has no unfinished answers. If both qualify, prefer more passes, then fewer total generated tokens. This is a screening decision only. It does not establish a benchmark improvement or open a holdout. Keep the source checkpoint even if a new one qualifies.

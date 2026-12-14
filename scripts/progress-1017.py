@@ -66,9 +66,10 @@ def train(root, p, depth):
         gate_mult=p["gate_mult"],
         lr=p["lr"],
         resume_stage=out.exists(),
-        checkpoint_interval=3,
+        checkpoint_interval=p.get("checkpoint_interval", 3),
         pause_file=root / "PAUSE",
-        skip_initial=not first,
+        skip_initial=not first or p.get("skip_initial", False),
+        entry_only=p.get("entry_only", False),
     )
     a.val_data = a.validation
     check = Guard(load(p["bank"], entire=True)).scan(a)
@@ -111,6 +112,13 @@ def train(root, p, depth):
     if not exports or exports[-1]["entry_steps"] != {i: a.steps for i in range(1, depth)}:
         raise ValueError("Expected all transitions to train")
     result = verify(out / "adapter", depth)
+    if a.entry_only:
+        for kind in ("core", "coda"):
+            key = kind + "/adapter.safetensors"
+            if result[key] != weights[key]:
+                raise ValueError(f"Entry-only trial changed {kind} weights")
+        if result["entry.safetensors"] == weights["entry.safetensors"]:
+            raise ValueError("No entry change")
     log("complete")
     write(out / "done.json", dict(weights=result, elapsed_s=time.monotonic() - start + offset))
 
@@ -149,6 +157,8 @@ def study(root, p):
                 job.check_returncode()
             if pause.exists():
                 return status("paused")
+            if p.get("training_only"):
+                return status("complete")
             status("comparison")
             job = subprocess.run(
                 [

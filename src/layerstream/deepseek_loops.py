@@ -152,6 +152,26 @@ def fit(args, log):
         return _fit(args, log, mode)
 
 
+def optimizer_settings(args):
+    """The entry-only arm keeps the inherited core and coda exactly fixed."""
+    if not getattr(args, "entry_only", False):
+        return {"lora_lr": args.lr * 0.3}
+    # freeze_lora_steps also disables carry dropout and span elision in LoopSFT.
+    # A zero rate keeps both LoRA matrices unchanged while allowing those losses.
+    return dict(
+        lora_lr=0.0,
+        gm_lr_mult=6.0,
+        warmup_frac=0.1,
+        lam_kl=0.1,
+        kl_stride=64,
+        tie_stream_gates=True,
+        anchor_dropout=0.35,
+        partial_anchor_dropout=True,
+        cot_elision_prob=0.35,
+        cot_elision_frac=0.20,
+    )
+
+
 def _fit(args, log, mode):
     import mlx.core as mx
     from exl3_mlx import block, loop, loop_sft
@@ -238,7 +258,7 @@ def _fit(args, log, mode):
         seed=args.seed,
         lr=args.lr,
         gate_lr_mult=args.gate_mult,
-        lora_lr=args.lr * 0.3,
+        **optimizer_settings(args),
         warmstart_loop=str(args.adapter),
         warmstart_entry=str(args.adapter),
         prog_margin_w=1.0,
@@ -286,6 +306,8 @@ def _fit(args, log, mode):
         segments = dict(getattr(block, "PROF", {}))
         counters = dict(getattr(block, "STATS", {}))
         metrics = trainer.train_step()
+        if getattr(args, "entry_only", False):
+            metrics["lora_lr"] = config.lora_lr
         metrics["block_seconds"] = {
             k: v - segments.get(k, 0) for k, v in getattr(block, "PROF", {}).items()
         }
