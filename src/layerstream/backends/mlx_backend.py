@@ -35,16 +35,20 @@ from ..quant_cache import LayerPingPongBuffer, PackedBoundaryCache
 from ..quants import TensorSensitivitySpec, classify_tensor_sensitivity, solve_rco_bit_allocation
 from ..shards import SafetensorsShardStreamer, bf16_u16_to_f32, f32_to_bf16_u16
 from .base import StreamingBackend
+from .mlx_device import on_mlx_cuda, to_device
 
 _EXPERT_PROJ_RE = re.compile(r"^(.*mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
 
 
 def _u16_to_mlx_bf16(mx: Any, u16_arr: np.ndarray) -> Any:
-    """Zero-`float32` conversion from raw IEEE BF16 `uint16` bit-patterns into `mx.bfloat16`."""
+    """Zero-`float32` conversion from raw IEEE BF16 `uint16` bit-patterns into `mx.bfloat16`.
+
+    On MLX CUDA the result is copied to device memory (see `mlx_device`).
+    """
     contig = np.ascontiguousarray(u16_arr, dtype=np.uint16)
     if hasattr(mx, "view"):
-        return mx.view(mx.array(contig), mx.bfloat16)
-    return mx.array(bf16_u16_to_f32(contig), dtype=mx.bfloat16)
+        return to_device(mx.view(mx.array(contig), mx.bfloat16))
+    return to_device(mx.array(bf16_u16_to_f32(contig), dtype=mx.bfloat16))
 
 
 def _mlx_bf16_to_u16(mx: Any, arr_mx: Any) -> np.ndarray:
@@ -631,7 +635,7 @@ class MLXStreamingBackend(StreamingBackend):
             raw_rel: dict[str, tuple[Any, str]] = {}
             for tname, arr, dt in self.streamer.iter_tensors_raw(layer_keys):
                 rel = self._strip_layer_prefix(tname, layer_idx)
-                mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else mx.array(arr)
+                mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else to_device(mx.array(arr))
                 raw_rel[rel] = (mx_val, dt)
             layer = self._apply_selective_prequant(layer, raw_rel)
             del raw_rel
@@ -749,7 +753,7 @@ class MLXStreamingBackend(StreamingBackend):
             raw_emb: dict[str, tuple[Any, str]] = {}
             for tname, arr, dt in self.streamer.iter_tensors_raw(self.streamer.keys_for_non_layer("embed")):
                 rel = tname.split("embed_tokens.")[-1] if "embed_tokens." in tname else tname
-                mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else mx.array(arr)
+                mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else to_device(mx.array(arr))
                 raw_emb[rel] = (mx_val, dt)
             emb_mod = self._apply_selective_prequant(emb_mod, raw_emb)
         else:
@@ -773,7 +777,7 @@ class MLXStreamingBackend(StreamingBackend):
                         if "hyper_connection_mixer." in tname
                         else tname
                     )
-                    mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else mx.array(arr)
+                    mx_val = _u16_to_mlx_bf16(mx, arr) if dt == "BF16" else to_device(mx.array(arr))
                     if rel in raw_n:
                         raise ValueError(f"Duplicate output mixer tensor {rel}")
                     raw_n[rel] = (mx_val, dt)
@@ -1535,6 +1539,12 @@ class MLXStreamingBackend(StreamingBackend):
             )
 
         self._check_memory_limit(f"train_step_{step}")
+        if on_mlx_cuda():
+            # MLX CUDA frees into the driver's async memory pool, which MLX's cache statistics and
+            # limits do not see. With a new sequence length every row, the pool kept ~1 GiB per
+            # shape until a 24 GiB GPU spilled to host memory (1.6 s -> 13-17 s steps). Trimming it
+            # each step holds the device at ~8.4 GiB for about 8% step time.
+            mx.clear_cache()
         out_stats: dict[str, Any] = {
             **({"native": native_stats} if native_stats else {}),
             **({"phone": phone_stats} if config.phone_gradient else {}),
@@ -2025,7 +2035,7 @@ class MLXStreamingBackend(StreamingBackend):
             return
         if peak_b > self.memory_limit_bytes:
             raise MemoryError(
-                f"MLX Metal peak memory {peak_b / (1024**3):.3f} GiB exceeded hard limit "
+                f"MLX peak memory {peak_b / (1024**3):.3f} GiB exceeded hard limit "
                 f"{self.memory_limit_bytes / (1024**3):.3f} GiB (target_memory_gb={self.target_memory_gb}) "
                 f"at stage {stage!r}"
             )

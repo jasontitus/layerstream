@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from collections import defaultdict
 from importlib.util import find_spec
 from pathlib import Path
@@ -326,7 +327,13 @@ def preflight(
                 if find_spec(package) is None:
                     hint = {
                         "exl3_mlx": " Add mlx-stq-trainer/src to PYTHONPATH.",
-                        "mlx_vlm": " Run uv sync --extra inkling.",
+                        "mlx_vlm": (
+                            " Run uv sync --extra inkling."
+                            if sys.platform == "darwin"
+                            # The inkling extra is Apple-only; Linux needs the MLX CUDA build.
+                            else " Run uv pip install 'mlx[cuda12]==0.32.5' 'mlx-lm==0.32.2'"
+                            " 'mlx-vlm==0.8.4'."
+                        ),
                     }.get(package, "")
                     issues.append(f"Missing Python module {package}." + hint)
 

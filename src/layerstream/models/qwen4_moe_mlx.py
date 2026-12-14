@@ -33,6 +33,8 @@ from mlx_lm.models.base import (
 from mlx_lm.models.cache import ArraysCache, KVCache
 from mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
+from ..backends.mlx_device import on_mlx_cuda
+
 _SPLITMIX_GAMMA = 0x9E3779B97F4A7C15
 _SPLITMIX_M1 = 0xBF58476D1CE4E5B9
 _SPLITMIX_M2 = 0x94D049BB133111EB
@@ -493,6 +495,11 @@ class GatedResidual(nn.Module):
         return mixed_input, hyper_input, inject
 
 
+def _cuda_unquantized_gather(proj) -> bool:
+    """True for unquantized experts on MLX CUDA, whose gather_mm needs dtype-specific sorting."""
+    return isinstance(proj, SwitchLinear) and on_mlx_cuda()
+
+
 class SafeSwitchGLU(SwitchGLU):
     """`SwitchGLU` with `stop_gradient` on both routing AND token-sort/unsort indices (`S * top_k >= 64`)."""
 
@@ -521,6 +528,13 @@ class SafeSwitchGLU(SwitchGLU):
 
         x_exp = mx.expand_dims(x, (-2, -3))
         do_sort = indices.size >= 64
+        hint = True
+        if _cuda_unquantized_gather(self.gate_proj):
+            # MLX 0.32.5 CUDA (sm_86): unquantized gather_mm fails for FP32 with the sorted hint
+            # and for unsorted FP16 (and BF16 with transposed weights).
+            # Always sort half precision; sort FP32 for the deterministic backward without the hint.
+            do_sort = do_sort or x.dtype != mx.float32
+            hint = x.dtype != mx.float32
         idx = indices
         inv_order = None
         if do_sort:
@@ -536,9 +550,10 @@ class SafeSwitchGLU(SwitchGLU):
             x_exp = repeated.flatten(0, 1)[order]
             idx = mx.stop_gradient(flat_idx[order])
 
-        x_up = self.up_proj(x_exp, idx, sorted_indices=do_sort)
-        x_gate = self.gate_proj(x_exp, idx, sorted_indices=do_sort)
-        out = self.down_proj(self.activation(x_up, x_gate), idx, sorted_indices=do_sort)
+        sorted_hint = do_sort and hint
+        x_up = self.up_proj(x_exp, idx, sorted_indices=sorted_hint)
+        x_gate = self.gate_proj(x_exp, idx, sorted_indices=sorted_hint)
+        out = self.down_proj(self.activation(x_up, x_gate), idx, sorted_indices=sorted_hint)
         if do_sort and inv_order is not None:
             out = mx.unflatten(out[inv_order], 0, indices.shape)
         return out.squeeze(-2)

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -10,25 +12,60 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ..backends.mlx_device import on_mlx_cuda, to_device
+
+
+def relative_bias(scores, size, sliding, extent):
+    """Map [B, H, L, extent] biases by backward distance to a [B, H, L, size] additive mask.
+
+    Equivalent bit for bit to gathering column clip(q - s) with take_along_axis, using only
+    layout ops: each reversed row is zero-padded to `size + extent` and re-read with one less
+    column per row, which shifts row q right by q and puts distance d at column q - d. The
+    padding supplies the zero bias past `extent`. It is differentiable and avoids the
+    [B, H, L, size] index tensor (108 ms -> 12 ms on an RTX 3090 at 3,584 tokens).
+    Requires an uncached query block (query q at key position q) with L <= size.
+    """
+    batch, heads, length, width_in = scores.shape
+    if width_in != extent or length > size:
+        raise ValueError("relative_bias expects [B, H, L, extent] scores with L <= size")
+    width = size + extent
+    padded = mx.pad(scores[..., ::-1], [(0, 0), (0, 0), (0, 0), (0, width - extent)])
+    flat = padded.reshape(batch, heads, length * width)[..., : length * (width - 1)]
+    bias = flat.reshape(batch, heads, length, width - 1)[..., extent - 1 : extent - 1 + size]
+    distance = mx.arange(length)[:, None] - mx.arange(size)[None, :]
+    masked = distance < 0
+    if sliding:
+        masked = masked | (distance >= sliding)
+    return mx.where(masked, mx.array(-1e30, scores.dtype), bias)
+
 
 def relative_mask(rel, proj, q_offset, size, sliding, extent, left_padding=None, shape_ref=None):
     """Differentiable uncached relative bias. The fused inference kernel has no VJP."""
     if q_offset != 0 or left_padding is not None:
         raise ValueError("Inkling SFT needs unpadded, uncached attention")
-    distance = mx.arange(rel.shape[1])[:, None] - mx.arange(size)[None, :]
     scores = (rel @ proj).transpose(0, 2, 1, 3)
-    bias = mx.take_along_axis(scores, mx.clip(distance, 0, extent - 1)[None, None], axis=-1)
-    bias = mx.where(distance >= extent, 0, bias)
-    masked = distance < 0
-    if sliding:
-        masked = masked | (distance >= sliding)
-    return mx.where(masked, -1e30, bias).astype(rel.dtype)
+    return relative_bias(scores, int(size), int(sliding), int(extent)).astype(rel.dtype)
+
+
+def cuda_inference_mask(original):
+    """Wrap mlx-vlm's banded mask: its fused kernel is Metal-only and the generic gather is slow."""
+
+    def mask(rel, proj, q_offset, size, sliding, extent, left_padding=None, shape_ref=None):
+        if int(q_offset) != 0 or left_padding is not None or rel.shape[1] > int(size):
+            return original(rel, proj, q_offset, size, sliding, extent, left_padding, shape_ref)
+        return relative_mask(rel, proj, 0, size, sliding, extent)
+
+    return mask
 
 
 class Readout(nn.Module):
     def __init__(self, cfg, weight):
         super().__init__()
-        self.weight = weight
+        # Each CE chunk promotes the BF16 head to FP32 for the matmul. On MLX CUDA the backward
+        # pass keeps those 1.85 GiB copies of a 201k x 2,304 head live together: a 4,096-token
+        # step peaked at 24.2 GiB and spilled to host memory (31 s). Holding one exact FP32 copy
+        # costs 0.93 GiB more and gives a 15.3 GiB, 1.8 s step with the same logits.
+        self.weight = weight.astype(mx.float32) if on_mlx_cuda() else weight
         self.cap = cfg.final_logit_softcapping
         self.vocab = cfg.unpadded_vocab_size
 
@@ -37,6 +74,120 @@ class Readout(nn.Module):
         if self.cap:
             y = self.cap * mx.tanh(y / self.cap)
         return y[..., : self.vocab]
+
+
+def expert_mode() -> str:
+    """Return "dense" on MLX CUDA and "quantized" elsewhere; LAYERSTREAM_INKLING_EXPERTS overrides.
+
+    With device-resident weights, one 3,584-token Inkling 2 Mini expert pass on an RTX 3090
+    takes ~250 ms through the NVFP4 gather kernel and ~25 ms as sorted BF16 gather_mm.
+    """
+    requested = os.environ.get("LAYERSTREAM_INKLING_EXPERTS", "auto").strip().lower()
+    if requested in ("dense", "quantized"):
+        return requested
+    if requested != "auto":
+        raise ValueError("LAYERSTREAM_INKLING_EXPERTS must be auto, dense or quantized")
+    return "dense" if on_mlx_cuda() else "quantized"
+
+
+def dense_expert_weight_supported(proj) -> bool:
+    """Only quantized experts take the slow gather kernel; unquantized ones keep native precision."""
+    kind = type(proj).__name__
+    return kind in ("QuantizedSwitchLinear", "ScaledQuantizedSwitchLinear") and (
+        "pre_quant_scale" not in proj
+    )
+
+
+def dense_expert_weight(proj):
+    """Return (BF16 expert weights [experts, out, in], FP32 per-expert output factor or None).
+
+    NVFP4 codes times their FP8 block scales are exact in BF16, so dequantizing straight to
+    BF16 loses nothing and needs no FP32 copy. The per-expert global scale stays in FP32 and
+    is applied to each route's output, as the quantized projection does.
+    """
+    if not dense_expert_weight_supported(proj):
+        return None, None
+    weight = mx.dequantize(
+        proj.weight,
+        proj.scales,
+        proj.get("biases"),
+        group_size=proj.group_size,
+        bits=proj.bits,
+        mode=proj.mode,
+        dtype=mx.bfloat16,
+    )
+    factor = None
+    if type(proj).__name__ == "ScaledQuantizedSwitchLinear":
+        scale = proj.global_scale.astype(mx.float32).reshape(-1)
+        scale = mx.broadcast_to(scale, (weight.shape[0],))
+        factor = proj.apply_scale(mx.ones_like(scale), scale)
+    return weight, factor
+
+
+class DenseExperts(nn.Module):
+    """Routed GLU experts as sorted BF16 gather_mm in place of the quantized gather kernels.
+
+    Resident mode dequantizes once (1.9 GiB per Mini layer) for briefly loaded prefix layers.
+    Otherwise each call dequantizes, so pinned suffix layers keep their packed size and
+    checkpointing releases the BF16 copy. MLX CUDA's unquantized gather_mm fails for some
+    unsorted inputs, so routes are always sorted.
+    """
+
+    NAMES = ("up_proj", "gate_proj", "down_proj")
+
+    def __init__(self, switch, resident):
+        super().__init__()
+        self.activation = switch.activation
+        self.resident = resident
+        projections = [getattr(switch, name) for name in self.NAMES]
+        self.bias = [p.bias if "bias" in p else None for p in projections]
+        if resident:
+            pairs = [dense_expert_weight(p) for p in projections]
+            self.dense = [w for w, _ in pairs]
+            self.factors = [f for _, f in pairs]
+        else:
+            # Not named *_proj so SparseMoE's NVFP4 decode check never selects .masked().
+            self.packed = projections
+        self.freeze()
+
+    @classmethod
+    def supports(cls, switch):
+        return all(
+            hasattr(switch, name) and dense_expert_weight_supported(getattr(switch, name))
+            for name in cls.NAMES
+        )
+
+    def weights(self):
+        if self.resident:
+            return list(zip(self.dense, self.factors))
+        return [dense_expert_weight(p) for p in self.packed]
+
+    def __call__(self, x, indices, weights=None, shared=None, residual=None):
+        if weights is not None or shared is not None or residual is not None:
+            raise ValueError("DenseExperts returns unweighted routes for SparseMoE")
+        up_w, gate_w, down_w = self.weights()
+        routes = indices.shape[-1]
+        flat = mx.stop_gradient(indices.reshape(-1))
+        order = mx.stop_gradient(mx.argsort(flat))
+        inverse = mx.stop_gradient(mx.argsort(order))
+        idx = flat[order]
+        # Gather a permutation of repeated tokens, as SafeSwitchGLU does, so the backward
+        # pass writes each slot once instead of scattering `routes` gradients per token.
+        tokens = x.reshape(-1, x.shape[-1])
+        repeated = mx.broadcast_to(tokens[:, None], (tokens.shape[0], routes, tokens.shape[-1]))
+        rows = repeated.reshape(-1, 1, tokens.shape[-1])[order].astype(mx.bfloat16)
+
+        def project(h, dense, bias):
+            w, factor = dense
+            out = mx.gather_mm(h, w.swapaxes(-1, -2), rhs_indices=idx, sorted_indices=True)
+            if factor is not None:
+                out = (out.astype(mx.float32) * factor[idx][:, None, None]).astype(mx.bfloat16)
+            return out if bias is None else out + bias[idx][:, None, :].astype(out.dtype)
+
+        up = project(rows, up_w, self.bias[0])
+        gate = project(rows, gate_w, self.bias[1])
+        out = project(self.activation(up, gate), down_w, self.bias[2])
+        return out[inverse].reshape(*indices.shape, -1).astype(x.dtype)
 
 
 class Inkling:
@@ -76,6 +227,7 @@ class Inkling:
             and "language_model.model.embed_tokens.weight" not in streamer.weight_map
         ):
             raise ValueError("Expected publisher Inkling 2 or unpacked MLX-VLM text weights")
+        self.experts = expert_mode()
         self.quant = {}
         if self.published:
             meta = json.loads((streamer.model_dir / "hf_quant_config.json").read_text())
@@ -87,10 +239,11 @@ class Inkling:
         weights = {}
         for key, array, dtype in self.s.iter_tensors_raw(keys):
             value = mx.array(array)
-            weights[key] = value.view(mx.bfloat16) if dtype == "BF16" else value
+            weights[key] = to_device(value.view(mx.bfloat16) if dtype == "BF16" else value)
         return self.model.sanitize(self.mapper, weights) if self.published else weights
 
-    def layer(self, index):
+    def layer(self, index, resident=False):
+        """Load one frozen decoder layer. `resident` keeps dense experts for repeated prefix rows."""
         from mlx_vlm.quantization.nvfp4 import replace_scaled_quantized_linears
 
         layer = self.language.DecoderLayer(self.cfg, index)
@@ -113,16 +266,30 @@ class Inkling:
             from .inkling_pack import projections
 
             for path, view in projections(self.s, index):
-                weights[path] = mx.array(np.ascontiguousarray(view))
+                weights[path] = to_device(mx.array(np.ascontiguousarray(view)))
         if self.published:
             nn.quantize(
                 layer, class_predicate=lambda path, mod: self.quant.get(prefix + path, False)
             )
             replace_scaled_quantized_linears(layer, weights)
         layer.load_weights(list(weights.items()), strict=True)
+        moe = getattr(layer, "mlp", None)
+        switch = getattr(moe, "switch_mlp", None)
+        if self.experts == "dense" and switch is not None and DenseExperts.supports(switch):
+            moe.switch_mlp = DenseExperts(switch, resident=resident)
         layer.freeze()
         mx.eval(layer.parameters())
         return layer
+
+    def inference_mask(self):
+        """On MLX CUDA, build prefix attention masks with `relative_bias` instead of a gather."""
+        if not on_mlx_cuda():
+            return nullcontext()
+        return patch.object(
+            self.language,
+            "banded_additive_mask",
+            cuda_inference_mask(self.language.banded_additive_mask),
+        )
 
     def globals(self, ending=False):
         names = (
@@ -157,7 +324,13 @@ class Inkling:
         # Budget extra buffers for Mini's initial stack, FP32 cross-pass bank
         # and the concatenated boundary. Layer workspaces are per row.
         state_bytes = self.cfg.hidden_size * (self.streams + 8) * 2
-        max_tokens = max(1, (256 << 20) // state_bytes)
+        state_cap = 256 << 20
+        limit = getattr(backend, "memory_limit_bytes", None)
+        if self.experts == "dense" and limit:
+            # Dense experts make each row cheap, so layer reads dominate. Group more rows per
+            # read within a quarter of the device budget (about 5 GiB of a 20 GiB limit).
+            state_cap = max(state_cap, int(limit) // 4)
+        max_tokens = max(1, state_cap // state_bytes)
         batches = []
         start = total = 0
         for index, tokens in enumerate(token_rows):
@@ -186,7 +359,7 @@ class Inkling:
             del weights
 
             for visit, i in enumerate(self.prefix):
-                layer = self.layer(i)
+                layer = self.layer(i, resident=True)
                 for row in rows:
                     if self.cfg.loop_config and i == 6:
                         if visit == 6:
@@ -199,7 +372,8 @@ class Inkling:
                     if row.bank is not None:
                         scores = queries[i - 6] @ row.bank.swapaxes(-1, -2)
                         message = mx.softmax(scores * row.x.shape[-1] ** -0.5, axis=-1) @ row.bank
-                    row.x = layer(row.x, row.blocks, messages=message)
+                    with self.inference_mask():
+                        row.x = layer(row.x, row.blocks, messages=message)
                     mx.eval(row.x, *row.blocks)
                 del layer
                 backend._check_memory_limit(f"inkling_prefix_visit_{visit}")
