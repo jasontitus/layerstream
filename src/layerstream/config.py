@@ -212,6 +212,24 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         recommended_freeze_tail=2,
         native_quant="mxfp4",
     ),
+    "inkling-2-small": ModelSpec(
+        model_id="thinkingmachines/Inkling-2-Small",
+        model_type="inkling2",
+        hc_streams=9,  # embedding, seven completed blocks and the final partial block
+        num_layers=48,
+        hidden_size=4608,
+        intermediate_size=2304,
+        vocab_size=201024,
+        num_attention_heads=48,
+        num_key_value_heads=8,
+        total_params_b=594.05,
+        active_params_b=18.2,
+        num_experts=384,
+        num_experts_per_tok=8,
+        expert_intermediate_size=2304,
+        min_safe_boundary=47,
+        native_quant="nvfp4",
+    ),
     "inkling-2-mini": ModelSpec(
         model_id="thinkingmachines/Inkling-2-Mini",
         model_type="inkling2_loop_text",
@@ -299,6 +317,32 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
 }
 
 
+# Same trunk dimensions as Flash 1017. The publisher pack uses FP4 experts
+# and FP8 projections, and is not a Sushi STQ checkpoint.
+MODEL_PRESETS["deepseek-v4.1-1214"] = dataclasses.replace(
+    MODEL_PRESETS["deepseek-v4.1-1017"],
+    model_id="deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    min_safe_boundary=39,
+)
+
+
+def lora_targets(model_type: str, sites: str) -> list[str]:
+    """Map a named override to projections before any expensive cache build."""
+    if model_type.startswith("deepseek"):
+        raise ValueError("DeepSeek uses fixed wq_a and wo_b sites. Omit --lora-sites.")
+    if sites == "attention":
+        return ["q_proj", "k_proj", "v_proj", "o_proj"]
+    if sites == "mlp":
+        if model_type.startswith("inkling"):
+            raise ValueError("Inkling supports attention adapters only.")
+        return ["gate_proj", "up_proj", "down_proj"]
+    raise ValueError(f"Unsupported LoRA sites: {sites}")
+
+
+def supports_direct_answers(model_type: str) -> bool:
+    return model_type.startswith(("qwen4", "inkling2_loop")) or model_type in {"llama", "qwen2"}
+
+
 def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
     """Inspect a local model folder, preset key, or HF-style ID and return a normalized ModelSpec."""
     p = Path(model_path_or_id).expanduser()
@@ -308,11 +352,20 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
         for preset_key, spec in MODEL_PRESETS.items():
             if key == preset_key or key == spec.model_id.lower():
                 return dataclasses.replace(spec, model_id=model_path_or_id)
+        if "qwen4-35b-a3b" in key and "stq" in key and "4bpw" in key:
+            return dataclasses.replace(
+                MODEL_PRESETS["qwen4-35b-a3b"], model_id=model_path_or_id, native_quant="stq_4",
+            )
+        if "inkling-2-small" in key:
+            return dataclasses.replace(
+                MODEL_PRESETS["inkling-2-small"], model_id=model_path_or_id,
+                native_quant="mlx_affine4" if "oq4e" in key else "nvfp4",
+            )
         if "deepseek-v4" in key or "deepseek_v4" in key or "dsv41" in key:
             base = (
                 MODEL_PRESETS["deepseek-v4.1-stq-1.75bpw"]
                 if "stq" in key or "1.75" in key
-                else MODEL_PRESETS["deepseek-v4.1-1017"]
+                else MODEL_PRESETS["deepseek-v4.1-1214" if "1214" in key else "deepseek-v4.1-1017"]
             )
             native_q = "exl3" if "exl3" in key else ("gsq_rco" if "rco" in key else base.native_quant)
             if "2.7bpw" in key and "stq" in key:
@@ -383,6 +436,21 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
         if m_type.startswith("inkling2_loop"):
             native_quant = "nvfp4"
             min_safe_boundary, hc_streams = 18, 4
+        if m_type in ("inkling2", "inkling2_text"):
+            # Inkling 2 Small is a 48-layer non-recurrent model. Only the last
+            # block is trainable. Every sixth layer appends a residual state.
+            min_safe_boundary = 47
+            hc_streams = 9
+            if q_cfg.get("mode") == "affine":
+                native_quant = "mlx_affine4"
+            elif q_cfg.get("quant_algo") == "NVFP4" or (p / "hf_quant_config.json").is_file():
+                native_quant = "nvfp4"
+        if m_type.startswith("deepseek_v41") and (
+            q_cfg.get("expert_dtype") == "fp4" or "omlx_deepseek_v41" in raw
+        ):
+            native_quant = "mxfp4"
+            offload_lookup_gb = 196.6
+            min_safe_boundary = 39
         if m_type.startswith("deepseek_v41") and raw.get("expert_quant", {}).get("format") == "stq":
             native_quant = "stq_270" if "2.7bpw" in p.name.lower() else "stq_175"
             offload_lookup_gb = 202.76
@@ -635,9 +703,9 @@ class RunConfig:
         if self.eval.generate_bank and (
             self.backend not in ("auto", "mlx") or self.train_full_suffix or self.objective != "sft"
             or self.eval.temperature != 0 or self.cache.purge_prefix_shards
-            or not resolve_model_spec(self.model).model_type.startswith("qwen4")
+            or not supports_direct_answers(resolve_model_spec(self.model).model_type)
         ):
-            raise ValueError("Direct answers require Qwen4 MLX LoRA SFT, greedy decoding and retained layers")
+            raise ValueError("Direct answers require Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX LoRA SFT, greedy decoding and retained layers")
         if self.eval.engine not in VALID_EVAL_ENGINES:
             raise ValueError(
                 f"eval.engine must be one of {VALID_EVAL_ENGINES}, got {self.eval.engine!r}"

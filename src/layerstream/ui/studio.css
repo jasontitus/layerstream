@@ -787,3 +787,84 @@ summary {
     max-height: none;
   }
 }
+#welcome {
+  margin-top: 0;
+  border-color: #31564f;
+  background: linear-gradient(110deg, #14332f, var(--card) 80%);
+}
+#welcome p {
+  max-width: 60ch;
+  margin: 13px 0 20px;
+}
+#welcome .eyebrow {
+  color: var(--mint);
+}
+#localLabel {
+  margin-top: 16px;
+}
+#training .sticky {
+  max-height: calc(100vh - 30px);
+  overflow-y: auto;
+}
+#training .plan-heading {
+  margin-top: 16px;
+  font-size: 13px;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+}
+#training .plan-heading + p {
+  margin-bottom: 18px;
+}
+#training details,
+#overview .export {
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+  padding-top: 14px;
+}
+#training summary,
+#overview .export summary {
+  font-size: 14px;
+}
+#training .line {
+  padding: 7px 0;
+}
+#training .layers {
+  margin-bottom: 9px;
+}
+#training .layer-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+#training .layer-options button {
+  flex: 1 1 auto;
+  padding: 7px;
+  font-size: 12px;
+}
+#training .layer-options small {
+  margin-top: 1px;
+  display: block;
+  font-weight: 400;
+}
+#training .layer-options [aria-pressed='true'] {
+  color: var(--mint);
+  background: #14332f;
+  border-color: #3e927f;
+}
+#cacheHint {
+  margin-bottom: 14px;
+}
+#overview .export .line strong {
+  font: 12px/1.6 var(--mono);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+#overview .export button {
+  margin-top: 12px;
+}
+@media (max-width: 1020px) {
+  #training .sticky {
+    max-height: none;
+    overflow-y: visible;
+  }
+}

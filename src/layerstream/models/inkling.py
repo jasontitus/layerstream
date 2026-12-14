@@ -1,4 +1,4 @@
-"""Inkling 2 Mini text SFT. Stream the native 42 prefix visits and replay the coda."""
+"""Inkling 2 text SFT. Stream native prefix visits and preserve attention residuals."""
 
 from __future__ import annotations
 
@@ -45,16 +45,37 @@ class Inkling:
             from mlx_vlm.models.inkling2 import language
             from mlx_vlm.models.inkling2.inkling2 import Model
         except ImportError as exc:
-            raise ImportError("Install mlx-vlm==0.8.4 for Inkling 2 Mini") from exc
+            raise ImportError("Install mlx-vlm==0.8.4 for Inkling 2 text training") from exc
         self.language = language
         self.s = streamer
         self.cfg = language.TextConfig.from_dict(streamer.config["text_config"])
-        if tuple(self.cfg.layer_indices) != (*range(6), *(tuple(range(6, 18)) * 3), *range(18, 24)):
-            raise ValueError("Expected Inkling 2 Mini's 6 + 12 x 3 + 6 layer schedule")
+        if self.cfg.n_layers_per_attn_res_block != 6:
+            raise ValueError("Inkling 2 expects six layers per attention residual block")
+        if self.cfg.loop_config is None:
+            if tuple(self.cfg.layer_indices) != tuple(range(48)):
+                raise ValueError("Expected Inkling 2 Small's 48 distinct layers")
+            self.boundary = 47
+        else:
+            if tuple(self.cfg.layer_indices) != (
+                *range(6),
+                *(tuple(range(6, 18)) * 3),
+                *range(18, 24),
+            ):
+                raise ValueError("Expected Inkling 2 Mini's 6 + 12 x 3 + 6 layer schedule")
+            self.boundary = 18
+        # Each block start pushes the incoming residual (including the embedding).
+        # Mini restores its prelude stack on each repeated core visit.
+        self.streams = 1 + len(range(0, self.boundary, self.cfg.n_layers_per_attn_res_block))
+        self.prefix = self.cfg.layer_indices[: self.cfg.layer_indices.index(self.boundary)]
         # Reuse the publisher key conversion without building the VLM or the vision tower.
         self.mapper = SimpleNamespace(config=SimpleNamespace(text_config=self.cfg))
         self.model = Model
         self.published = "model.llm.embed.weight" in streamer.weight_map
+        if (
+            not self.published
+            and "language_model.model.embed_tokens.weight" not in streamer.weight_map
+        ):
+            raise ValueError("Expected publisher Inkling 2 or unpacked MLX-VLM text weights")
         self.quant = {}
         if self.published:
             meta = json.loads((streamer.model_dir / "hf_quant_config.json").read_text())
@@ -84,7 +105,15 @@ class Inkling:
                 f"model.llm.attn_res.mlp_queries.{index}",
             )
         ]
+        mapped = self.published and self.boundary == 47
+        if mapped:
+            keys = [k for k in keys if ".mlp.experts." not in k]
         weights = {k.removeprefix(prefix): v for k, v in self.read(keys).items()}
+        if mapped:
+            from .inkling_pack import projections
+
+            for path, view in projections(self.s, index):
+                weights[path] = mx.array(np.ascontiguousarray(view))
         if self.published:
             nn.quantize(
                 layer, class_predicate=lambda path, mod: self.quant.get(prefix + path, False)
@@ -118,56 +147,87 @@ class Inkling:
         )
         return self.read([k for k in names if k in self.s.weight_map])
 
-    def precache(self, examples, cache, backend, progress):
-        pending = {ex.cache_key: ex for ex in examples if not cache.has(ex.cache_key)}
-        if pending:
+    def prefill(self, token_rows, backend, progress=None):
+        """Yield (original row index, BF16 boundary tensor) for ragged token lists.
+
+        Each visit reads one frozen layer once for the group. No row padding,
+        masking or shared recurrent state. Cap aggregate resident state, allowing
+        a single longer row as in the original per-example path.
+        """
+        # Budget extra buffers for Mini's initial stack, FP32 cross-pass bank
+        # and the concatenated boundary. Layer workspaces are per row.
+        state_bytes = self.cfg.hidden_size * (self.streams + 8) * 2
+        max_tokens = max(1, (256 << 20) // state_bytes)
+        batches = []
+        start = total = 0
+        for index, tokens in enumerate(token_rows):
+            if not len(tokens):
+                raise ValueError("Inkling needs a nonempty prompt")
+            if index > start and (index - start >= 64 or total + len(tokens) > max_tokens):
+                batches.append((start, index))
+                start, total = index, 0
+            total += len(tokens)
+        if total:
+            batches.append((start, len(token_rows)))
+
+        for group, (begin, end) in enumerate(batches):
             weights = self.globals()
             bases = "language_model.model."
-            queries = weights[bases + "message_queries"]
-            for count, (key, example) in enumerate(pending.items(), 1):
-                ids = mx.array([example.input_ids])
+            queries = weights[bases + "message_queries"] if self.cfg.loop_config else None
+            rows = []
+            for tokens in token_rows[begin:end]:
                 x = mx.fast.rms_norm(
-                    weights[bases + "embed_tokens.weight"][ids],
+                    weights[bases + "embed_tokens.weight"][mx.array([tokens])],
                     weights[bases + "embed_norm.weight"],
                     self.cfg.rms_norm_eps,
                 )
-                blocks, bank = [], None
-                for visit, i in enumerate(self.cfg.layer_indices[:-6]):
-                    if i == 6:
+                mx.eval(x)
+                rows.append(SimpleNamespace(x=x, blocks=[], bank=None))
+            del weights
+
+            for visit, i in enumerate(self.prefix):
+                layer = self.layer(i)
+                for row in rows:
+                    if self.cfg.loop_config and i == 6:
                         if visit == 6:
-                            start, initial = x, list(blocks)
+                            row.start, row.initial = row.x, list(row.blocks)
                         else:
-                            states = mx.stack([*blocks[len(initial) + 1 :], x], axis=-2)
-                            bank = mx.fast.rms_norm(states.astype(mx.float32), None, 1e-6)
-                            x, blocks = start, list(initial)
+                            states = mx.stack([*row.blocks[len(row.initial) + 1 :], row.x], axis=-2)
+                            row.bank = mx.fast.rms_norm(states.astype(mx.float32), None, 1e-6)
+                            row.x, row.blocks = row.start, list(row.initial)
                     message = None
-                    if bank is not None:
-                        scores = queries[i - 6] @ bank.swapaxes(-1, -2)
-                        message = mx.softmax(scores * x.shape[-1] ** -0.5, axis=-1) @ bank
-                    layer = self.layer(i)
-                    x = layer(x, blocks, messages=message)
-                    mx.eval(x, *blocks)
-                    del layer
-                    backend._check_memory_limit(f"inkling_prefix_visit_{visit}")
-                if len(blocks) != 3:
-                    raise ValueError("Expected three prior Inkling residual blocks")
-                cache.put(
-                    key,
-                    np.asarray(mx.concatenate([x, *blocks], axis=-1)[0].astype(mx.float32)),
-                    flush=True,
-                )
+                    if row.bank is not None:
+                        scores = queries[i - 6] @ row.bank.swapaxes(-1, -2)
+                        message = mx.softmax(scores * row.x.shape[-1] ** -0.5, axis=-1) @ row.bank
+                    row.x = layer(row.x, row.blocks, messages=message)
+                    mx.eval(row.x, *row.blocks)
+                del layer
+                backend._check_memory_limit(f"inkling_prefix_visit_{visit}")
                 if progress:
                     progress(
                         {
                             "phase": "precache",
-                            "completed_stages": count,
-                            "total_stages": len(pending),
+                            "completed_stages": group * len(self.prefix) + visit + 1,
+                            "total_stages": len(batches) * len(self.prefix),
+                            "stage": f"layer_{i}",
+                            "rows": len(rows),
+                            "peak_memory_gb": backend.peak_memory_gb(),
                         }
                     )
+            for index, row in enumerate(rows, begin):
+                if len(row.blocks) != self.streams - 1:
+                    raise ValueError("Unexpected Inkling residual stack at the cache boundary")
+                yield index, mx.concatenate([row.x, *row.blocks], axis=-1)
+
+    def precache(self, examples, cache, backend, progress):
+        pending = {ex.cache_key: ex for ex in examples if not cache.has(ex.cache_key)}
+        keys = list(pending)
+        for i, hidden in self.prefill([ex.input_ids for ex in pending.values()], backend, progress):
+            cache.put(keys[i], np.asarray(hidden[0].astype(mx.float32)), flush=True)
         return {
             "newly_cached": len(pending),
             "reused": len(examples) - len(pending),
-            "boundary_layer": 18,
+            "boundary_layer": self.boundary,
             "peak_memory_gb": backend.peak_memory_gb(),
         }
 
@@ -184,7 +244,7 @@ class Inkling:
     def suffix(self, container, hidden, use_ckpt):
         from mlx.nn.utils import checkpoint
 
-        x, *blocks = mx.split(hidden, 4, axis=-1)
+        x, *blocks = mx.split(hidden, self.streams, axis=-1)
 
         def apply(module):
             def run(residual, prior):
@@ -200,4 +260,4 @@ class Inkling:
         for layer in container.blocks:
             x, blocks = apply(layer)(x, tuple(blocks))
         final, norm = container.norm.layers
-        return norm(final(list(blocks), x)[..., 0, :])
+        return norm(final(list(blocks), x)[..., 0, :]).astype(x.dtype)

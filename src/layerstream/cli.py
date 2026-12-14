@@ -18,9 +18,12 @@ from .config import (
     CacheConfig,
     EvalConfig,
     RunConfig,
+    lora_targets,
+    resolve_model_spec,
 )
 from .evaluator import HTTP_ENGINES, build_engine_launch_commands, run_external_engine_evaluation
-from .hardware import detect_hardware, plan_training_fit
+from .hardware import detect_hardware
+from .preflight import preflight
 from .quant_cache import discover_caches, purge_cache_dir
 from .server import serve_studio
 from .supervisor import JobSupervisor, read_run_snapshot
@@ -33,8 +36,13 @@ def _print_json(data: Any) -> None:
 
 def cmd_plan(args: argparse.Namespace) -> int:
     hw = detect_hardware(".")
-    plan = plan_training_fit(
+    report = preflight(
         args.model,
+        backend=args.backend,
+        require_cache=args.require_cache,
+        check_files=args.check_files,
+        reserve_memory_gb=args.reserve_memory_gb,
+        stem_ram_cache_gb=args.stem_ram_gb,
         hardware=hw,
         target_memory_gb=args.target_memory_gb,
         boundary_layer=args.boundary_layer,
@@ -49,42 +57,49 @@ def cmd_plan(args: argparse.Namespace) -> int:
         avg_tokens_per_example=args.avg_tokens,
         purge_prefix_shards=args.purge_prefix_shards,
     )
+    compatibility = report["compatibility"]
+    status = compatibility["status"]
+    failed = (
+        status in ("blocked", "estimate_only")
+        or not report["fits_in_memory"]
+        or report["machine_budget_gb"] > hw.accelerator_total_gb
+        or (not args.require_cache and report["cache_disk_gb"] > hw.disk_free_gb)
+    )
+    code = 2 if args.strict and failed else 0
     if args.json:
-        _print_json({"hardware": hw.to_dict(), "plan": plan.to_dict()})
-        return 0
+        _print_json({"hardware": hw.to_dict(), "plan": report})
+        return code
 
-    verdict = "ESTIMATED FIT" if plan.fits_in_memory else "EXCEEDS TARGET MEMORY"
-    if plan.two_tier_streaming and plan.fits_in_memory:
-        verdict += " (TWO-TIER SUFFIX STREAMING)"
-    print(f"=== LayerStream Hardware & Fit Plan [{verdict}] ===")
+    verdict = "estimated fit" if report["fits_in_memory"] else "exceeds target memory"
+    print(f"LayerStream  ·  {status.replace('_', ' ').upper()}")
+    print(compatibility["summary"])
+    for issue in compatibility["issues"]:
+        print(f"  Fix: {issue}")
     print(
-        f"Hardware      : {hw.device_name} ({hw.accelerator.upper()}) · "
-        f"Target Budget {plan.machine_budget_gb} GB (Usable {plan.usable_compute_gb} GB, Reserve {plan.system_reserve_gb} GB)"
+        f"Model         {report['model_id']} ({report['model_type']}, {report['num_layers']} layers)"
+        f"\nBackend       {report['recommended_backend']} on {hw.device_name} · {report['quant_mode']}"
+        f"\nBudget        {report['usable_compute_gb']} GiB usable of {report['machine_budget_gb']} GiB · {verdict}"
+        f"\nCache         {report['cache_disk_gb']} GiB {report['cache_dtype'].upper()} for "
+        f"{report['est_dataset_tokens']:,} tokens · {hw.disk_free_gb} GiB free here"
     )
-    print(
-        f"Model         : {plan.model_id} ({plan.total_params_b}B params, {plan.num_layers} layers) · "
-        f"Full BF16 = {plan.full_model_bf16_gb} GB"
-    )
-    print(
-        f"Quantization  : {plan.quant_mode} ({plan.effective_bpw} bpw) · "
-        f"Backend = {plan.recommended_backend}"
-    )
-    print(
-        f"Layer Split   : Frozen Pre-Cached L0..{max(0, plan.boundary_layer - 1)} (K={plan.boundary_layer}) | "
-        f"Trainable Suffix L{plan.boundary_layer}..{plan.num_layers - 1} "
-        f"({plan.pinned_suffix_layers} pinned, {plan.streamed_suffix_layers} streamed)"
-    )
-    print(
-        f"Memory Peaks  : Phase 1 Pre-Cache = {plan.precache_peak_gb} GB | "
-        f"Phase 2 Training = {plan.training_peak_gb} GB (L1 StemHostCache = {plan.stem_ram_cache_gb} GB)"
-    )
-    print(
-        f"Disk Cache    : {plan.cache_disk_gb} GB ({plan.cache_dtype.upper()}, "
-        f"{plan.cache_compression_ratio}x smaller than {plan.bf16_uncompressed_cache_gb} GB BF16)"
-    )
-    for note in plan.notes:
-        print(f"  * {note}")
-    return 0
+    if report["layer_options"]:
+        print("\n  Adapted layers   Boundary   Precompute     Training     Estimate")
+        for row in report["layer_options"]:
+            start = row["boundary_layer"]
+            last = report["num_layers"] - 1
+            span = str(start) if start == last else f"{start}–{last}"
+            selected = "*" if start == report["boundary_layer"] else " "
+            fits = "fits" if row["fits_in_memory"] else "over target"
+            print(
+                f"{selected} {span:<15}{start:>6}    {row['precache_peak_gb']:>7.2f} GiB"
+                f"  {row['training_peak_gb']:>7.2f} GiB     {fits}"
+            )
+        print("  * selected. Use --boundary-layer K to change the first adapted layer.\n")
+    print(f"Export        {compatibility['export']}")
+    print(f"Evaluation    {compatibility['generation']}")
+    for note in compatibility["cautions"] + report["notes"]:
+        print(f"  • {note}")
+    return code
 
 
 def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
@@ -100,6 +115,7 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
             val_data=args.val_data,
             backend=args.backend,
             target_memory_gb=args.target_memory_gb,
+            reserve_memory_gb=args.reserve_memory_gb,
             boundary_layer=args.boundary_layer,
             pin_suffix_layers=args.pin_suffix_layers,
             quant_mode=args.quant_mode,
@@ -147,6 +163,10 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
                 compare_generations=bool(args.gen_compare and not args.no_gen_compare),
             ),
         )
+    if getattr(args, "lora_sites", None):
+        if cfg.train_full_suffix or cfg.lora_rank < 1:
+            raise ValueError("--lora-sites requires positive-rank LoRA training")
+        cfg.target_modules = lora_targets(resolve_model_spec(cfg.model).model_type, args.lora_sites)
     if args.stq_resident_gb is not None:
         cfg.stq_resident_gb = args.stq_resident_gb
     if args.loop_eval_depths is not None:
@@ -270,9 +290,14 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 
 def cmd_verify(args: argparse.Namespace) -> int:
-    from .verify import verify_adapter
+    from .verify import inspect_export, verify_adapter
 
-    _print_json(verify_adapter(Path(args.run_dir).expanduser().resolve()))
+    fn = inspect_export if getattr(args, "inspect_only", False) else verify_adapter
+    if getattr(args, "peft_cpu", False):
+        from .peft_check import verify_peft_cpu
+
+        fn = verify_peft_cpu
+    _print_json(fn(Path(args.run_dir).expanduser().resolve()))
     return 0
 
 
@@ -485,14 +510,26 @@ def build_parser() -> argparse.ArgumentParser:
     from . import livecodebench
     livecodebench.add_commands(sub)
 
-    verify = sub.add_parser("verify", help="Reload an exported MLX LoRA adapter and compare validation loss")
+    from .practice import add_parser
+    add_parser(sub)
+
+    verify = sub.add_parser("verify", help="Check an exported adapter or reload it and compare validation loss")
     verify.add_argument("run_dir")
+    verify_mode = verify.add_mutually_exclusive_group()
+    verify_mode.add_argument("--peft-cpu", action="store_true", help="Run an independent PEFT check on CPU for small dense models")
+    verify_mode.add_argument("--inspect-only", action="store_true", help="Check export integrity and deployment routes without GPU execution")
     verify.set_defaults(func=cmd_verify)
 
     # plan
     sp_plan = sub.add_parser("plan", help="Auto-plan boundary layer K, RCO/STQ quantization, memory fit, and disk cache size")
     sp_plan.add_argument("--model", required=True, help="HF repo ID, local model directory, or preset name")
     sp_plan.add_argument("--target-memory-gb", type=float, default=None, help="Override machine budget (e.g. 64 or 128)")
+    sp_plan.add_argument("--backend", choices=VALID_BACKENDS, default="auto")
+    sp_plan.add_argument("--reserve-memory-gb", type=float)
+    sp_plan.add_argument("--stem-ram-gb", type=float)
+    sp_plan.add_argument("--require-cache", action="store_true", help="Plan for a worker with cached rows and suffix files")
+    sp_plan.add_argument("--check-files", action="store_true", help="Parse the local tokenizer and check indexed tensor names and file bounds")
+    sp_plan.add_argument("--strict", action="store_true", help="Exit 2 on blocked configurations, missing local model or insufficient estimated resources")
     sp_plan.add_argument("--boundary-layer", type=int, default=None)
     sp_plan.add_argument("--quant-mode", choices=VALID_QUANTS, default="auto")
     sp_plan.add_argument("--rco-bpw", type=float, default=2.25)
@@ -516,12 +553,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--output", default=None)
     sp_train.add_argument("--backend", choices=VALID_BACKENDS, default="auto")
     sp_train.add_argument("--target-memory-gb", type=float, default=None)
+    sp_train.add_argument("--reserve-memory-gb", type=float, default=None)
     sp_train.add_argument("--boundary-layer", type=int, default=None)
     sp_train.add_argument("--pin-suffix-layers", type=int, default=None)
     sp_train.add_argument("--quant-mode", choices=VALID_QUANTS, default="auto")
     sp_train.add_argument("--rco-bpw", type=float, default=2.25)
     sp_train.add_argument("--objective", choices=VALID_OBJECTIVES, default="sft")
     sp_train.add_argument("--lora-rank", type=int, default=16)
+    sp_train.add_argument("--lora-sites", choices=["attention", "mlp"], help="Restrict LoRA to a projection family")
     sp_train.add_argument("--lora-alpha", type=float, default=32.0)
     sp_train.add_argument("--freeze-readout-layers", type=int, default=0)
     sp_train.add_argument("--train-full-suffix", action="store_true")
@@ -575,7 +614,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--gen-compare", action="store_true", help="Opt into layer-streamed sample generations after training")
     sp_train.add_argument("--no-gen-compare", action="store_true")
     sp_train.add_argument("--generate-bank", action="store_true",
-                          help="Generate direct answers to all selected validation questions after Qwen4 MLX SFT")
+                          help="Generate direct answers to all selected validation questions after Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX SFT")
     sp_train.add_argument("--answer-tokens", type=_eval_tokens, help="Per-answer limit for --generate-bank (default 16)")
     sp_train.add_argument("--resume", action="store_true")
     sp_train.add_argument("--detach", action="store_true", help="Run in background supervised worker")
@@ -631,7 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_eval.add_argument(
         "--answers-only", action="store_true",
         help="With --fresh, skip statistical scoring and generate answers for all selected "
-        "questions unless --generate N is given (Qwen4 MLX). Closes a trailing empty "
+        "questions unless --generate N is given (Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX). Closes a trailing empty "
         "<think> block for direct answers. Use --generate alone to retain the original prompt.",
     )
     sp_eval.add_argument("--tasks", default=None)
@@ -666,6 +705,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.func is cmd_plan:
+        try:
+            return cmd_plan(args)
+        except (ValueError, OSError, TypeError) as exc:
+            parser.error(f"cannot plan training: {exc}")
     return int(args.func(args))
 
 

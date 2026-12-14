@@ -132,7 +132,7 @@ def score(backend, cache, rows, tok, cfg, enabled, n_generate, tick):
         count += len(loss)
         exact += actual == pred
         if i < n_generate:
-            if backend.spec.model_type.startswith("inkling2_loop"):
+            if backend.spec.model_type.startswith("inkling2"):
                 raise ValueError("Inkling text generation is unavailable. Set generations to zero.")
             ids = row.input_ids[: next(i for i, x in enumerate(row.labels) if x != -100)]
             if not ids:
@@ -143,7 +143,7 @@ def score(backend, cache, rows, tok, cfg, enabled, n_generate, tick):
             if not got:
                 raise ValueError("Generation needs all prefix shards")
             comparisons.append(
-                dict(prompt=row.prompt_text, expected=row.response_text, output=tok.decode(got))
+                dict(prompt=row.prompt_text, expected=row.response_text, output=tok.decode(got), truncated=got[-1] != tok.eos_token_id)
             )
             backend._set_adapters_enabled(enabled)
         tick()
@@ -170,7 +170,7 @@ def evaluate(run, job, request, update, sampler):
         raise ValueError("Invalid answers-only setting")
     engine = request.get("engine", "builtin")
     if engine != "builtin" and answers_only:
-        raise ValueError("Answers-only uses built-in Qwen4 MLX")
+        raise ValueError("Answers-only uses built-in Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX")
     if engine != "builtin":
         cfg.eval.engine = engine
         cfg.eval.server_url = request.get("server_url") or None
@@ -302,7 +302,7 @@ def evaluate(run, job, request, update, sampler):
     gen = min(gen, len(rows))
     use_session = gen and supports(b, cfg)
     if not use_session and (answers_only or gen > 3):
-        raise ValueError("Answers-only and large generation banks require Qwen4 MLX")
+        raise ValueError("Answers-only and large generation banks require Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX")
     cache = None
     if answers_only:
         rows = rows[:gen]

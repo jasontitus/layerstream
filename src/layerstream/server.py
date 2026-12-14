@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import mimetypes
+import os
 import secrets
 import threading
 import time
@@ -17,9 +18,46 @@ from urllib.parse import parse_qs, urlparse
 
 from . import datasets
 from .config import MODEL_PRESETS, RunConfig, resolve_model_spec
-from .hardware import HardwareProfile, detect_hardware, plan_training_fit
+from .hardware import HardwareProfile, detect_hardware
 from .nodes import describe, workers
 from .supervisor import JobSupervisor, jobs, read_run_snapshot
+
+
+def local_inputs(workspace: Path) -> dict[str, Any]:
+    """Discover local model folders without opening weights or contacting a model hub."""
+    home = Path.home()
+    hf_home = Path(os.getenv("HF_HOME", home / ".cache/huggingface")).expanduser()
+    hub = Path(os.getenv("HF_HUB_CACHE", hf_home / "hub")).expanduser()
+    found = {}
+    for label, root, patterns in (
+        ("Workspace", workspace / "models", ("*/config.json", "*/*/config.json")),
+        ("Sushi", home / ".sushi/models", ("*/config.json", "*/*/config.json")),
+        ("Hugging Face", hub, ("models--*/snapshots/*/config.json",)),
+    ):
+        for pattern in patterns:
+            try:
+                for path in root.glob(pattern):
+                    directory = path.parent
+                    if not path.is_file() or not any(directory.glob("*.safetensors")):
+                        continue
+                    relative = directory.relative_to(root)
+                    name = str(relative)
+                    if label == "Hugging Face":
+                        repo = relative.parts[0].removeprefix("models--").replace("--", "/")
+                        name = f"{repo} · {directory.name[:8]}"
+                    found.setdefault(str(directory.absolute()), f"{name} · {label}")
+            except OSError:
+                # An unavailable optional location must not prevent manual selection.
+                continue
+    samples = {}
+    for key, paths in (
+        ("sft", ("sft_sample.jsonl",)),
+        ("deepseek", ("deepseek-python-train.jsonl", "deepseek-python-val.jsonl")),
+    ):
+        files = [Path("examples") / name for name in paths]
+        if all((workspace / f).is_file() for f in files):
+            samples[key] = [str(f) for f in files]
+    return {"models": sorted(found.items(), key=lambda x: x[1].casefold()), "samples": samples}
 
 
 class StudioHTTPServer(ThreadingHTTPServer):
@@ -36,6 +74,13 @@ class StudioHTTPServer(ThreadingHTTPServer):
 
 class StudioRequestHandler(BaseHTTPRequestHandler):
     server: StudioHTTPServer
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionResetError, BrokenPipeError):
+            # Switching between dashboards can close a browser's idle connection.
+            self.close_connection = True
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep console clean; CLI prints startup banner and errors
@@ -266,6 +311,29 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/datasets/import":
                 self._send_json(datasets.load_source(workspace, body["path"]))
                 return
+            if path == "/api/datasets/practice":
+                from .practice import examples
+
+                rows = [
+                    {**row, "split": "val" if split == "validation" else split}
+                    for split in ("train", "validation", "test")
+                    for row in examples(body["skill"], split)
+                ]
+                self._send_json({"rows": rows})
+                return
+            if path == "/api/local-inputs":
+                self._send_json(local_inputs(workspace))
+                return
+            if path == "/api/inspect-export":
+                from .verify import inspect_export
+
+                run = self.server.supervisor.studio_run(body["run_dir"])
+                if read_run_snapshot(run)["status"].get("state") != "completed":
+                    raise ValueError("Select a completed run before checking its export")
+                cfg = RunConfig.load(run / "run_config.json")
+                model = workspace / Path(cfg.model).expanduser()
+                self._send_json(inspect_export(run, model_dir=model))
+                return
             if path == "/api/datasets/open":
                 self._send_json(datasets.open_version(workspace, body["version"]))
                 return
@@ -274,6 +342,8 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/plan":
+                from .preflight import preflight
+
                 hw = detect_hardware(self.server.supervisor.workspace_dir)
                 name = body.get("node") or "local"
                 if name != "local":
@@ -295,9 +365,13 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 if local.is_dir():
                     model_str = str(local)
                 spec = resolve_model_spec(model_str)
-                plan = plan_training_fit(
+                plan = preflight(
                     spec,
                     hardware=hw,
+                    backend=body.get("backend") or "auto",
+                    require_cache=bool(body.get("require_cache")),
+                    check_files=bool(body.get("check_files")),
+                    remote=name != "local",
                     reserve_memory_gb=body.get("reserve_memory_gb"),
                     stem_ram_cache_gb=(body.get("cache") or {}).get("stem_ram_cache_gb"),
                     target_memory_gb=float(body["target_memory_gb"])
@@ -310,14 +384,14 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     rco_target_bpw=float(body.get("rco_target_bpw") or 2.25),
                     cache_dtype=str(body.get("cache_dtype") or "fp8"),
                     objective=str(body.get("objective") or "sft"),
-                    lora_rank=int(body.get("lora_rank") or 16),
+                    lora_rank=int(body["lora_rank"]) if body.get("lora_rank") is not None else 16,
                     max_seq_len=int(body.get("max_seq_len") or 4096),
                     batch_size=int(body.get("batch_size") or 1),
                     est_num_examples=int(body.get("est_num_examples") or 1000),
                     avg_tokens_per_example=int(body.get("avg_tokens_per_example") or 1024),
                     purge_prefix_shards=bool(body.get("purge_prefix_shards", False)),
                 )
-                self._send_json({"spec": spec.__dict__, "plan": plan.to_dict()})
+                self._send_json({"spec": spec.__dict__, "plan": plan})
                 return
 
             if path == "/api/preview-data":

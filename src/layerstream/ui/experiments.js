@@ -177,15 +177,14 @@
   }
 
   function buildForm(data) {
-    if (!snap || snap.config.objective !== 'sft' || !['completed', 'stopped'].includes(snap.status.state)) {
-      return '<p>Select a completed supervised training run above, then refresh to use its model and cache.</p>';
+    if (!snap || !['completed', 'stopped'].includes(snap.status.state)) {
+      return '<p>Select a completed supervised training run above to use its model and cache.</p>';
     }
-    if (!data.length) return '<p>Save supervised examples in Data first.</p>';
-    const canGenerate =
-      !snap.config.train_full_suffix &&
-      !snap.config.cache_only &&
-      (snap.status.suffix?.backend || snap.config.backend) === 'mlx' &&
-      ['qwen4_moe', 'qwen4_moe_text', 'qwen4_exp', 'qwen4_exp_text'].includes(snap.plan?.model_type);
+    if (deepSeekRun(snap) || !standardRun(snap.config) || !snap.config.cache?.cache_dir)
+      return '<p>Choose a local supervised LoRA run with a shared boundary cache. DeepSeek uses a separate state cache and cannot use this mixer.</p>';
+    if (!data.length)
+      return '<p>Save supervised examples and an independent question bank to compare variants.</p><button data-action="examples">Create a dataset</button>';
+    const canGenerate = cachedAnswers(snap);
     const rows = data.map((d, i) =>
       tr([
         '<label class="check"><input data-collection type="checkbox" value="' +
@@ -234,7 +233,7 @@
       '<p>Include the bank’s collection in the selection. Use separate versions to prioritize edits. The bank’s version is then the control. Full coverage sets the same update count for every variant.</p>' +
       (canGenerate
         ? '<label class="check"><input id="xp-generate" type="checkbox">Compare generated answers after each trial</label>' +
-          '<div id="xp-answer-options" hidden><p>Ask the base and each adapter the same questions. Direct answers close an empty thinking block. New answers can be slow and require the frozen layers. Compatible results are cached on disk.</p>' +
+          '<div id="xp-answer-options" hidden><p>Ask the base and each adapter the same questions. Direct answers on Qwen4 close an empty thinking block. New answers can be slow and require the frozen layers. Compatible results are cached on disk.</p>' +
           input('answer-tokens', 'Max tokens per answer', 16, 1, 128) +
           '</div>'
         : '') +
@@ -415,7 +414,9 @@
       );
     });
     return (
-      '<h2>Generated answers</h2><label>Fixed question<select id="xp-answer-index">' +
+      '<h2>Generated answers</h2>' +
+      answerSummary(variants.map((t) => [t.label + ' · ' + param(t), ...answerPair(t.answers)])) +
+      '<label>Fixed question<select id="xp-answer-index">' +
       opts(options) +
       '</select></label><div class="answer-pair"><pre>' +
       esc(prompt(current)) +

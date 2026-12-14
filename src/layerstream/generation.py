@@ -52,7 +52,11 @@ def model_identity(backend, cfg):
 def supports(backend, cfg):
     return (
         backend.name == "mlx"
-        and getattr(backend, "_layer_kw_qwen4", False)
+        and (
+            getattr(backend, "_layer_kw_qwen4", False)
+            or getattr(getattr(backend, "spec", None), "model_type", "") in {"llama", "qwen2"}
+            or getattr(getattr(backend, "spec", None), "model_type", "").startswith("inkling2_loop")
+        )
         and cfg.objective == "sft"
         and not cfg.train_full_suffix
         and cfg.eval.temperature == 0
@@ -227,6 +231,16 @@ class Branch:
         return ("boundary", self.root, self.tokens)
 
 
+def _mask(backend, h):
+    # The first pass consumes the entire prompt. Attention must be causal at
+    # every dense layer, including the KV snapshots saved for later branches.
+    if getattr(backend, "_layer_kw_qwen4", False) or h.shape[1] == 1:
+        return None
+    from mlx_lm.models.base import create_attention_mask
+
+    return create_attention_mask(h)
+
+
 class Session:
     def __init__(self, backend, cfg, tok, update=lambda **kw: None):
         self.b, self.cfg, self.tok, self.update = backend, cfg, tok, update
@@ -281,7 +295,9 @@ class Session:
                     q.frozen.append(state)
                 state = q.frozen[i]
                 for j, ids in enumerate(inputs):
-                    h = b._call_decoder_layer(layer, hidden[j], None, input_ids=ids, cache=state)
+                    h = b._call_decoder_layer(
+                        layer, hidden[j], _mask(b, hidden[j]), input_ids=ids, cache=state
+                    )
                     mx.eval(h)
                     hidden[j] = h
                 if not q.tokens:
@@ -294,6 +310,51 @@ class Session:
             q.h = hidden[-1]
             q.consumed = len(q.tokens)
             self.store.write(q.key, {"h": q.h})
+
+    def _inkling_decode(self, branches, limit, on_tokens):
+        """Replay the native recurrent prefix on misses, keeping every residual stream.
+
+        A complete boundary is required for the suffix's relative attention.
+        Never supply a validation completion or a hidden state from another history.
+        """
+        b, mx = self.b, self.b.mx
+        active = branches
+        for step in range(limit):
+            missing = []
+            for q in active:
+                saved = self.store.read(q.key)
+                if saved is None:
+                    missing.append(q)
+                    self.stats["misses"] += 1
+                else:
+                    q.h = saved["h"]
+                    self.stats["hits"] += 1
+            if missing:
+                self.stats["prefix_passes"] += 1
+                rows = [q.prompt + q.tokens for q in missing]
+                self.progress(phase=f"Inkling prefix for token {step + 1}/{limit}")
+                for i, h in b.inkling.prefill(rows, b):
+                    missing[i].h = h
+                    self.store.write(missing[i].key, {"h": h})
+            remaining = []
+            for q in active:
+                if q.h is None or q.h.shape != (1, len(q.prompt) + step, b.spec.boundary_width):
+                    raise ValueError("Invalid Inkling frozen history dimensions")
+                last = b._forward_container(q.h)[:, -1:, :]
+                logits = b.lm_head_mod(last).astype(mx.float32)
+                if not mx.all(mx.isfinite(logits)).item():
+                    raise ValueError("Non-finite Inkling generation logits")
+                q.tokens.append(int(mx.argmax(logits, axis=-1).item()))
+                q.h = None
+                if q.tokens[-1] not in self.stop:
+                    remaining.append(q)
+            b._check_memory_limit("Inkling generation")
+            if on_tokens:
+                on_tokens(branches)
+            self.progress(phase=f"Generating token {step + 1}/{limit}")
+            active = remaining
+            if not active:
+                break
 
     def _decode(self, branches, limit, on_tokens):
         b, mx = self.b, self.b.mx
@@ -319,7 +380,7 @@ class Session:
                 ids = mx.array([q.tokens[-1:] or q.prompt], dtype=mx.int32)
                 h = q.h
                 for layer, state in zip(b.container.blocks, q.suffix, strict=True):
-                    h = b._call_decoder_layer(layer, h, None, input_ids=ids, cache=state)
+                    h = b._call_decoder_layer(layer, h, _mask(b, h), input_ids=ids, cache=state)
                 last = b.container.norm(h)[:, -1, :]
                 mx.eval(last)
                 states.append(last)
@@ -413,12 +474,22 @@ class Session:
         b._set_adapters_enabled(adapter_sha is not None)
         try:
             items = list(todo.items())
+            inkling = getattr(b, "inkling", None) is not None
             for i in range(0, len(items), self.group):
                 batch = [
-                    Branch(ids, key, [b._generation_cache(layer) for layer in b.container.blocks])
+                    Branch(
+                        ids,
+                        key,
+                        []
+                        if inkling
+                        else [b._generation_cache(layer) for layer in b.container.blocks],
+                    )
                     for key, ids in items[i : i + self.group]
                 ]
-                self._decode(batch, limit, publish)
+                if inkling:
+                    self._inkling_decode(batch, limit, publish)
+                else:
+                    self._decode(batch, limit, publish)
                 for q in batch:
                     result[q.root] = q.tokens
                     answer_key = (

@@ -277,7 +277,7 @@ class MLXStreamingBackend(StreamingBackend):
         self.spec: ModelSpec = resolve_model_spec(str(self.streamer.model_dir))
         self._mlx_cfg = self._normalize_mlx_config(self.streamer.config)
         self.inkling = None
-        if self.spec.model_type.startswith("inkling2_loop"):
+        if self.spec.model_type.startswith("inkling2"):
             from ..models.inkling import Inkling
 
             self.inkling = Inkling(self.streamer)
@@ -817,8 +817,8 @@ class MLXStreamingBackend(StreamingBackend):
             except Exception:
                 pass
         if self.inkling:
-            if boundary_layer != 18 or purge_during_stream:
-                raise ValueError("Inkling Mini requires K=18 and original weights retained")
+            if boundary_layer != self.inkling.boundary or purge_during_stream:
+                raise ValueError(f"Inkling 2 requires K={self.inkling.boundary} and retained weights")
             return self.inkling.precache(examples, cache, self, on_progress)
         uncached = {ex.cache_key: ex for ex in examples if not cache.has(ex.cache_key)}
         if not uncached:
@@ -1962,7 +1962,9 @@ class MLXStreamingBackend(StreamingBackend):
                     "r": config.lora_rank,
                     "lora_alpha": config.lora_alpha,
                     "lora_dropout": config.lora_dropout,
-                    "target_modules": list(config.target_modules),
+                    # Bind the actual exported projections. Qwen4 may translate
+                    # q/k/v into fused linear attention paths in some layers.
+                    "target_modules": sorted({path for _, path in self.lora_paths}),
                     "bias": "none",
                     "layers_to_transform": sorted(layer_set),
                 },

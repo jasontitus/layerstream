@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>LayerStream Observatory</title>
     <link rel="stylesheet" href="/static/studio.css" />
+    <script defer src="/static/paired.js"></script>
     <script defer src="/static/studio.js"></script>
     <script defer src="/static/experiments.js"></script>
     <script defer src="/static/recipes.js"></script>
@@ -40,6 +41,18 @@
       <article>
         <div id="summary"></div>
         <section id="dashboard">
+          <div id="welcome" class="panel" hidden>
+            <div class="eyebrow">Single machine</div>
+            <h1>Fine-tune a local model</h1>
+            <p>
+              Choose a checkpoint and a few examples. Check memory before training, then compare the adapter
+              with the original model.
+            </p>
+            <div class="row">
+              <button class="primary" data-action="start">Set up training</button>
+              <button data-action="examples">Create a dataset</button>
+            </div>
+          </div>
           <div id="overview"></div>
           <div class="panel">
             <div class="row between">
@@ -81,6 +94,18 @@
           <div class="split">
             <div class="panel">
               <h2>Examples</h2>
+              <div class="row">
+                <select id="practiceSkill" class="grow" aria-label="Practice task">
+                  <option value="routing">Route support tickets</option>
+                  <option value="extract">Extract ticket numbers</option>
+                  <option value="json">Return structured JSON</option>
+                  <option value="tools">Write a tool call</option>
+                  <option value="style">Follow a reply style</option>
+                  <option value="code">Write Python assignments</option>
+                </select>
+                <button id="practiceDraft">Try sample data</button>
+              </div>
+              <p>Start with editable examples, a fixed question bank and a separate final test.</p>
               <div class="fields">
                 <label>Dataset name<input id="dsName" value="my-examples" /></label>
                 <label
@@ -183,28 +208,42 @@
         </section>
         <section id="training" hidden>
           <div class="row between">
-            <h1>Configure training</h1>
+            <h1>New training run</h1>
             <button id="copy">Copy selected settings</button>
           </div>
           <form id="config">
             <div class="split">
               <div>
                 <div class="panel">
-                  <h2>Model and data</h2>
+                  <div class="row between">
+                    <h2>Model</h2>
+                    <button type="button" id="rescan">Refresh local models</button>
+                  </div>
+                  <label id="localLabel" hidden>Local checkpoint<select id="localModel"></select></label>
                   <div class="fields" id="modelFields"></div>
+                  <div class="row between">
+                    <h2>Training data</h2>
+                    <div class="row">
+                      <button id="sample" type="button" hidden>Use sample</button>
+                      <button data-action="examples" type="button">Open data editor</button>
+                    </div>
+                  </div>
+                  <div class="fields" id="dataFields"></div>
+                  <p>
+                    Leave validation blank to split the data automatically. Keep a separate test set for the
+                    final check.
+                  </p>
+                  <button id="preview" type="button">Inspect dataset</button>
+                  <div id="previewBox" role="status"></div>
+                </div>
+                <div class="panel">
+                  <h2>Run settings</h2>
+                  <div class="fields" id="params"></div>
+                  <p id="cacheHint"></p>
                   <details id="cacheSettings">
                     <summary>Backend and cache</summary>
                     <div class="fields" id="cacheFields"></div>
                   </details>
-                  <div class="row">
-                    <button id="preview" type="button">Inspect dataset</button
-                    ><button id="auto" type="button">Suggest boundary</button>
-                  </div>
-                  <div id="previewBox"></div>
-                </div>
-                <div class="panel">
-                  <h2>Training length</h2>
-                  <div class="fields" id="params"></div>
                   <details>
                     <summary>Optimization settings</summary>
                     <div class="fields" id="tuning"></div>
@@ -230,12 +269,15 @@
               <div>
                 <div class="panel sticky">
                   <div class="row between">
-                    <h2>Estimated fit</h2>
-                    <button type="button" id="planBtn">Refresh</button>
+                    <h2>Model check</h2>
+                    <div class="row">
+                      <button type="button" id="planBtn">Refresh</button>
+                      <button type="button" id="checkFiles">Check local files</button>
+                    </div>
                   </div>
-                  <div id="plan"></div>
-                  <button class="primary full" id="launch">Launch training</button>
-                  <button class="full" id="trial">Quick comparison · 4 steps</button>
+                  <div id="plan" aria-live="polite"></div>
+                  <button class="primary full" id="launch" disabled>Launch training</button>
+                  <button class="full" id="trial" disabled>Quick comparison · 4 steps</button>
                   <p id="planNote"></p>
                 </div>
               </div>
@@ -296,8 +338,13 @@
                     placeholder="Exact name from /v1/models"
                 /></label>
                 <label id="runnerLimit" hidden
-                  >Max tokens per answer<input name="answer_tokens" type="number" min="1" max="65536"
-                    placeholder="Use run settings" disabled
+                  >Max tokens per answer<input
+                    name="answer_tokens"
+                    type="number"
+                    min="1"
+                    max="65536"
+                    placeholder="Use run settings"
+                    disabled
                 /></label>
                 <label class="check" id="runnerDirect" hidden>
                   <input name="direct" type="checkbox" disabled />Request answers without thinking

@@ -25,6 +25,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+inkling = [
+    "mlx-vlm==0.8.4; sys_platform == 'darwin' and platform_machine == 'arm64'",
+]
 mlx = [
     "mlx>=0.30",
     "mlx-lm>=0.30",

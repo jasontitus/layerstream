@@ -232,6 +232,7 @@ class LayerStreamTrainer:
         return plan_training_fit(
             self.spec,
             hardware=self.hardware,
+            backend=self.config.backend,
             target_memory_gb=self.config.target_memory_gb,
             reserve_memory_gb=self.config.reserve_memory_gb,
             boundary_layer=self.config.boundary_layer,
@@ -306,17 +307,20 @@ class LayerStreamTrainer:
             except Exception as exc:
                 self._update_status(state="failed", error=str(exc))
                 raise
-        if self.spec.model_type.startswith(("inkling2_loop", "qwen4")):
+        if self.spec.model_type.startswith(("inkling2", "qwen4")):
             if self.config.backend == "torch" and self.spec.native_quant:
                 raise ValueError("Use --backend mlx for the native Qwen4, Qwen Next and Inkling loaders")
             if self.config.train_full_suffix and self.spec.native_quant:
                 raise ValueError("Packed weights are frozen. Use LoRA for suffix training.")
             if self.config.backend == "auto":
                 self.config.backend = "mlx"
-        if self.spec.model_type.startswith("inkling2_loop"):
-            if self.config.objective != "sft" or self.config.boundary_layer not in (None, 18):
-                raise ValueError("Inkling 2 Mini requires native loop SFT at boundary 18")
-            self.config.boundary_layer = 18
+        if self.spec.model_type.startswith("inkling2"):
+            fixed = self.spec.min_safe_boundary
+            if self.config.objective != "sft" or self.config.boundary_layer not in (None, fixed):
+                raise ValueError(f"Inkling 2 requires text SFT at boundary {fixed}")
+            if self.spec.native_quant == "mlx_affine4":
+                raise ValueError("Use publisher Inkling 2 weights. The oQ4e layout needs its own loader.")
+            self.config.boundary_layer = fixed
         if resume:
             latest_pre = self._latest_checkpoint()
             if latest_pre is not None:
@@ -797,6 +801,10 @@ class LayerStreamTrainer:
             # Export Universal Adapters (PEFT + MLX-LM + Sushi + Fused BF16 Pairs) & Run Evaluation
             self._update_status(phase="exporting_and_evaluating")
             export_manifest = backend.export_adapters(self.export_root, self.config)
+            from .verify import seal_export
+
+            seal_export(self.export_root, self.config, export_manifest, backend=backend.name,
+                        validation_key=validation_key if val_subset else None)
             export_manifest["launch_commands"] = build_engine_launch_commands(self.config, export_manifest)
             _atomic_write_json(self.out_dir / "export_manifest.json", export_manifest)
 

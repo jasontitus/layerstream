@@ -1,6 +1,6 @@
 # Compare generated answers on one Mac
 
-Use this for MLX Qwen4 supervised LoRA runs with a frozen prefix. Keep all model shards available. Test a few short questions first. One answer taking an unfamiliar path can hold up the bank.
+Use this for MLX Qwen4, Inkling 2 Mini and supported dense Llama and Qwen2 supervised LoRA runs with a frozen prefix. Keep all model shards available. Test a few short questions first. One answer taking an unfamiliar path can hold up the bank.
 
 ## In Studio
 
@@ -46,4 +46,4 @@ The 20-question cold cache wrote about 1.36 GB. All 60 adapter answers finished 
 
 Two further 12-step runs used identical settings and eight shared questions. One trained on 16 graph examples and the other on 16 register examples. The evaluations took 28.08 and 35.81 seconds with a warm history cache and an eight-token limit. Four previews differed. All 16 tuned outputs reached the cap, so these previews cannot establish which dataset produced better complete responses. After adding reuse of longer partial answers, a separate seven-token request for the 20-question base and final bank reused all 40 outputs without loading frozen layers.
 
-Inkling and DeepSeek do not have this built-in generated-answer path. See the [DeepSeek generation design](deepseek-generation-design.md) for the required engine changes and checks.
+Inkling Mini streams the recurrent prefix for new token histories. See [measured training and generation times](single-machine.md). DeepSeek uses a separate generation path. See the [DeepSeek generation design](deepseek-generation-design.md) for the required engine changes and checks.

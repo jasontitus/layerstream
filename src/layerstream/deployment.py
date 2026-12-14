@@ -18,8 +18,8 @@ from pathlib import Path
 
 from . import lab
 from .config import RunConfig
-from .deepseek_eval import checked_adapter
 from .telemetry import json_file
+from .verify import inspect_export
 
 BINS = {
     "sushi": "sushi",
@@ -145,6 +145,7 @@ def plan(sup, body):
     adapter = None
     hashes = {}
     release = None
+    inspection = None
     if name == "llamacpp":
         if not model.is_file() or model.suffix.lower() != ".gguf":
             raise ValueError("Choose the model GGUF")
@@ -166,7 +167,9 @@ def plan(sup, body):
                 raise ValueError(
                     "This Sushi profile needs a native DeepSeek layer-39 export. Generic LayerStream exports are not Sushi loop adapters."
                 )
-            checked_adapter(adapter, model, cfg)
+            inspection = inspect_export(run, model_dir=model)
+            if inspection.get("layout") != "sushi_stq":
+                raise ValueError("This Sushi profile requires a matching DeepSeek STQ export")
             if not all(
                 (model / f"engram-model-000{x}-of-00048.safetensors").is_file() for x in (47, 48)
             ):
@@ -190,6 +193,11 @@ def plan(sup, body):
                 fmt = "peft" if name == "mlx-serve" and cfg.backend == "torch" else "mlx"
                 artifact = lab._adapter(run, fmt)
                 adapter, filename = artifact.parent, artifact.name
+                inspection = inspect_export(run, model_dir=model)
+                if fmt in inspection["unmapped_targets"]:
+                    raise ValueError(
+                        f"Unmapped {fmt} adapter targets. Use built-in scoring or re-export."
+                    )
         for key in ("adapter_config.json", filename):
             path = adapter / key
             if not path.is_file() or path.resolve() != path:
@@ -197,6 +205,16 @@ def plan(sup, body):
             hashes[key] = lab._sha(path)
         if release and hashes != release["sha256"]:
             raise ValueError("Promoted adapter changed")
+        if inspection:
+            expected = inspection["sha256"]
+            if name == "sushi":
+                matches = hashes[filename] == expected
+            else:
+                matches = all(
+                    expected[f"{adapter.name}/{key}"] == value for key, value in hashes.items()
+                )
+            if not matches:
+                raise ValueError("Adapter changed during inspection. Preview again.")
     argv = command(
         name,
         binary,
@@ -220,6 +238,8 @@ def plan(sup, body):
         source=source,
         version=release["id"] if release else None,
         hashes=hashes,
+        adapter_integrity=inspection["integrity"] if inspection else None,
+        external_runtime_verified=False,
         binary_mtime=Path(binary).stat().st_mtime_ns,
         model_mtime=model.stat().st_mtime_ns,
     )

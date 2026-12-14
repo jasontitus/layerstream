@@ -87,7 +87,7 @@ class SimpleTokenizerAdapter:
             if kind.startswith("qwen4"):
                 eos_id = tk.token_to_id("<|im_end|>") or eos_id
                 bos_id = None
-            if kind == "inkling2_loop":
+            if kind.startswith("inkling2"):
                 bos_id = None
             adapter = cls(tk, eos_token_id=eos_id, bos_token_id=bos_id)
             adapter.qwen4 = kind.startswith("qwen4") and tk.token_to_id("<|im_start|>") is not None
@@ -117,7 +117,7 @@ class SimpleTokenizerAdapter:
                     )
             except Exception:
                 pass
-        if kind.startswith(("qwen4", "inkling2_loop", "deepseek_v41")) and vocab_size_hint > 4096:
+        if cfg_json.is_file() and int(tc.get("vocab_size", vocab_size_hint)) > 4096:
             raise ValueError(f"Missing working tokenizer for {kind} in {p}")
         # Deterministic UTF-8 byte-level fallback for synthetic/unit-test models without remote download
         return cls(_ByteFallbackTokenizer(vocab_size_hint), eos_token_id=eos_id, bos_token_id=bos_id)

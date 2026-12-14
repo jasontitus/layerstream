@@ -1895,6 +1895,8 @@ class TorchStreamingBackend(StreamingBackend):
         layers_transformed = sorted(
             {int(k.split(".")[2]) for k in self.lora_modules if k.startswith("model.layers.")}
         )
+        # Resolve aliases such as "all" and leaf names to the actual module paths.
+        projection_paths = sorted({key.split(".", 3)[3] for key in self.lora_modules})
         peft_cfg = {
             "peft_type": "LORA",
             "task_type": "CAUSAL_LM",
@@ -1902,7 +1904,7 @@ class TorchStreamingBackend(StreamingBackend):
             "r": config.lora_rank,
             "lora_alpha": config.lora_alpha,
             "lora_dropout": config.lora_dropout,
-            "target_modules": list(config.target_modules),
+            "target_modules": projection_paths,
             "bias": "none",
             "layers_to_transform": layers_transformed,
         }
@@ -1918,7 +1920,7 @@ class TorchStreamingBackend(StreamingBackend):
                         "alpha": config.lora_alpha,
                         "scale": scale,
                         "dropout": config.lora_dropout,
-                        "keys": list(config.target_modules),
+                        "keys": projection_paths,
                     },
                 },
                 indent=2,

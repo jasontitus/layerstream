@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import platform
 import shutil
 import subprocess
@@ -262,6 +263,7 @@ def plan_training_fit(
     model: str | ModelSpec,
     *,
     hardware: HardwareProfile | None = None,
+    backend: str = "auto",
     target_memory_gb: float | None = None,
     reserve_memory_gb: float | None = None,
     boundary_layer: int | None = None,
@@ -277,17 +279,23 @@ def plan_training_fit(
     avg_tokens_per_example: int = 1024,
     purge_prefix_shards: bool = False,
 ) -> FitPlan:
-    """Compute an optimal boundary layer K, quantization mode, and cache plan for target hardware.
-
-    Specifically engineered so massive MoE models like DeepSeek-V4.1-Flash-1017 (552B) and
-    Qwen3.8-Flash-Next (180B) fit cleanly on both 128 GB and 64 GB machines.
-    """
+    """Estimate resource demand. Model compatibility is checked separately in preflight."""
     spec = resolve_model_spec(model) if isinstance(model, str) else model
     hw = hardware or detect_hardware()
 
     budget_gb = float(target_memory_gb if target_memory_gb is not None else hw.accelerator_total_gb)
+    if not math.isfinite(budget_gb) or budget_gb <= 0:
+        raise ValueError("Choose a positive finite memory budget")
+    if min(max_seq_len, batch_size, est_num_examples, avg_tokens_per_example) < 1:
+        raise ValueError("Sequence length, batch size and data size must be positive")
+    if spec.num_layers < 1 or spec.boundary_width < 1:
+        raise ValueError("Expected positive layer count and hidden size")
+    if lora_rank < 0 or not 0 < rco_target_bpw <= 16:
+        raise ValueError("Check the LoRA rank and quantization target")
     if reserve_memory_gb is not None:
         reserve_gb = float(reserve_memory_gb)
+        if not math.isfinite(reserve_gb) or reserve_gb < 0:
+            raise ValueError("Choose a finite nonnegative memory reserve")
     elif hw.unified_memory:
         # macOS Unified Memory needs OS/WindowServer/Metal allocator reserve (12-20% clamped to 6..24 GB)
         reserve_gb = round(min(24.0, max(4.0, budget_gb * 0.16)), 2)
@@ -295,40 +303,48 @@ def plan_training_fit(
         # Dedicated CUDA GPU VRAM only needs ~2-4 GB driver/context reserve
         reserve_gb = round(min(6.0, max(1.5, budget_gb * 0.06)), 2)
 
-    usable_gb = max(2.0, budget_gb - reserve_gb)
+    usable_gb = max(0.0, budget_gb - reserve_gb)
     rec_backend = "mlx" if hw.accelerator == "metal" else "torch"
     notes: list[str] = []
     qwen = spec.model_type.startswith("qwen4")
-    ink = spec.model_type.startswith("inkling2_loop")
+    ink = spec.model_type.startswith("inkling2")
+    ink_small = spec.model_type in ("inkling2", "inkling2_text")
     deep_stq = spec.model_type.startswith("deepseek_v41") and spec.native_quant == "stq_175"
-    native = ink or qwen or deep_stq
+    deep_fp4 = (
+        spec.model_type.startswith("deepseek_v41")
+        and spec.native_quant == "mxfp4" and spec.min_safe_boundary == 39
+    )
+    deep = deep_stq or deep_fp4
+    native = ink or qwen or deep
     if native:
         if reserve_memory_gb is None:
             reserve_gb = round(min(24.0, max(4.0, budget_gb * 0.16)), 2)
-            usable_gb = max(2.0, budget_gb - reserve_gb)
+            usable_gb = max(0.0, budget_gb - reserve_gb)
         rec_backend = "mlx"
         notes.append("Estimated allocation only. Measure a training step with representative rows. "
                      "The MLX budget excludes host buffers and file cache.")
 
-    if spec.model_type.startswith("deepseek_v41") and (not deep_stq or objective != "sft"):
-        notes.append("Size estimate only. Training requires local Sushi STQ 1.75 and layer-39 text SFT.")
-    # 1. Auto-select optimal quantization format
-    full_bf16_gb = (spec.total_params_b * 2.0)  # 2 bytes/param
+    if spec.model_type.startswith("deepseek_v41") and (not deep or objective != "sft"):
+        notes.append("Size estimate only. Training requires a compatible local Sushi STQ pack for layer-39 text SFT.")
+    if backend != "auto":
+        rec_backend = backend
+    # 1. Estimate quantized storage using binary GiB consistently.
+    full_bf16_gb = spec.total_params_b * 1e9 * 2 / 2**30
     chosen_quant = quant_mode
     if chosen_quant == "auto":
         if spec.native_quant in QUANT_EFFECTIVE_BPW:
             # If the model is a 500B+ MoE in MXFP4 (7.2 GB/layer) on a <=80 GB machine, recommend GSQ-RCO or STQ-1.75
-            if spec.native_quant == "mxfp4" and spec.total_params_b >= 200 and budget_gb <= 80:
+            if not deep_fp4 and spec.native_quant == "mxfp4" and spec.total_params_b >= 200 and budget_gb <= 80:
                 chosen_quant = "gsq_rco"
                 notes.append(
-                    f"Auto-selected GSQ-RCO ({rco_target_bpw:.2f} bpw) to fit {spec.total_params_b:.0f}B model "
-                    f"comfortably inside {budget_gb:.0f} GB budget (STQ-1.75bpw also supported)."
+                    f"Size estimate assumes GSQ-RCO ({rco_target_bpw:.2f} bpw). "
+                    "The requested pack may require a different loader."
                 )
             else:
                 chosen_quant = spec.native_quant
         elif full_bf16_gb <= usable_gb * 0.55:
             chosen_quant = "bf16"
-        elif (spec.total_params_b * 4.5 / 8.0) <= usable_gb * 1.4:
+        elif (full_bf16_gb * 4.5 / 16.0) <= usable_gb * 1.4:
             chosen_quant = "nf4" if rec_backend == "torch" else "mxfp4"
         else:
             chosen_quant = "gsq_rco"
@@ -376,16 +392,27 @@ def plan_training_fit(
 
     if native and objective == "sft" and boundary_layer is None:
         if ink:
-            k = 18
-        elif deep_stq or budget_gb <= 12 or seq_tokens > 512 or spec.model_type.startswith("qwen4_exp"):
+            k = spec.min_safe_boundary
+        elif deep or budget_gb <= 12 or seq_tokens > 512 or spec.model_type.startswith("qwen4_exp"):
             k = n_layers - 1
         else:
-            k = n_layers - 2
-    if ink:
-        notes.append("Inkling requires K=18. Four streams cross the native loop boundary.")
-    if deep_stq:
+            k = max(min_k, n_layers - 2)
+    if ink_small:
+        notes.append("Inkling 2 Small requires K=47. Nine residual streams cross the boundary.")
+        if spec.native_quant == "nvfp4":
+            # The final eight layers store MXFP8 experts, not the pack average.
+            # One byte per value and one scale byte per 32 values.
+            expert_params = 3 * spec.num_experts * spec.hidden_size * spec.expert_intermediate_size
+            layer_gb = (expert_params * (33 / 32) + 2 * max(0, spec.params_per_layer - expert_params)) / 2**30
+            head_gb = spec.head_and_norm_bytes(16) / 2**30
+            notes.append("Final MXFP8 experts may require additional host memory while loading.")
+    elif ink:
+        notes.append("Inkling 2 Mini requires K=18. Four streams cross the native loop boundary.")
+    if deep:
         cache_dtype = "bf16"
-        notes.append("Local Sushi STQ pack and exl3_mlx required. K=39 only. Cache estimate excludes KV and index state.")
+        if deep_fp4:
+            notes.append("Size estimate only. Publisher FP8/FP4 and oQ4e cannot use the STQ training engine.")
+        notes.append("Local Flash pack and exl3_mlx required. K=39 only. Cache estimate excludes KV and index state.")
     if qwen and chosen_quant == "fp8" and objective == "sft":
         layer_gb = spec.layer_bytes(16) / 2**30
         head_gb = spec.head_and_norm_bytes(16) / 2**30
@@ -406,14 +433,14 @@ def plan_training_fit(
             act_workspace_gb += 1.5 + seq_tokens * .003 * trainable_layers
         elif ink:
             act_workspace_gb += 3.5 + seq_tokens * .003
-        elif deep_stq:
+        elif deep:
             act_workspace_gb += 6 + seq_tokens * .006
     head_and_lora_gb = round(head_gb + lora_and_adam_gb, 2)
 
-    # 4. Resident vs Two-Tier Suffix Layer Pinning (guarantees fit even on 64 GB!)
+    # 4. MLX keeps the complete suffix resident. Only Torch streams it.
     available_for_weights = max(layer_gb, usable_gb - head_and_lora_gb - act_workspace_gb)
     max_pinnable = max(1, int(available_for_weights / max(1e-4, layer_gb)))
-    if max_pinnable >= trainable_layers or (native and objective == "sft"):
+    if max_pinnable >= trainable_layers or rec_backend == "mlx" or (native and objective == "sft"):
         pinned_layers = trainable_layers
         streamed_layers = 0
         two_tier = False
@@ -448,7 +475,7 @@ def plan_training_fit(
     # Optional host cache may be disabled or capped by the user. Do not
     # reject a worker just because the auto-sized cache would fill free RAM.
     if stem_ram_cache_gb is not None:
-        if stem_ram_cache_gb < 0:
+        if not math.isfinite(stem_ram_cache_gb) or stem_ram_cache_gb < 0:
             raise ValueError("RAM cache size must be nonnegative")
         stem_ram_gb = stem_ram_cache_gb
     elif hw.unified_memory:
@@ -473,11 +500,11 @@ def plan_training_fit(
         )
 
     # 6. Disk cache & prefix shard eviction savings
-    est_tokens = max(1, est_num_examples * avg_tokens_per_example)
+    est_tokens = est_num_examples * min(max_seq_len, avg_tokens_per_example)
     elem_bytes = CACHE_BYTES_PER_ELEM[cache_dtype]
     cache_disk_gb = round((est_tokens * spec.boundary_width * elem_bytes) / (1024**3), 3)
     bf16_cache_gb = round((est_tokens * spec.boundary_width * 2.0) / (1024**3), 3)
-    comp_ratio = round(bf16_cache_gb / max(1e-9, cache_disk_gb), 2)
+    comp_ratio = round(2.0 / elem_bytes, 2)
     purged_gb = round(k * layer_gb, 2) if purge_prefix_shards else 0.0
     if purge_prefix_shards and purged_gb > 0:
         notes.append(
@@ -487,7 +514,7 @@ def plan_training_fit(
 
     freeze_tail = spec.recommended_freeze_tail if objective == "looped_sft" else 0
     fits = training_peak_gb <= usable_gb and precache_peak_gb <= usable_gb
-    if objective == "sft" and ((ink and k != 18) or (deep_stq and k != 39)):
+    if objective == "sft" and ((ink and k != spec.min_safe_boundary) or (deep and k != 39)):
         fits = False
 
     return FitPlan(

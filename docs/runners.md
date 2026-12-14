@@ -1,6 +1,6 @@
 # Evaluating larger-than-memory models
 
-Use **Evaluations** for two different questions. Built-in scoring measures whether the trained model assigns more probability to the reference tokens. Generation asks a server to write an answer using its own checkpoint, template and decoding implementation. Keep both measurements when transferring an adapter to a different quantization.
+Use **Evaluations** for two different questions. Built-in scoring measures whether the trained model assigns more probability to the reference tokens. The [built-in MLX generator](generation-cache.md) can produce actual answers for supported models. External generation uses the server’s checkpoint, template and decoder. Keep both measurements when transferring an adapter to a different quantization.
 
 ## Which runners can apply adapters?
 
@@ -13,7 +13,7 @@ Use **Evaluations** for two different questions. Built-in scoring measures wheth
 | [vLLM](https://docs.vllm.ai/en/stable/features/lora/) | Compatible PEFT adapters, named with `--lora-modules` | Use a supported GPU server. A model architecture or quantization can have narrower support. |
 | Ollama, LM Studio and other OpenAI-compatible servers | Select `ollama`, `lmstudio` or `openai_http` with a served model ID | Evaluation transport only. Configure the adapter independently in the server. |
 
-Check that the exact checkpoint, tokenizer, layer numbers, projection names, weight basis and adapter scaling match. An HTTP response or a model ID cannot establish this. For native Qwen4 STQ use built-in scoring until the runner can consume those specific exports. Ask runner maintainers for a machine-readable list of supported targets by architecture and quant, explicit rejection of unmatched tensors, the loaded adapter checksum and a way to compare base and adapted logits on fixed tokens.
+Check that the exact checkpoint, tokenizer, layer numbers, projection names, weight basis and adapter scaling match. An HTTP response or a model ID cannot establish this. For native Qwen4 STQ use built-in scoring and generation until the runner can consume those specific exports. Ask runner maintainers for a machine-readable list of supported targets by architecture and quant, explicit rejection of unmatched tensors, the loaded adapter checksum and a way to compare base and adapted logits on fixed tokens.
 
 ## DeepSeek V4.1 Flash 1017 on a 64 GiB Mac
 

@@ -199,7 +199,7 @@ def run_builtin_evaluation(
                       and not config.eval.compare_prompts and all(ex.prompt_text.strip() for ex in eval_subset[:2]))
     if include_generations and (config.eval.generate_bank or cached_samples):
         if not supports(backend, config):
-            raise ValueError("Direct question bank generation requires Qwen4 MLX LoRA SFT")
+            raise ValueError("Direct question bank generation requires Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX LoRA SFT")
         session = Session(backend, config, tokenizer, on_generation or (lambda **kw: None))
         selected = eval_subset if config.eval.generate_bank else eval_subset[:2]
         prompts = [prompt_ids(ex, tokenizer, direct=config.eval.generate_bank) for ex in selected]
@@ -212,7 +212,7 @@ def run_builtin_evaluation(
         generation = session.stats
         for ex, a, b in zip(selected, base, tuned, strict=True):
             comparisons.append(dict(
-                prompt=ex.prompt_text, base_output=tokenizer.decode(a), adapter_output=tokenizer.decode(b),
+                prompt=ex.prompt_text, expected=ex.response_text, base_output=tokenizer.decode(a), adapter_output=tokenizer.decode(b),
                 base_tokens=len(a), adapter_tokens=len(b), token_delta=len(b)-len(a),
                 base_truncated=a[-1] not in session.stop, adapter_truncated=b[-1] not in session.stop,
                 adapter_reached_eos=b[-1] in session.stop,

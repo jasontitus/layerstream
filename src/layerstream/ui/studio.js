@@ -178,6 +178,7 @@ function show(name) {
   if (page === 'Lab') window.showLab();
   window.nativePage?.(page === 'Cluster');
   if (page === 'Training') {
+    syncModel();
     refreshCaches();
     plan();
   }
@@ -251,7 +252,9 @@ function connect() {
       );
       return;
     }
+    const changedRun = !snap && data.active_run;
     snap = data.active_run || null;
+    if (changedRun && page === 'Experiments') window.showExperiments();
     if (initialView) {
       initialView = false;
       if (entry.has('view')) show(entry.get('view'));
@@ -341,6 +344,97 @@ document.addEventListener('pointermove', (e) => {
   tip.style.left = Math.max(4, Math.min(innerWidth - tip.offsetWidth - 10, e.clientX + 14)) + 'px';
   tip.style.top = Math.max(4, Math.min(innerHeight - tip.offsetHeight - 10, e.clientY + 14)) + 'px';
 });
+function cachedAnswers(s) {
+  const backend = s?.status?.suffix?.backend || s?.config?.backend;
+  const family = s?.plan?.model_type || '';
+  return (
+    backend === 'mlx' &&
+    (family.startsWith('qwen4') || family.startsWith('inkling2_loop') || ['qwen2', 'llama'].includes(family))
+  );
+}
+
+function deepSeekRun(s) {
+  return Boolean(
+    s?.plan?.model_type?.startsWith('deepseek_v41') ||
+      s?.status?.exports?.deepseek ||
+      s?.status?.exports?.deepseek_cache ||
+      ['stq_175', 'stq_270'].includes(s?.config?.quant_mode),
+  );
+}
+
+function standardRun(c) {
+  return c.objective === 'sft' && !c.train_full_suffix && !['stq_175', 'stq_270'].includes(c.quant_mode);
+}
+
+function nextSteps(s) {
+  const c = s.config;
+  const exports = s.status.exports || s.eval_report?.exports || {};
+  const deepseek = deepSeekRun(s);
+  if (s.status.state !== 'completed') return '';
+  if (c.cache_only) {
+    return `<div class="panel row between"><div><h2>Cache ready</h2>
+      <p>The frozen layers are prepared. Start a new run using these rows and the same model.</p></div>
+      <button class="primary" data-action="cached">Train from cache</button></div>`;
+  }
+  const paths = [
+    ['MLX', exports.mlx_adapter_dir],
+    ['PEFT', exports.peft_dir],
+    ['Sushi', exports.sushi_adapter_dir],
+    ['DeepSeek', exports.deepseek],
+  ].filter(([, path]) => typeof path === 'string' && path);
+  const compare = standardRun(c) && cachedAnswers(s) && !c.cache?.purge_prefix_shards;
+  return `<div class="panel">
+    <div class="row between">
+      <h2>${paths.length ? 'Adapter exported' : 'Training complete'}</h2>
+      <div class="row">
+        ${!deepseek && standardRun(c) && c.cache?.cache_dir ? '<button data-action="experiment">Try different data</button>' : ''}
+        <button class="primary" data-action="${compare ? 'answers' : 'bank'}">${compare ? 'Compare answers' : 'View evaluations'}</button>
+      </div>
+    </div>
+    ${
+      paths.length
+        ? `<details class="export"><summary>Adapter files and verification</summary>
+      ${paths.map(([name, path]) => line(name, path)).join('')}
+      ${standardRun(c) || deepseek ? '<button type="button" data-action="inspect">Check adapter files</button><div id="exportReport" role="status"></div>' : ''}
+      ${
+        deepseek
+          ? '<p>DeepSeek checks reload during export. Built-in evaluation scores reference answers. Generation requires the full model and a compatible external runner.</p>'
+          : standardRun(c)
+            ? `<p>Check this export against the run’s original data, model and cache from the workspace.</p><pre>layerstream verify ${esc(shellQuote(s.run_dir))}</pre>`
+            : ''
+      }
+      <p>Before serving, check that the runner applies the exported weights to the same base model.</p>
+    </details>`
+        : ''
+    }
+  </div>`;
+}
+
+async function inspectExport(button) {
+  const report = $('exportReport');
+  button.disabled = true;
+  report.textContent = 'Checking exported tensors and metadata…';
+  try {
+    const r = await api('inspect-export', { run_dir: selected });
+    report.innerHTML =
+      line(
+        'Integrity',
+        r.integrity === 'legacy_unsealed' ? 'Copies agree · no original checksum' : 'Checksums match',
+      ) +
+      line('LoRA rank', r.rank) +
+      line('Layers', r.layers.join(', ')) +
+      line('Tensors', r.tensors) +
+      '<p>' +
+      esc(r.deployment) +
+      '</p>' +
+      r.warnings.map(alertBox).join('');
+  } catch (e) {
+    report.innerHTML = alertBox(e.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function render() {
   const n = nodes[0];
   if (n)
@@ -348,7 +442,11 @@ function render() {
       'rail',
       `<div class="eyebrow">Local machine</div><strong>${esc(hw.device_name)}</strong><p>${esc(hw.accelerator?.toUpperCase())} · ${fmt(hw.accelerator_total_gb, 0)} GiB ${hw.unified_memory ? 'unified' : 'device'}</p>${meter(n.host_used / n.host_total)}${fmt(n.host_free, 1)} GiB RAM available<br>${fmt(hw.disk_free_gb, 1)} GiB disk free`,
     );
-  $('summary').hidden = ['Training', 'Cluster', 'Data', 'Experiments', 'Lab'].includes(page);
+  $('copy').disabled = !snap;
+  $('welcome').hidden = Boolean(selected || runs.length || !workspace);
+  $('summary').hidden =
+    ['Training', 'Cluster', 'Data', 'Experiments', 'Lab'].includes(page) ||
+    (page === 'Dashboard' && !$('welcome').hidden);
   if (['Training', 'Data', 'Experiments', 'Lab'].includes(page)) return;
   if (page === 'Cluster') {
     renderCluster();
@@ -410,7 +508,8 @@ function render() {
       final = s.val_curve.at(-1);
     change(
       'overview',
-      `<div class="kpis">
+      nextSteps(s) +
+        `<div class="kpis">
  ${metric('Progress', pre ? fmt(pct(ratio), 0) + '%' : integer(step), pre ? 'cached' : '/ ' + integer(total), pre ? 'Building boundary cache' : c.cache_only ? 'Cache only' : integer(st.suffix?.trainable_params) + ' trainable params')}
  ${metric('Elapsed time', duration(m.elapsed), '', eta ? esc(eta.scope) + ' · ' + time(eta.finish) : p.elapsed_sec != null ? 'Cache · ' + duration(p.elapsed_sec) : esc(st.phase), 'clock')}
  ${metric('Measured peak', fmt(m.peak), 'GiB', m.limit ? 'of ' + fmt(m.limit, 1) + ' GiB limit' : 'Device allocation', 'chip')}
@@ -508,35 +607,50 @@ function fields(id, specs) {
 const newName = () => 'runs/tune-' + new Date().toISOString().replace(/\D/g, '').slice(0, 14);
 function buildFields() {
   fields('modelFields', [
-    ['node', 'Worker', '', [['local', 'Local machine']]],
-    ['target_memory_gb', 'Memory target · GiB', 24, 'number'],
     ['model', 'Model path or Hugging Face ID', '', 'text', true],
-    ['data', 'Training dataset', '', 'text', true],
-    ['val_data', 'Validation dataset · optional', '', 'text', true],
-    ['output_dir', 'New run directory', '', 'text', true],
-    ['objective', 'Objective', '', ['sft', 'looped_sft', 'dpo']],
-  ]);
-  fields('cacheFields', [
-    ['backend', 'Backend', '', ['auto', 'mlx', 'torch']],
+    ['target_memory_gb', 'Memory target · GiB', 24, 'number'],
     [
-      'mode',
-      'Cache workflow',
+      'objective',
+      'Objective',
       '',
       [
-        ['train', 'Cache and train'],
-        ['produce', 'Cache only'],
-        ['consume', 'Require cache'],
+        ['sft', 'Supervised answers'],
+        ['looped_sft', 'Looped supervision'],
+        ['dpo', 'Preference pairs'],
       ],
     ],
+  ]);
+  fields('dataFields', [
+    ['data', 'Training dataset', '', 'text', true],
+    ['val_data', 'Validation dataset · optional', '', 'text', true],
+  ]);
+  fields('cacheFields', [
+    ['node', 'Worker', '', [['local', 'Local machine']]],
+    ['backend', 'Backend', '', ['auto', 'mlx', 'torch']],
     ['cache.cache_dir', 'Boundary cache directory · optional', '', 'text', true],
     ['cache.cache_dtype', 'Cache precision', '', ['bf16', 'fp8', 'int4']],
   ]);
   field('model').insertAdjacentHTML('afterend', '<datalist id="models"></datalist>');
   field('model').setAttribute('list', 'models');
+  field('data').placeholder = 'Path to training file or folder';
+  field('val_data').placeholder = 'Path to held-out questions and answers';
   fields('params', [
     ['steps', 'Optimizer steps', 100, 'number'],
     ['max_seq_len', 'Max sequence length', 512, 'number'],
+    [
+      'mode',
+      'Cache and training',
+      '',
+      [
+        ['train', 'Prepare and train'],
+        ['produce', 'Prepare cache only'],
+        ['consume', 'Train from cache'],
+      ],
+    ],
+    ['boundary_layer', 'First trainable layer', '', 'number'],
+    ['output_dir', 'New run directory', '', 'text', true],
   ]);
+  field('boundary_layer').placeholder = 'Automatic';
   fields('tuning', [
     [
       'quant_mode',
@@ -558,7 +672,6 @@ function buildFields() {
         'int8',
       ],
     ],
-    ['boundary_layer', 'First trainable layer · auto', '', 'number'],
     ['lora_rank', 'LoRA rank', 4, 'number'],
     ['lora_alpha', 'LoRA alpha', 8, 'number'],
     ['learning_rate', 'Learning rate', 0.0001, 'number'],
@@ -603,7 +716,21 @@ function buildFields() {
     ['phone_target', 'Browser projection · blank rotates, or use q_proj etc.', '', 'text', true],
     ['cache.purge_prefix_shards', 'Purge disposable staged shards', '', 'checkbox', true],
   ]);
-  for (const k of ['model', 'data', 'output_dir']) field(k).required = true;
+  for (const k of [
+    'model',
+    'data',
+    'output_dir',
+    'max_seq_len',
+    'steps',
+    'batch_size',
+    'grad_accum_steps',
+    'lora_rank',
+  ])
+    field(k).required = true;
+  for (const k of ['boundary_layer', 'max_seq_len', 'steps', 'batch_size', 'grad_accum_steps', 'lora_rank']) {
+    field(k).step = '1';
+    field(k).min = k === 'boundary_layer' || k === 'lora_rank' ? '0' : k === 'max_seq_len' ? '2' : '1';
+  }
   field('output_dir').value = newName();
 }
 function populate(config) {
@@ -670,57 +797,254 @@ function collect() {
   data.require_cache = field('mode').value === 'consume';
   return data;
 }
-let timer, estimateData;
+let localInputs = { models: [], samples: {} },
+  starterModel = '',
+  starterBudget = 24,
+  plannedModel = '';
+function syncModel() {
+  const model = field('model');
+  if (model.value.trim()) plannedModel = model.value.trim();
+  const known = localInputs.models.some(([path]) => path === model.value);
+  $('localLabel').hidden = !localInputs.models.length;
+  $('localModel').value = known ? model.value : '';
+  model.closest('label').hidden = known;
+  $('localModel').title = known ? model.value : '';
+}
+
+async function discover(initial = false) {
+  const button = $('rescan');
+  button.disabled = true;
+  try {
+    localInputs = await api('local-inputs', {});
+    const choices = localInputs.models;
+    const qwen4 = choices.find(([path]) => /Qwen4-35B-A3B-Sushi-STQ-4bpw$/i.test(path));
+    starterModel = qwen4?.[0] || (choices.length === 1 ? choices[0][0] : '');
+    $('localModel').innerHTML = opts([['', 'Enter a path or model ID…'], ...choices]);
+    if (!draft && !field('model').value) field('model').value = starterModel;
+    syncModel();
+    if (page === 'Training') plan();
+    if (!initial) toast(integer(choices.length) + ' local model folders found');
+  } catch (e) {
+    toast('Local model scan failed. Enter a path manually. ' + e.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$('rescan').onclick = () => discover();
+function resetModelSettings() {
+  const model = field('model').value.trim();
+  if (plannedModel && model && model !== plannedModel && field('mode').value !== 'consume') {
+    const reset = ['boundary_layer', 'pin_suffix_layers', 'cache.cache_dir', 'warmstart_from'];
+    const prior = reset.some((key) => field(key).value) || field('quant_mode').value !== 'auto';
+    for (const key of reset) field(key).value = '';
+    field('quant_mode').value = 'auto';
+    if (prior) toast('Model changed. Reset layer, weight format, cache path and warm start.');
+  }
+  if (model) plannedModel = model;
+}
+$('localModel').oninput = () => {
+  field('model').value = $('localModel').value;
+  resetModelSettings();
+  syncModel();
+  if (!field('model').value) field('model').focus();
+};
+
+function startFresh() {
+  form.reset();
+  field('model').value = starterModel;
+  field('target_memory_gb').value = starterBudget;
+  field('output_dir').value = newName();
+  field('node').value = 'local';
+  $('previewBox').textContent = '';
+  estimateData = null;
+  for (const details of form.querySelectorAll('details')) details.open = false;
+  draft = false;
+  show('Training');
+}
+$('new').onclick = () => {
+  initialView = false;
+  if (draft) {
+    modal(
+      'Start a new run?',
+      '<p>Replace the current configuration draft with defaults? Saved runs and data stay available.</p>',
+      startFresh,
+      'Start fresh',
+    );
+  } else startFresh();
+};
+
+function cacheMode() {
+  const mode = field('mode').value;
+  const directory = field('cache.cache_dir');
+  directory.required = mode === 'consume';
+  if (directory.required) $('cacheSettings').open = true;
+  $('launch').textContent =
+    mode === 'produce' ? 'Prepare cache' : mode === 'consume' ? 'Train from cache' : 'Launch training';
+  $('cacheHint').textContent = {
+    train: 'Compute missing rows before training. Matching rows in the shared cache can be reused.',
+    produce: 'Prepare frozen layers for this dataset. Start training later from the dashboard.',
+    consume: 'Only use saved rows. Training stops if the model, data or boundary do not match the cache.',
+  }[mode];
+}
+
+let timer, estimateData, currentPlan;
+const failedChecks = new Set();
 const inputKey = (cfg) =>
   JSON.stringify([cfg.model, cfg.data, cfg.val_data, cfg.objective, cfg.max_seq_len, cfg.seed]);
-form.oninput = (e) => {
-  if (['model', 'data', 'val_data', 'objective', 'max_seq_len', 'seed'].includes(e.target.name))
-    $('previewBox').textContent = '';
-  draft = true;
+function invalidatePlan() {
   clearTimeout(timer);
   planVersion++;
-  timer = setTimeout(() => plan(), 400);
+  currentPlan = null;
+  $('sample').hidden = true;
+  $('launch').disabled = $('trial').disabled = true;
+  $('planNote').textContent = '';
+  cacheMode();
+}
+form.oninput = (e) => {
+  if (e.target === field('model')) resetModelSettings();
+  if (
+    ['model', 'data', 'val_data', 'objective', 'max_seq_len', 'seed'].includes(e.target.name) ||
+    e.target.id === 'localModel'
+  )
+    $('previewBox').textContent = '';
+  draft = true;
+  invalidatePlan();
+  timer = setTimeout(() => plan(), 350);
 };
-async function plan(auto = false) {
-  const version = ++planVersion;
+
+function planSummary(p, cfg, estimates, checked) {
+  const c = p.compatibility;
+  const status = {
+    tested: 'Tested family',
+    experimental: 'Experimental',
+    estimate_only: 'Estimate only',
+    blocked: 'Needs attention',
+  }[c.status];
+  const layers = p.layer_options
+    .map(
+      (o) =>
+        '<button type="button" data-layer="' +
+        esc(o.boundary_layer) +
+        '" aria-pressed="' +
+        (o.boundary_layer === p.boundary_layer) +
+        '" title="Start at layer ' +
+        o.boundary_layer +
+        '">' +
+        (o.trainable_layers === 1 ? 'Last layer' : 'Last ' + integer(o.trainable_layers)) +
+        '<small class="' +
+        (o.fits_in_memory ? '' : 'warn') +
+        '">' +
+        fmt(o.training_peak_gb, 1) +
+        ' GiB' +
+        (o.fits_in_memory ? '' : ' · over') +
+        '</small></button>',
+    )
+    .join('');
+  const n = p.num_layers;
+  const budget = p.fits_in_memory ? 'Within budget' : 'Over budget';
+  const cacheSize =
+    p.cache_disk_gb < 0.1 ? fmt(p.cache_disk_gb * 1024, 1) + ' MiB' : fmt(p.cache_disk_gb) + ' GiB';
+  return `<div class="row plan-heading"><strong>${esc(p.model_type)}</strong><span class="${c.status === 'tested' ? 'good' : c.status === 'blocked' ? 'bad' : 'warn'}">${esc(status)}</span></div>
+    <p>${esc(c.summary)}</p>${c.issues.map(alertBox).join('')}
+    ${checked && !c.issues.length ? '<p class="good">File checks completed. Review any limits below.</p>' : ''}
+    <div class="row between"><h3>Training memory</h3><span class="${p.fits_in_memory ? 'good' : 'warn'}">${budget}</span></div>
+    ${line('Peak / usable budget', fmt(p.training_peak_gb, 1) + ' / ' + fmt(p.usable_compute_gb, 1) + ' GiB')}
+    ${meter(p.training_peak_gb / p.usable_compute_gb, p.fits_in_memory ? 'mint' : 'amber')}
+    ${cfg.require_cache ? '' : line('Pre-cache peak', fmt(p.precache_peak_gb, 1) + ' GiB')}
+    ${line('Backend and weights', (cfg.backend === 'auto' ? p.recommended_backend : cfg.backend) + ' · ' + p.quant_mode)}
+    ${line(estimates ? 'Cache for inspected rows' : 'Cache per 1,000 rows', cacheSize)}
+    ${line('Workspace free', fmt(p.disk_free_gb, 1) + ' GiB')}
+    ${estimates && !cfg.require_cache && p.cache_disk_gb > p.disk_free_gb ? alertBox('The estimated cache exceeds the free space on this volume. Check the cache location before starting.') : ''}
+    <div class="layers" aria-hidden="true">${Array.from({ length: Math.min(n, 512) }, (_, i) => '<i class="' + (i < p.boundary_layer ? '' : 'trained') + '"></i>').join('')}</div>
+    <div class="row between"><h3>${integer(p.boundary_layer)} frozen · ${integer(p.trainable_layers)} trainable</h3>
+      ${!cfg.require_cache && cfg.boundary_layer != null ? '<button type="button" data-layer="">Auto</button>' : ''}</div>
+    ${cfg.require_cache ? '<p>Use the same first trainable layer as the cache producer.</p>' : layers && p.layer_options.length > 1 ? '<p>Choose how many final layers to adapt. Changing this rebuilds the cache.</p><div class="layer-options">' + layers + '</div>' : ''}
+    <details><summary>Evaluation, export and limits</summary>
+      <p>${esc(c.generation)}</p><p>${esc(c.export)}</p>
+      ${[...c.cautions, ...p.notes].map((note) => '<p>' + esc(note) + '</p>').join('')}
+    </details>`;
+}
+
+async function plan(checkFiles = false) {
+  invalidatePlan();
+  const version = planVersion;
   try {
     const cfg = collect();
+    if (!cfg.model) {
+      $('plan').innerHTML =
+        '<p>Select a local model or enter its path to see supported training options, memory estimates and adapter formats.</p>';
+      return;
+    }
+    $('plan').textContent = 'Checking model…';
+    const modelKey = JSON.stringify([field('node').value, cfg.model, cfg.require_cache]);
+    // Keep a failed checkpoint check active as the user edits unrelated settings.
+    checkFiles ||= failedChecks.has(modelKey);
     const estimates = estimateData?.key === inputKey(cfg) ? estimateData : null;
     const { plan: p } = await api('plan', {
       ...cfg,
       est_num_examples: estimates?.count,
       avg_tokens_per_example: estimates?.avg || Math.min(1024, cfg.max_seq_len),
       node: field('node').value,
-      boundary_layer: auto ? null : cfg.boundary_layer,
+      check_files: checkFiles,
       cache_dtype: cfg.cache.cache_dtype,
       purge_prefix_shards: cfg.cache.purge_prefix_shards,
     });
     if (version !== planVersion) return;
-    if (auto) {
-      field('boundary_layer').value = p.boundary_layer;
-      field('boundary_layer').closest('details').open = true;
+    if (checkFiles) {
+      if (p.compatibility.status === 'blocked') failedChecks.add(modelKey);
+      else failedChecks.delete(modelKey);
     }
-    const n = p.num_layers;
-    $('plan').innerHTML =
-      `<p class="${p.fits_in_memory ? 'good' : 'warn'}">${p.fits_in_memory ? 'Within estimated budget' : 'Over estimated budget'}</p>
- ${line('Training peak', fmt(p.training_peak_gb) + ' GiB')}${meter(p.training_peak_gb / p.usable_compute_gb, p.fits_in_memory ? 'mint' : 'amber')}
- ${line('Pre-cache peak', fmt(p.precache_peak_gb) + ' GiB')}
- ${line('Usable budget', fmt(p.usable_compute_gb) + ' GiB')}
- ${line('Weight format', p.quant_mode + ' · ' + p.recommended_backend)}
- ${line(estimates ? 'Cache for inspected rows' : 'Cache per 1,000 rows', fmt(p.cache_disk_gb) + ' GiB')}
- <div class="layers">${Array.from({ length: Math.min(n, 512) }, (_, i) => `<i class="${i < p.boundary_layer ? '' : 'trained'}" title="Layer ${i}"></i>`).join('')}</div>
- <p>${integer(p.boundary_layer)} frozen · ${integer(p.trainable_layers)} suffix layers</p>
- ${p.notes.map((note) => `<p>${esc(note)}</p>`).join('')}`;
-    $('planNote').textContent = 'Estimate only. Check a representative batch before scaling up.';
+    $('plan').innerHTML = planSummary(p, cfg, estimates, checkFiles);
+    currentPlan = p;
+    const deepseek = p.model_type.startsWith('deepseek_v41');
+    const blocked = p.compatibility.status === 'blocked';
+    const simple = standardRun(cfg) && !deepseek;
+    $('trial').hidden = !simple || cfg.cache_only || !cfg.val_data || !!cfg.native_workspace;
+    $('trial').disabled = $('launch').disabled = blocked;
+    $('sample').hidden =
+      cfg.objective !== 'sft' || cfg.require_cache || !localInputs.samples[deepseek ? 'deepseek' : 'sft'];
+    if (deepseek && !cfg.require_cache)
+      $('cacheHint').textContent =
+        'DeepSeek saves the prepared states in this run. Choose Train from cache with a producer run directory for subsequent trials.';
+    $('planNote').textContent = blocked
+      ? 'Resolve the model issues above to continue.'
+      : 'Estimates exclude other apps. Start with a short trial using representative rows.';
   } catch (e) {
-    if (version === planVersion) $('plan').textContent = e.message;
+    if (version === planVersion) $('plan').innerHTML = alertBox(e.message);
   }
 }
 $('planBtn').onclick = () => plan();
-$('auto').onclick = () => plan(true);
-$('new').onclick = () => {
-  if (!draft && snap) populate(snap.config);
-  show('Training');
+$('checkFiles').onclick = () => plan(true);
+$('plan').onclick = (e) => {
+  const button = e.target.closest('[data-layer]');
+  if (!button) return;
+  field('boundary_layer').value = button.dataset.layer;
+  draft = true;
+  plan();
+};
+$('sample').onclick = () => {
+  if (!currentPlan) return;
+  const sample = localInputs.samples[currentPlan.model_type.startsWith('deepseek_v41') ? 'deepseek' : 'sft'];
+  if (!sample) return;
+  const apply = () => {
+    field('data').value = sample[0];
+    field('val_data').value = sample[1] || '';
+    field('steps').value = 4;
+    field('grad_accum_steps').value = 1;
+    $('previewBox').textContent =
+      'Sample selected · 4 single-batch updates. Inspect the rows before training.';
+    draft = true;
+    plan();
+  };
+  if (field('data').value || field('val_data').value)
+    modal(
+      'Use sample data?',
+      '<p>Switch to the example files and four single-batch updates. Your data files stay unchanged.</p>',
+      apply,
+      'Use sample',
+    );
+  else apply();
 };
 function copy() {
   if (snap) {
@@ -733,15 +1057,22 @@ $('copy').onclick = copy;
 $('preview').onclick = async () => {
   try {
     const cfg = collect();
+    if (!cfg.model || !cfg.data) throw Error('Choose a model and training file first.');
+    $('preview').disabled = true;
+    $('previewBox').textContent = 'Reading examples…';
     const { dataset: d } = await api('preview-data', cfg);
     if (inputKey(collect()) !== inputKey(cfg)) return;
     const count = d.train_count + d.val_count;
     estimateData = { key: inputKey(cfg), count, avg: Math.ceil(d.total_tokens / count) };
     plan();
     $('previewBox').innerHTML =
-      `<p>${integer(d.train_count)} training · ${integer(d.val_count)} validation · ${integer(d.dropped_overlong)} dropped</p>${d.previews.map((x) => `<details><summary>${esc(x.split)} · ${integer(x.total_tokens)} tokens</summary><pre>${esc(x.context_preview)}<br><span class="good">${esc(x.supervised_preview)}</span></pre></details>`).join('')}`;
+      `<p>${integer(d.train_count)} training · ${integer(d.val_count)} validation · longest kept example ${integer(d.max_observed_tokens)} tokens</p>
+      ${d.dropped_overlong ? alertBox(integer(d.dropped_overlong) + ' overlong examples dropped. Shorten them or raise the sequence length and check memory again.') : ''}
+      ${d.previews.map((x) => `<details><summary>${esc(x.split)} · ${integer(x.total_tokens)} tokens</summary><pre>${esc(x.context_preview)}<br><span class="good">${esc(x.supervised_preview)}</span></pre></details>`).join('')}`;
   } catch (e) {
-    toast(e.message, true);
+    $('previewBox').innerHTML = alertBox(e.message);
+  } finally {
+    $('preview').disabled = false;
   }
 };
 form.onsubmit = async (e) => {
@@ -749,6 +1080,8 @@ form.onsubmit = async (e) => {
   try {
     const config = collect(),
       node = field('node').value;
+    if (!currentPlan || currentPlan.compatibility.status === 'blocked')
+      throw Error('Wait for a valid model check before starting.');
     const trial = e.submitter?.id === 'trial';
     if (trial) {
       if (config.native_workspace) throw Error('Use Launch training to share native gradients.');
@@ -756,7 +1089,7 @@ form.onsubmit = async (e) => {
         config.objective !== 'sft' ||
         config.train_full_suffix ||
         config.cache_only ||
-        config.quant_mode === 'stq_175' ||
+        currentPlan.model_type.startsWith('deepseek_v41') ||
         !config.val_data
       )
         throw Error('Quick comparison requires LoRA SFT with a separate validation file.');
@@ -779,8 +1112,13 @@ form.onsubmit = async (e) => {
       config.early_stopping_patience = 0;
     }
     modal(
-      trial ? 'Start a quick comparison?' : 'Launch training?',
-      `<p>${esc(config.output_dir)} on ${esc(node)}</p>${line('Model', short(config.model))}${line('Dataset', config.data)}${line('Steps', config.cache_only ? 'Cache only' : config.steps)}${trial ? '<p>Fresh adapter · 4 single-row updates · first 8 validation questions at steps 0, 2 and 4. Larger datasets are sampled. No free generation.</p>' + line('Cache', config.require_cache ? 'Require existing rows' : 'Build missing rows first') : externalWarning(config)}${config.phone_gradient ? alertBox('This trial shares private LoRA activations and gradients with paired devices. Use trusted devices only.') : ''}${config.cache.purge_prefix_shards ? alertBox('Disposable prefix shards will be deleted.') : ''}`,
+      trial ? 'Start a quick comparison?' : config.cache_only ? 'Prepare frozen layers?' : 'Launch training?',
+      `<p>${esc(config.output_dir)} on ${esc(node)}</p>${line('Model', short(config.model))}${line('Dataset', config.data)}
+      ${line('First trainable layer', config.boundary_layer ?? 'Auto · estimated ' + currentPlan.boundary_layer)}
+      ${line('Steps', config.cache_only ? 'Cache only' : config.steps)}
+      ${!currentPlan.fits_in_memory ? alertBox('The estimated peak exceeds the memory budget. This run may fail.') : ''}
+      ${currentPlan.compatibility.status === 'estimate_only' ? alertBox('No local model was verified. This may download weights and require additional disk space.') : ''}
+      ${trial ? '<p>Fresh adapter · 4 single-row updates · first 8 validation questions at steps 0, 2 and 4. Larger datasets are sampled. No free generation.</p>' + line('Cache', config.require_cache ? 'Require existing rows' : 'Build missing rows first') : externalWarning(config)}${config.phone_gradient ? alertBox('This trial shares private LoRA activations and gradients with paired devices. Use trusted devices only.') : ''}${config.cache.purge_prefix_shards ? alertBox('Disposable prefix shards will be deleted.') : ''}`,
       async () => {
         const result = await api('train', { config, node });
         draft = false;
@@ -788,7 +1126,7 @@ form.onsubmit = async (e) => {
         show(trial ? 'Evaluations' : 'Dashboard');
         toast(result.queued ? 'Assigned to ' + node : 'Training worker launched');
       },
-      'Launch',
+      config.cache_only ? 'Prepare cache' : 'Launch',
     );
   } catch (e) {
     toast(e.message, true);
@@ -841,10 +1179,8 @@ function generationFields() {
   const inputs = $('evaluate').elements;
   const family = snap?.plan?.model_type || '';
   const builtin = $('engine').value === 'builtin';
-  const blocked = snap?.status?.exports?.deepseek || family.startsWith('inkling2_loop');
-  const cached =
-    (snap?.status?.suffix?.backend || snap?.config?.backend) === 'mlx' &&
-    ['qwen4_moe', 'qwen4_moe_text', 'qwen4_exp', 'qwen4_exp_text'].includes(family);
+  const cached = cachedAnswers(snap);
+  const blocked = deepSeekRun(snap) || (family.startsWith('inkling2') && !cached);
   const mode = $('generate');
   if (cached && !blocked && generationRun !== selected) {
     mode.value = 'answers';
@@ -864,7 +1200,8 @@ function generationFields() {
     ? 'This model supports scores only here. Use an external runner for answers.'
     : cached
       ? (mode.value === 'answers'
-          ? 'Use validation or JSONL with a prompt and optional answer. For direct answers, Qwen4 closes a trailing empty <think> block. '
+          ? 'Use validation or JSONL with a prompt and optional answer. ' +
+            (family.startsWith('qwen4') ? 'Qwen4 closes a trailing empty <think> block. ' : '')
           : 'Uses the original prompt. ') +
         'First answers may be slow. New tokens can require repeated reads of frozen layers. Compatible histories and answers are cached on disk. Maximum rows still applies.'
       : 'Generating up to three answers per model can be slow and requires the frozen layers.';
@@ -909,6 +1246,60 @@ function questionText(prompt) {
   const text = prompt.slice(start.length, -end.length);
   return text.includes('<|im_start|>') ? prompt : text;
 }
+function answerSummary(pairs) {
+  const measured = pairs
+    .map(([label, base, trial]) => [label, pairedStats(base, trial)])
+    .filter(([, r]) => r);
+  if (!measured.length) return '';
+  const labeled = measured.some(([, r]) => r.references);
+  const change = (n, denominator, cls) =>
+    denominator
+      ? '<span class="' + (n ? cls : 'muted') + '">' + integer(n) + ' / ' + integer(denominator) + '</span>'
+      : '—';
+  return (
+    table(
+      [
+        'Adapter',
+        'Changed',
+        ...(labeled ? ['Exact · base → adapter', 'Gained', 'Lost'] : []),
+        'Capped · base → adapter',
+      ],
+      measured.map(([label, r]) =>
+        tr([
+          esc(label),
+          integer(r.changed) + ' / ' + integer(r.questions),
+          ...(labeled
+            ? [
+                r.references
+                  ? integer(r.base) + ' → ' + integer(r.trial) + ' of ' + integer(r.references)
+                  : '—',
+                change(r.gained, r.references, 'good'),
+                change(r.lost, r.references, 'bad'),
+              ]
+            : []),
+          integer(r.baseCapped) + ' → ' + integer(r.trialCapped) + ' of ' + integer(r.questions),
+        ]),
+      ),
+    ) +
+    '<p>Changed compares both outputs on the same questions, including partial answers. ' +
+    (labeled
+      ? 'Only completed text can match a reference. Counts ignore outer whitespace and an initial Qwen4 closing think tag. Capped answers count as misses.'
+      : 'No references supplied. A change alone does not establish improvement.') +
+    '</p>'
+  );
+}
+
+function answerPair(rows, expected) {
+  return ['base', 'adapter'].map((source) =>
+    rows.map((row, i) => ({
+      prompt: row.prompt,
+      output: row[source + '_output'],
+      truncated: row[source + '_truncated'],
+      expected: row.expected ?? expected?.(row, i),
+    })),
+  );
+}
+
 function comparisons(entries, id) {
   const first = entries[0]?.[1]?.comparisons || [];
   if (!first.length) return '';
@@ -944,6 +1335,13 @@ function comparisons(entries, id) {
     '<div class="row between"><h3>Generated answers</h3>' +
     nav +
     '</div>' +
+    (entries[0][0] === 'base'
+      ? answerSummary(
+          entries
+            .slice(1)
+            .map(([key, result]) => [key === 'final' ? 'Final' : key, first, result.comparisons]),
+        )
+      : '') +
     first
       .slice(start, end)
       .map(
@@ -964,18 +1362,12 @@ function savedAnswers(b, run) {
           `<details><summary>Saved generation</summary><pre>${esc(c.prompt)}</pre><p>Base</p><pre>${esc(c.base_output)}</pre><p>Adapter</p><pre>${esc(c.adapter_output)}</pre></details>`,
       )
       .join('');
-  const entries = ['base', 'adapter'].map((source) => {
-    const generated = rows.map((row, i) => {
-      const question = run.bank?.rows?.[i];
-      return {
-        prompt: row.prompt,
-        expected: question?.prompt === row.prompt ? question?.answer : null,
-        output: row[source + '_output'],
-        truncated: row[source + '_truncated'],
-      };
-    });
-    return [source === 'base' ? 'base' : 'final', { comparisons: generated }];
+  const pair = answerPair(rows, (row, i) => {
+    const question = run.bank?.rows?.[i];
+    // The display bank can truncate long answers. Do not grade a clipped reference.
+    return question?.prompt === row.prompt && question.answer?.length < 600 ? question.answer : null;
   });
+  const entries = pair.map((comparisons, i) => [i ? 'final' : 'base', { comparisons }]);
   return comparisons(entries, 'saved-' + run.name) + generationStats(b.generation);
 }
 function generationStats(stats) {
@@ -1102,7 +1494,7 @@ function renderEval(s) {
     (s.config.objective !== 'sft' ||
       s.config.train_full_suffix ||
       s.config.cache_only ||
-      (['stq_175', 'stq_270'].includes(s.config.quant_mode) && !st.exports?.deepseek));
+      (deepSeekRun(s) && !st.exports?.deepseek));
   $('score').disabled = unsupported || busy(s) || !['completed', 'stopped'].includes(st.state);
   $('evalNote').textContent = unsupported
     ? 'Fresh scoring requires a standard LoRA SFT run. See the saved report above.'
@@ -1422,6 +1814,29 @@ document.addEventListener('click', (e) => {
   if (!d) return;
   const run = selected;
   if (d.action === 'bank') show('Evaluations');
+  if (d.action === 'inspect') inspectExport(e.target.closest('button'));
+  if (d.action === 'start') show('Training');
+  if (d.action === 'examples') show('Data');
+  if (d.action === 'experiment') show('Experiments');
+  if (d.action === 'answers' && snap) {
+    $('engine').value = 'builtin';
+    engineFields();
+    $('generate').value = 'answers';
+    show('Evaluations');
+    $('evaluate').scrollIntoView({ block: 'center' });
+  }
+  if (d.action === 'cached' && snap?.config.cache_only && snap.status.state === 'completed') {
+    const cfg = snap.config;
+    const cache = deepSeekRun(snap) ? snap.run_dir : snap.status.cache?.cache_dir || cfg.cache?.cache_dir;
+    if (!cache) return toast('The selected run has no saved cache location.', true);
+    populate({
+      ...cfg,
+      cache_only: false,
+      require_cache: true,
+      cache: { ...cfg.cache, cache_dir: cache, purge_prefix_shards: false },
+    });
+    show('Training');
+  }
   if (d.dir) {
     selectRun(d.dir);
     window.scrollTo(0, 0);
@@ -1495,10 +1910,9 @@ document.addEventListener('click', (e) => {
     const data = await api('hardware');
     workspace = data.workspace;
     $('models').innerHTML = opts(data.presets.map((p) => [p.model_id, p.key]));
-    if (!draft && !field('model').value) {
-      field('model').value = data.presets.find((x) => x.key === 'qwen4-35b-a3b')?.model_id || '';
-      if (page === 'Training') plan();
-    }
+    starterBudget = Math.max(1, Math.floor(Math.min(24, data.hardware.accelerator_total_gb || 24)));
+    if (!draft) field('target_memory_gb').value = starterBudget;
+    discover(true);
     connect();
   } catch (e) {
     toast(e.message, true);
@@ -1895,8 +2309,8 @@ $('importData').onclick = async () => {
 function resetData(rows = [], info = {}) {
   const defaults = {
     name: 'my-examples',
-    model: snap?.config.model || field('model').value,
-    limit: snap?.config.max_seq_len || 512,
+    model: field('model').value || snap?.config.model || '',
+    limit: Number(field('max_seq_len').value) || snap?.config.max_seq_len || 512,
     objective: 'sft',
     seed: 42,
     val: 10,
@@ -1926,6 +2340,16 @@ function replaceDraft(fn) {
       .catch((e) => toast(e.message, true));
 }
 $('freshDraft').onclick = () => replaceDraft(() => resetData());
+$('practiceDraft').onclick = () =>
+  replaceDraft(async () => {
+    const skill = $('practiceSkill').value;
+    const ticket = revision;
+    const { rows } = await api('datasets/practice', { skill });
+    if (ticket !== revision) throw Error('Draft changed. Load the sample again.');
+    resetData(rows, { name: 'practice-' + skill, model: field('model').value || $('dsModel').value });
+    edited = true;
+    $('audit').textContent = 'Review the sample, then check the data to save a version for training.';
+  });
 async function versions() {
   try {
     const v = await api('datasets');

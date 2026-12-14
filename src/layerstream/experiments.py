@@ -97,8 +97,9 @@ def _template(supervisor, request):
     generate = request.get("generate_bank", False)
     if not isinstance(generate, bool):
         raise ValueError("Expected a generation toggle")
-    if generate and (cfg.backend not in ("mlx", "auto") or not resolve_model_spec(cfg.model).model_type.startswith("qwen4")):
-        raise ValueError("The answer bank requires an MLX Qwen4 template")
+    from .config import supports_direct_answers
+    if generate and (cfg.backend not in ("mlx", "auto") or not supports_direct_answers(resolve_model_spec(cfg.model).model_type)):
+        raise ValueError("The answer bank requires an MLX Qwen4, Inkling 2 Mini, Qwen2 or Llama template")
     cfg.eval = EvalConfig(
         engine="builtin",
         compare_generations=generate,

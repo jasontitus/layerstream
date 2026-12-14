@@ -2,37 +2,43 @@
 
 LayerStream fine-tunes a model by running its frozen layers once for each input, saving the intermediate activations on disk and training adapters in the final layers. This lets a machine with less memory than the checkpoint train a small part of the model. It still needs enough disk space for the weights and cache.
 
-[Compare training data on a fixed use case](docs/agent-data-loop.md) with the DeepSeek layer 39 loop. Screen training data for overlap, compare generated answers by use case and reserve independent questions for one final check.
+## First run on Apple Silicon
 
-[Loop lab](docs/loop-lab.md) trains the recurrent bridges in Qwen4 and the recurrent entries and LoRAs in DeepSeek Flash 1017. Compare generated programs, public test results and round times at different depths, including DeepSeek T=6.
+Start with [a single-machine comparison](docs/single-machine.md). Use a local Qwen4 Sushi STQ 4bpw pack or the publisher Inkling 2 Mini checkpoint. Both have completed real training, export, reload and generated-answer checks. DeepSeek V4.1 Flash 1214 still needs a compatible pack and a separate training check.
 
-[Run a progressive DeepSeek coding study](docs/progressive-coding.md) from T=3 through T=6. Verify training solutions, monitor progress over a private LAN, compare generated code with stock, and keep a separate evaluation set for the selected adapter. [Read the first study results](docs/progressive-results.md).
-
-## Start with Qwen4
-
-[Low-memory training and test results](docs/low-memory-training.md) covers Qwen4 Sushi STQ, Qwen3.8 Flash Next, Inkling 2 Mini and DeepSeek V4.1 Flash 1017. **Qwen4 and DeepSeek Flash 1017 Sushi STQ have completed short training and adapter reload tests on Apple Silicon.** Inkling and Qwen3.8 Next need full-checkpoint validation. The fit planner estimates memory and cannot establish model compatibility.
-
-On Apple Silicon, from this checkout, with the local Sushi pack installed, run
-
-```bash
-uv sync
-./scripts/test-qwen4.sh "$HOME/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw" 24
+```sh
+uv sync --frozen --extra inkling
+source .venv/bin/activate
+layerstream ui --port 8765
 ```
 
-This runs the fit planner, builds a fresh cache, trains rank-4 LoRA adapters for ten steps on four sample chats and verifies the export in a separate process. Pass `8` for a smaller one-layer trial. The requested budget controls MLX allocations. The OS, Python and file cache also use memory.
+Open the local Studio address, select a checkpoint and try an editable exercise. For the same kind of comparison from the terminal, run
+
+```sh
+model="$HOME/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw"
+layerstream practice --model "$model" --output runs/routing --rank 8 --max-seq-len 96
+```
+
+This checks the files, trains for 48 updates, reloads the adapter and compares actual answers to six validation questions. Inspect `runs/routing/practice.json` for changed predictions, exact matches, unfinished answers and timings. Use a fresh output directory for each trial.
 
 ## Choosing a workflow
 
-- To edit examples, save a question bank and compare runs, see [Observatory and the data editor](docs/observatory.md). Start the local UI with `uv run layerstream ui --port 8765`.
+- To edit examples, save a question bank and compare runs, see [Observatory and the data editor](docs/observatory.md). Start the local UI with `layerstream ui --port 8765` in the activated environment.
 - For new data, use `train` with a JSONL file and a fresh output directory. Reusing a matching cache avoids recomputing existing rows. Put the cache on fast local storage.
 - To separate machines, produce a cache with `--cache-only` and consume it with `--require-cache`. See the [handoff recipe](docs/low-memory-training.md#separate-cache-production-from-training).
 - For other model families, the project also contains a PyTorch backend, looped training, DPO, a local monitoring UI and external evaluation drivers. Support depends on the model and checkpoint format. The [architecture review](docs/layerstream-review.md) covers limitations and distributed training proposals.
 
 ## Interactive experiments
 
+[Compare training data on a fixed use case](docs/agent-data-loop.md) with the DeepSeek layer 39 loop. Screen training data for overlap, compare generated answers by use case and reserve independent questions for one final check.
+
+[Loop lab](docs/loop-lab.md) trains the recurrent bridges in Qwen4 and the recurrent entries and LoRAs in DeepSeek Flash 1017. Compare generated programs, public test results and round times at different depths, including DeepSeek T=6.
+
+[Run a progressive DeepSeek coding study](docs/progressive-coding.md) from T=3 through T=6. Verify training solutions, monitor progress over a private LAN, compare generated code with stock, and keep a separate evaluation set for the selected adapter. [Read the first study results](docs/progressive-results.md).
+
 [Train DeepSeek Flash 1017 and compare generated code on LiveCodeBench v6](docs/deepseek-livecodebench.md) with a cached single-Mac run or an MLX ring.
 
-[Compare actual generated answers](docs/generation-cache.md) on one Mac with Qwen4, including unlabeled questions and side-by-side LoRA checkpoints.
+[Compare actual generated answers](docs/generation-cache.md) on one Mac with Qwen4 or Inkling 2 Mini, including unlabeled questions and side-by-side LoRA checkpoints.
 
 1. [Prepare data](docs/recipes.md) from text or documents, review suggestions, and reserve validation questions and a separate test set.
 2. [Compare data changes](docs/experiments.md) on the same questions. Preview cache coverage and the update budget before queuing trials.
