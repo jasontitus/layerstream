@@ -8,6 +8,8 @@ from pathlib import Path
 
 from concise_methods import examples as methods
 from rapid_examples import DEPENDENCIES, NAMES, TRANSFER, task
+from repair_probes import TASKS as REPAIRS
+from skill_probes import PROBES
 
 from layerstream import livecodebench
 from layerstream.deepseek_eval import sha
@@ -155,7 +157,9 @@ def pool():
 def prepare(parent, out):
     p = json.loads((parent / "generation-settings.json").read_text())
     guard = Guard(load(p["bank"], entire=True))
-    for name in NAMES + TRANSFER + DEPENDENCIES:
+    for _, description in REPAIRS.values():
+        guard.protect(description)
+    for name in NAMES + TRANSFER + DEPENDENCIES + tuple(PROBES):
         guard.methods.add(name.casefold())
         guard.protect(task(name)["question_content"])
     for path in list((out / "answers").glob("*.json")) + list(parent.glob("dev-*.json")):

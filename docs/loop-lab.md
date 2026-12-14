@@ -239,3 +239,98 @@ screen_mix partner-state 6 only balancedParity
 ```
 
 The cached fits took 3.05 and 3.06 seconds. Generating and grading one answer took another 41 and 56 seconds. Both programs failed and skipped two regression questions each. The next queue prioritized pigment transitions, rolling sensor ranges and toggling signal lines. Inspect the gate before spending time on another update. Re-run the planner after the pair. Keep a separate final assessment for a fixed candidate. A diagnostic gate selected from known failures cannot measure general coding accuracy.
+
+### Direct-code transfer study
+
+The additional 24 original method questions in `scripts/skill_probes.py` cover windows, exclusions, parity, ordering, state and paths. Each family has two development questions, one confirmation question and one reserved question. The cases deliberately fit small exhaustive oracles. Passing them says little about asymptotic complexity. The older window and dependency questions still include large stress inputs. The material builder protects all 24 prompts, including those never evaluated.
+
+Keep the original contest adapter as the starting point. The earlier `learn` adapter saw the answer to one diagnostic and serves only for exploratory comparisons. The transfer study uses separate exercises with the same direct-code interface, a fixed template prefix checked against the pack tokenizer and 16 isolated reference checks per exercise. The method and standard-input rows are independently authored. The carousel trial was excluded after a regression.
+
+```sh
+export PYTHONPATH="$PWD/src:$PWD/scripts:$PWD/../mlx-stq-trainer/src"
+export HF_HUB_OFFLINE=1 LAYERSTREAM_DEEPSEEK_DECODE=metal-f32
+parent="$PWD/runs/contest-1017"
+out="$PWD/runs/rapid-1017"
+model=$(.venv/bin/python -c 'import json,sys; print(json.load(open(sys.argv[1]))["model"])' "$parent/plan.json")
+.venv/bin/python scripts/skill_material.py "$parent" "$out" archive switchboard --mix pairedData
+.venv/bin/python scripts/skill_material.py "$parent" "$out" bundles shelves shuttles --mix continuation
+
+fit_direct() {
+  data=$1
+  candidate=$2
+  start=$3
+  rate=$4
+  updates=$5
+  shift 5
+  .venv/bin/python scripts/loop-fit.py --family deepseek --depth 6 --model "$model" \
+    --adapter "$start/fit-6/adapter" --bank "$PWD/runs/livecodebench-v6/test6.jsonl" \
+    --cache "$out/curriculum/cache" --data "$out/curriculum/$data.jsonl" \
+    --validation "$PWD/examples/deepseek-python-val.jsonl" --out "$out/$candidate/fit-6" \
+    --steps "$updates" --lr "$rate" --gate-mult 3 --seed 1017 --resident-gb 12 \
+    --max-tokens 512 --skip-loss-validation "$@"
+}
+fit_direct switchboard switch-direct "$parent" 0.001 1 --gradient-bank populate
+fit_direct archive archive-direct "$parent" 0.001 1 --gradient-bank populate
+fit_direct pairedData paired-direct "$parent" 0.0008 1 --gradient-bank only
+fit_direct continuation coding-v1 "$out/paired-direct" 0.00035 3
+```
+
+The two individual fits share a starting checkpoint. The paired step averages their gradients before clipping and Adam. The continuation inherits the combined weights, starts a fresh optimizer, and computes new gradients through all six passes. It covers the three remaining examples once. This gives four updates on five independent examples. The combination is exploratory. The single-example and mixed trials alone did not establish any new complete solve.
+
+Run a common panel with `--candidate "$parent"` and `--candidate "$out/coding-v1"`. Keep `--depth 6 --omega 0 --check-passes` and use the same question names for both. The difficult development panel uses `shortDebts balancedParity spacedWays`. The simpler regression panel uses `peakWindows zeroChoices signSwitches equalRanks delayedReset escapeCount`.
+
+Freeze the candidate before the external comparison. The following command runs ten direct-code problems from the pinned LiveCodeBench Lite test6 shard, separately from the earlier holdout.
+
+```sh
+.venv/bin/python scripts/rapid-benchmark.py "$parent" "$parent" "$out/coding-v1" \
+  "$out/lcb-fresh-v1" --check-wins
+```
+
+The benchmark excludes the study's development, holdout and exclusion lists plus the default 20-question bank. Within each stratum, a fixed hash of the question ID picks two easy and four medium LeetCode problems and four hard AtCoder problems. All arms use greedy direct code with a 768-token completion limit. The runner checks each complete program against public and private test cases using isolated containers, stopping at its first failed case. A truncated response cannot pass. This small, stratified comparison uses a different budget from the long-reasoning contest study.
+
+The results file records stock, initial T=6 and final T=6 results. With `--check-wins`, additional one-pass answers use the final adapter's same learned matrices on questions solved after training that at least one comparator missed. They are diagnostic observations on a selected subset. They do not enter the three full-panel rates. Identical answers reuse grades. The manifest pins the panel, requests, runtime, weights and grading implementation. Rerunning the same command resumes from verified local receipts. Once scores have been examined, treat this panel as development data for future studies.
+
+### Find a task where recurrence matters
+
+Screen stock **before** assigning work to a recurrent adapter. A promising result must pass every generated case, fail on stock, and fail at depth one with the identical learned weights enabled. The one-pass control uses Sushi's control export. It activates the shared core and coda matrices on the first visit. Inter-pass transitions only exist at greater depths. This comparison isolates the effect of running the recurrent recipe with its learned transitions. It does not show that no one-pass model could ever solve a problem.
+
+Use the parent and out variables above. This small example screens a few index transformations.
+
+```sh
+repair() {
+  .venv/bin/python scripts/depth-repairs.py "$parent" "$out/coding-v1" "$out" "$@"
+}
+repair --tag indices --names zeroParent prevBlock treeDist pathTurn --screen --count 400 --seed 1802
+repair --tag indicesMethods --names zeroParent treeDist --screen --full --count 400 --seed 1802
+```
+
+* `--screen` runs stock (key 0), the requested depth (default 6) on misses, then the active single pass (key 1) only on new solves. The order keeps one Sushi instance warm per arm. A missing arm means skipped or pending. Never score skipped questions as failures. Check the plan and the final process exit status.
+* `--target 3` changes the recurrent arm. `--omega 0.3` adds LoopCD only to recurrent inference. The default is zero. Report this separately from changes in depth. For an explicit diagnostic sweep use `--depths 0 1 2 3 4 5 6` without `--screen`.
+* With `--reuse indices`, the runner checks the earlier tag for matching request, model, runtime, adapter and depth receipts. Changing the test seed changes the generated inputs only. The grade cache also checks the actual tests, code, finish status, task, answer format and grader source. Use a **new tag without reuse** to generate again. The run lock prevents simultaneous use of the same parent. A PAUSE file under `$out/repairs/TAG/` stops dispatch between questions.
+* Greedy expression completion allows 96 tokens and supplies imports and the method prefix. Full methods allow 256 tokens and must supply their own imports. Only the latter test complete runnable solutions. Both use the isolated Python runner with exact integer output. An invalid submission, truncated answer or failed batch cannot pass. A runtime error gives no individual case count. Generated inputs can repeat.
+* For a discovery, rerun both controls and the winning depth with fresh generation, an independent input seed and adversarial boundary cases. Check the actual algorithm. Rule out prompt restrictions and confirm on new problems before growing the training mix. Search results are diagnostic. They cannot establish a rate on unseen benchmarks.
+
+The `screen.json` report marks a candidate only if stock and active T=1 both finished and produced incorrect results. Other control failures, including truncation, require inspection. Override completion length with `--max-tokens` for a matched retry. Recheck a lead using the full method, which removes the return-expression restriction.
+
+#### Local findings on the 1017 pack
+
+The five examples contained 1,167 tokens in total. The two cached gradients combined in 3.05 seconds after separate runs of about 211 and 201 seconds. The three further optimizer steps took 556 seconds. The combined adapter solved the small window checks but timed out on one stress case. It did not add a complete solve on the three difficult development problems. The separate ten-question benchmark stopped after eight stock submissions. No paired benchmark or holdout improvement is claimed.
+
+The first apparent gain on counting overlapping time slots was rejected. On the same prompt, stock generated the correct expression. Increasing depth had repaired a regression relative to stock. We stopped further tests on that family.
+
+On the next 46 expression tasks (30 constraints and 16 compositions, 400 generated inputs each), stock solved 23. T=6 solved five of the other 23. The identical one-pass adapter also solved four of those five. Only the zero-based survivor query, `deleteRank`, separated them. It is a limited result.
+
+```sh
+repair --tag survivor --names deleteRank --screen --max-tokens 384 --seed 4444 --count 3000
+repair --tag survivorMethod --names deleteRank --screen --full --seed 27139 --count 2000
+repair --tag rankTransfer --names sector packet reserved gapBlocks secondFilter rowHeaders \
+  --screen --full --seed 7339 --count 600
+```
+
+With every kth item removed, each block contains k−1 survivors. Before survivor i there are exactly `i // (k-1)` complete blocks. T=6 added that count to i. The active one-pass expression used `(i+1) // (k-1)`, which skips a position too soon on the last survivor of each block. For k=3, the original indices are 0, 1, 3, 4 and so on. At i=1 the one-pass answer was 2, a deleted index. T=6 passed 3,000 of 3,000 draws versus 2,595 for T=1. Stock truncated at both 96 and 384 tokens. On a separate grid of 35,946 distinct pairs checked via inverse prefix counts, T=6 passed all and T=1 passed 33,313.
+
+This correction is consistent with depth changing the indexing convention selected during decoding. The code alone cannot establish an internal reasoning mechanism. When asked for complete methods, both stock and T=6 missed the original problem. Of six related complete methods, stock solved four and T=6 missed both remaining ones. Across these seven prompts and nine earlier full-method retries there were no new full-method solves by T=6. These tests select difficult cases and overlap with the expression set. They are unsuitable for measuring general coding ability.
+
+A T=3 follow-up on the three unsolved indexing methods and a T=6 LoopCD (weight 0.3) check on those three plus `chooseBoth` and `transfer` produced no additional solves. We stopped here without expanding the curriculum.
+
+Stock-first screening is the CLI default. For a new candidate, use `--reuse` with source tags to share identical stock requests. New stock keys exclude the unused adapter. Tuned keys include adapter hashes. In a replay with generation disabled we recovered all 74 submitted answers across the 46 expression tasks. Replay and grading took 13.39 seconds. Repeating the replay with grade receipts took 0.59 seconds. Both runs matched all original outcomes. Changing weights still requires fresh generation of the applicable tuned arms. There is no cross-adapter reuse of generated text in this screen.

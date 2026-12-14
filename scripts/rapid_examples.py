@@ -4,6 +4,8 @@ import random
 from functools import reduce
 from operator import xor
 
+import skill_probes
+
 from layerstream.livecodebench import prompt
 
 NAMES = ("debtBands", "blankBursts")
@@ -12,6 +14,8 @@ DEPENDENCIES = ("finishTime", "spacedWays")
 
 
 def task(name):
+    if name in skill_probes.PROBES:
+        return skill_probes.task(name)
     if name == "finishTime":
         return dict(
             question_content="Job i takes a[i] time. For each pair [u,v] in m, job v may start only after job u finishes. Jobs are numbered from 0. Dependencies form an arbitrary DAG. Starting at time 0 with unlimited workers, return the earliest time all jobs can finish. Use linear time. 1 <= len(a) <= 200000. All times are positive integers.",
@@ -38,6 +42,9 @@ def task(name):
 
 
 def cases(k):
+    if k in skill_probes.PROBES:
+        yield from skill_probes.cases(k)
+        return
     if k in DEPENDENCIES:
         yield from dependency_cases(k)
         return
@@ -192,6 +199,9 @@ def training_row():
 
 def stress_cases(name):
     """Separate repeatable inputs, including counts that exceed signed int32."""
+    if name in skill_probes.PROBES:
+        yield from skill_probes.cases(name, stress=True)
+        return
     if name in TRANSFER:
         yield from transfer_cases(name, stress=True)
         return

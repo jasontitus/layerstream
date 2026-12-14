@@ -13,6 +13,7 @@ from contextlib import ExitStack
 from pathlib import Path
 
 from rapid_examples import DEPENDENCIES, NAMES, TRANSFER, cases, stress_cases, task, training_row
+from skill_probes import PROBES as SKILL_PROBES
 
 from layerstream import livecodebench as lcb
 from layerstream.deepseek_data import Encoder
@@ -26,7 +27,7 @@ quick = runpy.run_path(str(HERE / "quick-loop-check.py"))
 api = quick["api"]
 read, write = api["read"], api["write"]
 verify = runpy.run_path(str(HERE / "progress-1017.py"))["verify"]
-PROBES = NAMES + TRANSFER + DEPENDENCIES
+PROBES = NAMES + TRANSFER + DEPENDENCIES + tuple(SKILL_PROBES)
 
 
 def cached(path, build):
@@ -124,7 +125,7 @@ def answer_key(p, weights, depth, body, name=None):
             p["transfer_pair"] = True
         elif name in DEPENDENCIES:
             p["dependencies"] = True
-        elif name not in NAMES:
+        elif name not in NAMES and name not in SKILL_PROBES:
             raise ValueError("Unknown probe")
     return digest([body, depth, p, weights])
 
