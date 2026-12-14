@@ -37,10 +37,11 @@ Data: 32 training and 6 validation rows of chat SFT, 2,544–5,341 tokens each, 
 
 | Stage | Before | After |
 |---|---:|---:|
-| Boundary cache, 32 rows | 1,344 single-row stages at ~7.8 s each, ~2.9 h projected | 163 s in two row groups, peak 9.5 GiB |
-| Train step | not reached: 20 GiB limit exceeded on step 1 | median 1.68 s, max 2.14 s over 100 steps, peak 14.4 GiB |
+| Boundary cache, 32 rows | 1,344 single-row stages at ~7.8 s each, ~2.9 h projected | 166 s in two row groups, peak 9.4 GiB |
+| Train step | not reached: 20 GiB limit exceeded on step 1 | median 1.61 s, max 2.08 s over 100 steps, peak 14.3 GiB |
+| Whole `train` command, 100 steps | — | 327 s |
 | Held-out NLL (5 answers) | — | 0.205151 → 0.180712 at step 25 |
 
 A 128-token, 10-step run on `examples/sft_sample.jsonl` also trained and verified: held-out NLL 1.186852 → 0.841173. Both exports passed `layerstream verify`.
 
-The prefix uses BF16 dense experts where the Mac uses the native NVFP4 kernel, so boundary states differ in the last bits. The held-out NLL before training was 0.205151 here. No Metal reference run on the same rows was available.
+The prefix uses BF16 dense experts where the Mac uses the native NVFP4 kernel, so boundary states differ in the last bits. Each expert pass is within 0.54% RMS of the native kernel. With `LAYERSTREAM_INKLING_EXPERTS=quantized` (native kernel, device-resident weights) the same cache took 1,657 s and the held-out NLL before training was 0.205127, against 0.205151 with dense experts. No Metal reference run on the same rows was available.
