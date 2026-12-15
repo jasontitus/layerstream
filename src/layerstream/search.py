@@ -511,7 +511,7 @@ def publish(out, summary):
     (out / "search.html").write_text("".join(html))
 
 
-def search(a):
+def search(a, *, describe=False, exposure=None, finish_only=False):
     start = time.monotonic()
     out = a.output.expanduser().resolve()
     model = a.model.expanduser().resolve()
@@ -637,14 +637,41 @@ def search(a):
         cache=str(cache),
         preflight_s=round(time.monotonic() - start, 3),
     )
+    if describe:
+        return dict(**summary, plan=plan)
     if a.plan_only:
         print(json.dumps(dict(**summary, plan=plan), indent=2))
         return 0
-    out.mkdir(mode=0o700, parents=True)
+
+    def grade(group, base, adapted):
+        # Both sides could agree on the same stale or substituted bank.
+        if [(r["prompt"], r["expected"]) for r in base] != banks[group]:
+            raise ValueError(f"Generated answers do not match the requested {group} bank")
+        return _pairs(base, adapted, normalize=normalize)
+
+    if not finish_only:
+        out.mkdir(mode=0o700, parents=True)
     ledger = cache / "search-exposure.sqlite3"
     exposed = [dict(question_content=r["prompt"]) for r in train + val]
     holdout = [dict(question_content=r["prompt"]) for r in test]
+    if finish_only:
+        summary = json.loads((out / "search.json").read_text())
+        if (
+            not test
+            or summary.get("decision") != "development_only"
+            or not re.fullmatch(r"confirm-(?:all|subset)(?:-\d+)?", summary.get("winner") or "")
+        ):
+            raise ValueError("Choose a completed development winner with unused final questions")
+        if summary["cache"] != str(cache):
+            raise ValueError("The model or cache changed after selection")
+        summary["min_test_gain"] = a.min_test_gain or 1
+        summary["min_test_correct"] = a.min_test_correct or 0
+        start -= summary["elapsed_s"]
     register_questions(ledger, exposed, holdout)
+    if exposure:
+        exposure(False)
+    if finish_only:
+        return _finish(a, out, summary, start, test, ledger, exposed, holdout, exposure, grade)
     dump_rows(out / "pool.jsonl", train)
     dump_rows(out / "validation.jsonl", val)
     cfg = RunConfig(
@@ -689,12 +716,6 @@ def search(a):
     session = None
     active = None
     baseline = None
-
-    def grade(group, base, adapted):
-        # Both sides could agree on the same stale or substituted bank.
-        if [(r["prompt"], r["expected"]) for r in base] != banks[group]:
-            raise ValueError(f"Generated answers do not match the requested {group} bank")
-        return _pairs(base, adapted, normalize=normalize)
 
     def trial(name, indices, lr, steps, adapter, omit=None):
         summary["state"] = f"Running {name}"
@@ -777,6 +798,7 @@ def search(a):
             gained=pairs["wins"],
             lost=pairs["regressions"],
             capped=pairs["capped_after"],
+            stock_capped=pairs["capped_before"],
             seconds=round(time.monotonic() - mark, 3),
             generation=ev["generation"],
             timings=result["timings"],
@@ -869,6 +891,13 @@ def search(a):
     publish(out, summary)
     session = None
     gc.collect()
+    return _finish(a, out, summary, start, test, ledger, exposed, holdout, exposure, grade)
+
+
+def _finish(a, out, summary, start, test, ledger, exposed, holdout, exposure, grade):
+    winner = next(
+        (trial for trial in summary["trials"] if trial["name"] == summary["winner"]), None
+    )
     if summary["winner"]:
         path = out / summary["winner"]
 
@@ -894,6 +923,8 @@ def search(a):
             if test:
                 dump_rows(out / "test.jsonl", test)
                 register_questions(ledger, exposed, holdout, finish=True)
+                if exposure:
+                    exposure(True)
                 r = stage(
                     "test-answers",
                     [
@@ -932,7 +963,7 @@ def search(a):
     if summary["winner"]:
         print(
             f"Development choice {winner['name']} · {adapter_label(winner)} · rate {winner['lr']} · {winner['steps']} updates · "
-            f"{winner['stock']} → {winner['correct']}/{len(val)} on development"
+            f"{winner['stock']} → {winner['correct']}/{summary['questions']} on development"
         )
     else:
         print(f"Keep stock. No confirmation reached the required net gain of {a.min_dev_gain}.")

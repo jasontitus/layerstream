@@ -19,6 +19,8 @@ For battle-tested recipes (`DeepSeek-V4.1-1017`, `Qwen3.8-Flash-Next`, `Qwen4-35
 
 Run the following commands from the LayerStream project root.
 
+For short-answer tuning on Qwen4 or Inkling 2 Mini, start with the [Auto-tune skill](../../../.claude/skills/layerstream-tune/SKILL.md) and [guided workflow](../../../docs/auto-tune.md). Use `layerstream tune` to inspect local examples, plan bounded comparisons, follow Studio jobs and check one selected adapter. Keep the same workspace and project name across trials. Keep private records and held-out questions out of agent transcripts.
+
 ## Training-data experiments
 
 For a recurrent adapter use the [progressive coding study](../../../docs/progressive-coding.md). Its multiple changed layers invalidate the layer-39 replay path. Lock the binary, Metal library, model pack, generation budget and speculation policy for both arms. Treat length caps and failed programs as separate diagnostics. Keep project repair probes independent from training and model selection.

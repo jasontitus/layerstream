@@ -12,6 +12,8 @@ source .venv/bin/activate
 layerstream ui --port 8765
 ```
 
+For your own short-answer task, open **Auto-tune**. Drop in examples, preview what the model will see and compare training sources and settings. The [guided walkthrough](docs/auto-tune.md) also covers the `layerstream-tune` skill for Claude Code and OMP. A coding agent and Studio can follow the same job.
+
 After training, choose **Run locally** to try the selected adapter on this Mac. [Local serving and OMP](docs/local-serving.md) covers setup, packaging and measured results.
 
 Open the local Studio address, select a checkpoint and try an editable exercise. For the same kind of comparison from the terminal, run

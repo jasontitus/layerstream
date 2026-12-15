@@ -410,6 +410,15 @@ def test_search_promotion_resets_budget_and_keeps_test_sealed(tmp_path, monkeypa
     if gain == "dev_only":
         assert stages == ["verify"] and report["decision"] == "development_only"
         assert "Development only" in (args.output / "search.html").read_text()
+        # A delayed final check must verify the same adapter without another training trial.
+        training_calls = len(seen)
+        args.test_data = tmp_path / "test"
+        assert s.search(args, finish_only=True) == 0
+        final = json.loads((args.output / "search.json").read_text())
+        assert final["decision"] == "meets_target" and final["winner"] == report["winner"]
+        assert stages == ["verify", "verify", "eval"] and len(seen) == training_calls
+        with pytest.raises(ValueError, match="development winner"):
+            s.search(args, finish_only=True)
         return
     if gain == "tie":
         assert report["winner"] and report["decision"] == "keep_stock"

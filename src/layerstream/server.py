@@ -103,6 +103,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 (
                     "/api/datasets/",
                     "/api/recipes/",
+                    "/api/autotune/",
                     "/api/lab/",
                     "/api/experiments/",
                     "/api/feedback/",
@@ -295,6 +296,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 (
                     "/api/experiments/",
                     "/api/recipes/",
+                    "/api/autotune/",
                     "/api/lab/",
                     "/api/feedback/",
                     "/api/attribution/",

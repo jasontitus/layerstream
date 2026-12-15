@@ -520,6 +520,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_search(sub)
     from .local_model import add_local
     add_local(sub)
+    from .tune_cli import add_tune
+    add_tune(sub)
 
     verify = sub.add_parser("verify", help="Check an exported adapter or reload it and compare validation loss")
     verify.add_argument("run_dir")

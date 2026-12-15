@@ -13,6 +13,7 @@
     <script defer src="/static/feedback.js"></script>
     <script defer src="/static/attribution.js"></script>
     <script defer src="/static/deployment.js"></script>
+    <script defer src="/static/autotune.js"></script>
     <script defer src="/static/native.js"></script>
   </head>
   <body>
@@ -54,6 +55,10 @@
             </div>
           </div>
           <div id="overview"></div>
+          <div class="panel row between">
+            <div><h2>Find a better training mix</h2>Compare examples and settings using real answers.</div>
+            <button class="primary" data-action="tune">Auto-tune</button>
+          </div>
           <details class="panel" id="localServing">
             <summary>Run a tuned model on this Mac</summary>
             <p>Use a completed Qwen4 or Inkling 2 Mini run with its original weights. Only apps on this computer can connect.</p>
@@ -95,6 +100,73 @@
             </div>
             <div id="runs"></div>
           </div>
+        </section>
+        <section id="auto-tune" hidden>
+          <div class="row between">
+            <h1>Auto-tune</h1>
+            <div class="row">
+              <select id="tuneHistory" aria-label="Previous searches"><option value="">Previous searches</option></select>
+              <button id="tuneNew">New search</button>
+            </div>
+          </div>
+          <ol id="tuneSteps"><li>Choose data</li><li>Prepare examples</li><li>Review</li><li>Results</li></ol>
+          <div id="tuneNotice" role="alert" hidden></div>
+          <div id="tunePick" class="panel">
+            <h2>What should the model learn?</h2>
+            <p>Start with short answers you can grade exactly, like a queue name, a number or a JSON record. Files stay on this Mac.</p>
+            <div id="tuneDrop">
+              <strong>Drop your files here</strong>
+              <p>CSV, TSV, JSON, JSONL or text with Q: and A: pairs</p>
+              <div class="row">
+                <button class="primary" id="tuneBrowse">Choose files</button>
+                <button id="tuneSample">Try sample tickets</button>
+              </div>
+              <input id="tuneFiles" type="file" multiple hidden accept=".csv,.tsv,.json,.jsonl,.ndjson,.txt,.md" />
+            </div>
+            <div class="row" id="tuneSavedRow">
+              <select id="tuneSaved" class="grow" aria-label="Saved examples"></select>
+              <button id="tuneLoad">Add saved examples</button>
+            </div>
+            <div id="tuneSources"></div>
+            <div class="row between">
+              <button id="tuneDocs">Turn a document into examples</button>
+              <button id="tuneNext" class="primary" disabled>Prepare examples →</button>
+            </div>
+          </div>
+          <div id="tunePrepare" class="panel" hidden>
+            <h2>Choose what goes in and what comes back</h2>
+            <div class="fields">
+              <label>Project name<input id="tuneName" maxlength="56" value="My examples" /></label>
+              <label>Model<select id="tuneModel"></select></label>
+              <label class="wide" id="tunePathLabel" hidden>Local model folder<input id="tunePath" /></label>
+            </div>
+            <div id="tuneMap"></div>
+            <div class="fields">
+              <label>Answer format<select id="tuneFormat">
+                <option value="plain">Keep the supplied answers</option>
+                <option value="label">One label only</option>
+                <option value="json">Compact JSON</option>
+              </select></label>
+              <label>Search size<select id="tuneDepth">
+                <option value="quick">Quick · compare rates and data</option>
+                <option value="balanced" selected>Balanced · include layer choices</option>
+                <option value="thorough">Thorough · also vary adapter size</option>
+              </select></label>
+              <label class="wide">Instruction to add to each question (optional)<textarea id="tuneInstruction" rows="2" maxlength="2000" placeholder="For example, route this support ticket to Billing, Delivery or Access."></textarea></label>
+            </div>
+            <details><summary>Answer length</summary>
+              <label>Maximum tokens per answer, including the stop token<input id="tuneTokens" type="number" min="1" max="128" placeholder="Automatic · 16–128" /></label>
+              <p>The same limit applies to both models. Unfinished answers count as misses.</p>
+            </details>
+            <label class="check"><input type="checkbox" id="tuneFinal" />Use the separate final test once a better candidate is selected</label>
+            <p>Leave this off while experimenting. Reserve fresh questions for your final decision.</p>
+            <div class="row between">
+              <button id="tuneBack">← Files</button>
+              <button class="primary" id="tunePlan">Save and review plan →</button>
+            </div>
+          </div>
+          <div id="tuneReview" hidden></div>
+          <div id="tuneResults" hidden></div>
         </section>
         <section id="experiments" hidden></section>
         <section id="lab" hidden></section>

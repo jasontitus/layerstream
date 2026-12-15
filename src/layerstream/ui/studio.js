@@ -35,6 +35,7 @@ const duration = (t) =>
     : '—';
 const short = (p) => p?.split('/').pop() || '—';
 const icons = {
+  'Auto-tune': 'M12 2l2.3 7.7L22 12l-7.7 2.3L12 22l-2.3-7.7L2 12l7.7-2.3z',
   Dashboard: 'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
   Data: 'M4 4h16v16H4z M4 10h16 M4 15h16 M10 10v10',
   Training: 'M4 7h7m4 0h5M4 17h3m4 0h9 M11 5h4v4h-4zM7 15h4v4H7z',
@@ -52,6 +53,7 @@ const icon = (k) =>
   `<svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${icons[k]}"/></svg>`;
 const pages = [
   'Dashboard',
+  'Auto-tune',
   'Data',
   'Training',
   'Experiments',
@@ -174,6 +176,7 @@ function show(name) {
     loadDataPage();
     window.showRecipes();
   }
+  if (page === 'Auto-tune') window.showTuning?.();
   if (page === 'Experiments') window.showExperiments();
   if (page === 'Lab') window.showLab();
   window.nativePage?.(page === 'Cluster');
@@ -446,9 +449,9 @@ function render() {
   $('copy').disabled = !snap;
   $('welcome').hidden = Boolean(selected || runs.length || !workspace);
   $('summary').hidden =
-    ['Training', 'Cluster', 'Data', 'Experiments', 'Lab'].includes(page) ||
+    ['Auto-tune', 'Training', 'Cluster', 'Data', 'Experiments', 'Lab'].includes(page) ||
     (page === 'Dashboard' && !$('welcome').hidden);
-  if (['Training', 'Data', 'Experiments', 'Lab'].includes(page)) return;
+  if (['Auto-tune', 'Training', 'Data', 'Experiments', 'Lab'].includes(page)) return;
   if (page === 'Cluster') {
     renderCluster();
     return;
@@ -1838,6 +1841,7 @@ document.addEventListener('click', (e) => {
   if (d.action === 'inspect') inspectExport(e.target.closest('button'));
   if (d.action === 'start') show('Training');
   if (d.action === 'examples') show('Data');
+  if (d.action === 'tune') show('Auto-tune');
   if (d.action === 'experiment') show('Experiments');
   if (d.action === 'answers' && snap) {
     $('engine').value = 'builtin';
@@ -2394,7 +2398,8 @@ async function versions() {
                   esc(x.version) +
                   '">Edit copy</button> <button data-train="' +
                   esc(x.version) +
-                  '">Train</button>',
+                  '">Train</button>' +
+                  (x.objective === 'sft' ? ' <button data-tune-version="' + esc(x.version) + '">Auto-tune</button>' : ''),
               ]),
             ),
           )
@@ -2416,6 +2421,7 @@ $('versionsBtn').onclick = versions;
 $('versions').onclick = async (e) => {
   const d = e.target.closest('button')?.dataset;
   if (!d) return;
+  if (d.tuneVersion) return window.tuneVersion(d.tuneVersion);
   const get = () => api('datasets/open', { version: d.open || d.train });
   if (d.open)
     return replaceDraft(async () => {
