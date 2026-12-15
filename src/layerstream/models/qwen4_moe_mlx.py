@@ -336,6 +336,18 @@ class SigmoidRMSNormGated(nn.Module):
         return (g * x.astype(mx.float32)).astype(hidden_states.dtype)
 
 
+@mx.custom_function
+def _qkv_gradient_boundary(x):
+    return x
+
+
+@_qkv_gradient_boundary.vjp
+def _qkv_backward(primals, cotangent, output):
+    # The convolution history is concatenated along time. Its backward slice
+    # can have gaps between rows that the quantized Metal VJP reads as data.
+    return (mx.contiguous(cotangent),)
+
+
 class GatedDeltaNet(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -393,6 +405,8 @@ class GatedDeltaNet(nn.Module):
     ) -> mx.array:
         B, S, _ = inputs.shape
         qkv = self.in_proj_qkv(inputs)
+        if self.training and B > 1:
+            qkv = _qkv_gradient_boundary(qkv)
         z = self.in_proj_z(inputs).reshape(B, S, self.num_v_heads, self.head_v_dim)
         b = self.in_proj_b(inputs)
         a = self.in_proj_a(inputs)
@@ -570,6 +584,26 @@ class SharedExpertMLP(nn.Module):
         return self.down_proj(swiglu(self.gate_proj(x), self.up_proj(x)))
 
 
+def expanded_routes(gates: mx.array, trained: int, active: int, scale=1.0):
+    """Expand routing while preserving the original top-k mass and tie choices."""
+    if not 0 < trained < active <= gates.shape[-1]:
+        raise ValueError("Expected 0 < trained < active <= expert count")
+    frozen = mx.stop_gradient(gates)
+    core = mx.argpartition(frozen, kth=-trained, axis=-1)[..., -trained:]
+    # Remove the actual core indices rather than partitioning twice and assuming
+    # compatible tie breaking. Zero is a possible probability, so mask with -1.
+    remaining = mx.put_along_axis(frozen, core, mx.full(core.shape, -1, gates.dtype), axis=-1)
+    extra = active - trained
+    tail = mx.argpartition(remaining, kth=-extra, axis=-1)[..., -extra:]
+    indices = mx.stop_gradient(mx.concatenate([core, tail], axis=-1))
+    scores = mx.take_along_axis(gates, indices, axis=-1)
+    denom = mx.maximum(scores[..., :trained].sum(axis=-1, keepdims=True), 1e-12)
+    weights = scores / denom
+    return indices, mx.concatenate(
+        [weights[..., :trained], (weights[..., trained:] * scale).astype(weights.dtype)], axis=-1
+    )
+
+
 class SparseMoeBlock(nn.Module):
     def __init__(self, args: TextArgs):
         super().__init__()
@@ -586,13 +620,28 @@ class SparseMoeBlock(nn.Module):
         )
         self.shared_expert_gate = nn.Linear(args.hidden_size, 1, bias=False)
 
-    def __call__(self, x: mx.array) -> mx.array:
-        gates = mx.softmax(self.gate(x), axis=-1, precise=True)
+    def routes(self, gates: mx.array):
         k = self.top_k
+        active = getattr(self, "expanded_k", k)
+        if active != k:
+            if not self.norm_topk_prob:
+                raise ValueError("Expanded routing requires normalized top-k probabilities")
+            scale = 1.0
+            if "extra_logit" in self:
+                scale = 2 * mx.sigmoid(self.extra_logit)
+            indices, weights = expanded_routes(gates, k, active, scale)
+            if "tail_policy" in self:
+                weights = self.tail_policy(indices, weights, k)
+            return indices, weights
         inds = mx.stop_gradient(mx.argpartition(gates, kth=-k, axis=-1)[..., -k:])
         scores = mx.take_along_axis(gates, inds, axis=-1)
         if self.norm_topk_prob:
             scores = scores / mx.maximum(scores.sum(axis=-1, keepdims=True), 1e-12)
+        return inds, scores
+
+    def __call__(self, x: mx.array) -> mx.array:
+        gates = mx.softmax(self.gate(x), axis=-1, precise=True)
+        inds, scores = self.routes(gates)
         y = self.switch_mlp(x, inds)
         y = (y * scores[..., None]).sum(axis=-2)
         shared_y = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
@@ -806,7 +855,17 @@ class Attention(nn.Module):
         kv_start = cache.offset if cache is not None else 0
         rope_start = cache.rope_offset if cache is not None else int(pos_offset)
 
-        sel_mask = self.indexer(x, cache, pos_offset=pos_offset) if self.indexer is not None else None
+        # A batched one-token replay can have a different RoPE position per
+        # example. Only bypass index selection below its first sparse block.
+        replay = getattr(cache, "replay_lengths", None)
+        if replay is not None:
+            if S != 1 or replay.shape != (B,) or (
+                self.indexer is not None and (kv_start + S) // self.indexer.ratio > self.indexer.block_topk
+            ):
+                raise ValueError("Replay requires one token per short, dense history")
+            sel_mask = cache.replay_mask()
+        else:
+            sel_mask = self.indexer(x, cache, pos_offset=pos_offset) if self.indexer is not None else None
         q = self.q_proj(x)
         k = self.k_proj(x)
         v = self.v_proj(x)
@@ -818,8 +877,10 @@ class Attention(nn.Module):
 
         q = self.q_norm(q)
         k = self.k_norm(k)
-        positions = rope_start + mx.arange(S, dtype=mx.int32)
+        positions = replay if replay is not None else rope_start + mx.arange(S, dtype=mx.int32)
         cos, sin = _rope_cos_sin(positions, self._inv_freq, self._rope_scaling)
+        if replay is not None:
+            cos, sin = cos[:, None, :], sin[:, None, :]
         q = _apply_partial_rope(q, cos, sin).transpose(0, 2, 1, 3)
         k = _apply_partial_rope(k, cos, sin).transpose(0, 2, 1, 3)
         v = v.transpose(0, 2, 1, 3)
