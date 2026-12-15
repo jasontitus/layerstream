@@ -4,7 +4,7 @@ LayerStream fine-tunes a model by running its frozen layers once for each input,
 
 ## First run on Apple Silicon
 
-Start with [a single-machine comparison](docs/single-machine.md). Use Qwen4 MLX 4-bit with [BF16 n-grams](docs/local-serving.md#prepare-qwen4-mlx-with-original-n-grams), Qwen4 Sushi STQ 4bpw or the publisher Inkling 2 Mini checkpoint. All three have completed real training, export, reload and generated-answer checks. DeepSeek V4.1 Flash 1214 still needs a compatible pack and a separate training check.
+Start with [a single-machine comparison](docs/single-machine.md). Use Qwen4 MLX 4-bit with [BF16 n-grams](docs/local-serving.md#prepare-qwen4-mlx-with-original-n-grams), Qwen4 Sushi STQ 4bpw or the publisher Inkling 2 Mini checkpoint. All three have completed real training, export, reload and generated-answer checks. [DeepSeek V4.1 Flash 1214](docs/deepseek-1214.md) started generating from the publisher checkpoint on an external SSD. Training and completed answers remain unverified.
 
 ```sh
 uv sync --frozen --extra inkling
@@ -49,6 +49,8 @@ Add `--plan-only` for the model fit and trial budget. Reserve `--test-data` for 
 - For other model families, the project also contains a PyTorch backend, looped training, DPO, a local monitoring UI and external evaluation drivers. Support depends on the model and checkpoint format. The [architecture review](docs/layerstream-review.md) covers limitations and distributed training proposals.
 
 ## Interactive experiments
+
+[Compare eight and sixteen active experts in Qwen4](docs/qwen4-width-study.md) or [search for selective expansion with cached replay](docs/qwen4-expert-sweep.md). The Banking77 pilots favor keeping the default eight. The [mlx-serve measurements](docs/qwen4-serving-results.md) cover decode speed separately.
 
 [Compare training data on a fixed use case](docs/agent-data-loop.md) with the DeepSeek layer 39 loop. Screen training data for overlap, compare generated answers by use case and reserve independent questions for one final check.
 

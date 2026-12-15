@@ -66,7 +66,7 @@ Inspection checks the export manifest and deployment requirements without runnin
 
 ## DeepSeek release check
 
-DeepSeek uses the [native layer 39 recipe](low-memory-training.md) with fixed attention targets. Flash 1017 has prior training results. Flash 1214 needs separate verification. The publisher and Basalt checkpoints cannot substitute for the expected Sushi layout. The practice command does not run this architecture.
+DeepSeek uses the [native layer 39 recipe](low-memory-training.md) with fixed attention targets. Flash 1017 has prior training results. Sushi started [stock 1214 generation from the publisher checkpoint](deepseek-1214.md) on a 128 GiB M5 Max. The 1214 training path still needs separate verification. Neither the publisher nor Basalt layout can replace the Sushi STQ pack for this training recipe. The practice command does not run this architecture.
 
 ```sh
 python scripts/check-deepseek-1214.py
