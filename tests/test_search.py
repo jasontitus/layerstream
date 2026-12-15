@@ -216,6 +216,7 @@ def test_search_promotion_resets_budget_and_keeps_test_sealed(tmp_path, monkeypa
         min_safe_boundary=0,
     )
     monkeypatch.setattr(s, "resolve_model_spec", lambda *_: spec)
+    monkeypatch.setattr("layerstream.qwen_pack.check_bf16", lambda *_: {})
     monkeypatch.setattr(
         s,
         "preflight",

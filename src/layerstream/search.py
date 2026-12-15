@@ -517,8 +517,12 @@ def search(a):
     model = a.model.expanduser().resolve()
     spec = resolve_model_spec(str(model))
     if not warm.supported_model(spec):
-        raise ValueError("Use Qwen4 STQ 4bpw or Inkling 2 Mini NVFP4")
-    q4 = spec.model_type.startswith("qwen4")
+        raise ValueError("Use Qwen4 STQ or MLX 4-bit with BF16 n-grams, or Inkling 2 Mini NVFP4")
+    stq = spec.native_quant == "stq_4"
+    if spec.model_type.startswith("qwen4"):
+        from .qwen_pack import check_bf16
+
+        check_bf16(model)
     if (
         not 1 <= a.screen_steps <= a.steps
         or not 1 <= a.tokens <= 128
@@ -661,7 +665,7 @@ def search(a):
         ce_chunk_tokens=32,
         cache=CacheConfig(cache_dir=str(cache), cache_dtype="bf16", stem_ram_cache_gb=0),
     )
-    cfg.stq_resident_gb = 5 if q4 else 0
+    cfg.stq_resident_gb = 5 if stq else 0
     publish(out, summary)
     print(f"Preparing {len(train)} rows and {len(val)} questions", flush=True)
     mark = time.monotonic()
@@ -678,7 +682,7 @@ def search(a):
     summary["precache"] = ready["precache"]
     cfg.cache_only = False
     cfg.require_cache = True
-    cfg.stq_resident_gb = min(13, max(0, a.target_memory_gb - 11)) if q4 else 0
+    cfg.stq_resident_gb = min(13, max(0, a.target_memory_gb - 11)) if stq else 0
     cfg.eval.generate_bank = cfg.eval.compare_generations = True
     cfg.eval.max_new_tokens = a.tokens
     cfg.eval.max_eval_samples = len(val)

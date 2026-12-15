@@ -627,6 +627,13 @@ class MLXStreamingBackend(StreamingBackend):
                 )
                 if not attached:
                     raise ValueError(f"No supported n-gram table for layer {layer_idx}")
+                if (self.streamer.config.get("model_type") == "qwen4_moe"
+                        and self._mlx_cfg.get("split_ngram_parts") == 128):
+                    from ..models.ngram_shards import ShardedNgrams
+
+                    table = getattr(ng_emb.ngram_embedding, "_sidecar", None)
+                    if not isinstance(table, ShardedNgrams) or table.scale is not None:
+                        raise ValueError("Use layerstream qwen-bf16 to attach original Qwen4 BF16 n-grams")
                 if attached:
                     layer_keys = [
                         k for k in layer_keys if ".ple.ple_embedding.ngram_embedding." not in k

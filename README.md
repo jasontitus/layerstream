@@ -4,13 +4,15 @@ LayerStream fine-tunes a model by running its frozen layers once for each input,
 
 ## First run on Apple Silicon
 
-Start with [a single-machine comparison](docs/single-machine.md). Use a local Qwen4 Sushi STQ 4bpw pack or the publisher Inkling 2 Mini checkpoint. Both have completed real training, export, reload and generated-answer checks. DeepSeek V4.1 Flash 1214 still needs a compatible pack and a separate training check.
+Start with [a single-machine comparison](docs/single-machine.md). Use Qwen4 MLX 4-bit with [BF16 n-grams](docs/local-serving.md#prepare-qwen4-mlx-with-original-n-grams), Qwen4 Sushi STQ 4bpw or the publisher Inkling 2 Mini checkpoint. All three have completed real training, export, reload and generated-answer checks. DeepSeek V4.1 Flash 1214 still needs a compatible pack and a separate training check.
 
 ```sh
 uv sync --frozen --extra inkling
 source .venv/bin/activate
 layerstream ui --port 8765
 ```
+
+After training, choose **Run locally** to try the selected adapter on this Mac. [Local serving and OMP](docs/local-serving.md) covers setup, packaging and measured results.
 
 Open the local Studio address, select a checkpoint and try an editable exercise. For the same kind of comparison from the terminal, run
 

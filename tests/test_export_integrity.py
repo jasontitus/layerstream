@@ -283,3 +283,25 @@ def test_deepseek_layout_checks_actual_names_not_shared_dimensions(tmp_path):
         ),
     )
     assert verify._deepseek_layout(tmp_path) == "sushi_stq"
+
+
+@pytest.mark.parametrize("kind", ["qwen4", "mini"])
+def test_adapter_bundle(tmp_path, monkeypatch, kind):
+    from layerstream import local_model
+
+    run = make_run(tmp_path)
+    monkeypatch.setattr(local_model, "family", lambda model: kind)
+    monkeypatch.setattr(local_model, "identity", lambda model: dict(config="test"))
+    out = tmp_path / "local"
+    d = local_model.bundle(run, out)
+    assert d["recipe"]["lora_layers"] == [1]
+    assert d["alias"] in (out / "omp/models.yml").read_text()
+    assert (out / "Run.command").stat().st_mode & 0o100
+    if kind == "mini":
+        weights = load_file(out / "adapter_model.safetensors")
+        assert "base_model.model.layers.1.self_attn.q_proj.lora_A.weight" in weights
+    with pytest.raises(FileExistsError):
+        local_model.bundle(run, out)
+    (out / next(iter(d["hashes"]))).write_bytes(b"changed")
+    with pytest.raises(ValueError, match="adapter files changed"):
+        local_model.serve(out)

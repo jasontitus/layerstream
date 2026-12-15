@@ -54,6 +54,26 @@
             </div>
           </div>
           <div id="overview"></div>
+          <details class="panel" id="localServing">
+            <summary>Run a tuned model on this Mac</summary>
+            <p>Use a completed Qwen4 or Inkling 2 Mini run with its original weights. Only apps on this computer can connect.</p>
+            <div class="fields">
+              <label>Run or search<select id="localChoice"></select></label>
+              <label>Port<input id="localPort" type="number" value="12345" min="1024" max="65535" /></label>
+            </div>
+            <p id="localHint"></p>
+            <div class="row">
+              <button class="primary" id="localStart" disabled>Run locally</button>
+              <button id="localRefresh">Refresh</button>
+              <button id="localStop" class="danger" hidden>Stop server</button>
+            </div>
+            <div role="status" id="localStatus"></div>
+            <div id="localTry" hidden>
+              <label>Try a question<textarea id="localPrompt" rows="3" maxlength="8000"></textarea></label>
+              <button id="localAsk">Ask model</button>
+              <pre id="localAnswer" role="status"></pre>
+            </div>
+          </details>
           <div class="panel">
             <div class="row between">
               <h2>Training runs <span id="count"></span></h2>

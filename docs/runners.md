@@ -2,6 +2,8 @@
 
 Use **Evaluations** for two different questions. Built-in scoring measures whether the trained model assigns more probability to the reference tokens. The [built-in MLX generator](generation-cache.md) can produce actual answers for supported models. External generation uses the server’s checkpoint, template and decoder. Keep both measurements when transferring an adapter to a different quantization.
 
+On a Mac, [run the selected adapter from Studio](local-serving.md) for Qwen4 or Inkling 2 Mini.
+
 ## Which runners can apply adapters?
 
 | Runner | Adapter path | Limit for this project |

@@ -611,6 +611,8 @@ class SafetensorsShardStreamer:
 
         Refuses to mutate the user's shared global `~/.cache/huggingface/hub` unless `allow_global_hf_cache=True`.
         """
+        if (self.model_dir / "layerstream_bf16.json").exists():
+            raise PermissionError("Cannot purge linked BF16 model views")
         if not allow_global_hf_cache and self._is_inside_global_hf_cache():
             raise PermissionError(
                 f"Refusing to delete shared global HuggingFace cache shards in {self.model_dir}. "

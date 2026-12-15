@@ -387,6 +387,7 @@ function nextSteps(s) {
     <div class="row between">
       <h2>${paths.length ? 'Adapter exported' : 'Training complete'}</h2>
       <div class="row">
+        ${paths.length && standardRun(c) && ['auto', 'stq_4', 'mlx_affine4', 'nvfp4'].includes(c.quant_mode) && /qwen4|inkling.*mini/i.test(c.model) ? '<button data-action="local">Run locally</button>' : ''}
         ${!deepseek && standardRun(c) && c.cache?.cache_dir ? '<button data-action="experiment">Try different data</button>' : ''}
         <button class="primary" data-action="${compare ? 'answers' : 'bank'}">${compare ? 'Compare answers' : 'View evaluations'}</button>
       </div>
@@ -1833,6 +1834,7 @@ document.addEventListener('click', (e) => {
   if (!d) return;
   const run = selected;
   if (d.action === 'bank') show('Evaluations');
+  if (d.action === 'local') window.runLocal(selected);
   if (d.action === 'inspect') inspectExport(e.target.closest('button'));
   if (d.action === 'start') show('Training');
   if (d.action === 'examples') show('Data');

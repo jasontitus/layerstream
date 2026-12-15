@@ -1,6 +1,6 @@
 # Find useful training examples on one Mac
 
-Use `layerstream search` for supervised tuning with short, objectively graded outputs such as intent routing, class labels and normalized identifiers. It currently supports local Qwen4 35B A3B Sushi STQ 4bpw and Inkling 2 Mini publisher NVFP4/MXFP8 checkpoints on MLX. [The operations study](operations-study.md) demonstrates a more structured task. For simple function calls, try the [simulated print API](press-study.md) with positional integer scoring. For code, use [test-based grading](agent-data-loop.md) instead of exact string matching.
+Use `layerstream search` for supervised tuning with short, objectively graded outputs such as intent routing, class labels and normalized identifiers. It currently supports local Qwen4 35B A3B Sushi STQ 4bpw, [Qwen4 MLX affine 4-bit with BF16 n-grams](local-serving.md), and Inkling 2 Mini publisher NVFP4/MXFP8 checkpoints on MLX. [The operations study](operations-study.md) demonstrates a more structured task. For simple function calls, try the [simulated print API](press-study.md) with positional integer scoring. For code, use [test-based grading](agent-data-loop.md) instead of exact string matching.
 
 ## Give it a pool and an independent question bank
 

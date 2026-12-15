@@ -11,6 +11,7 @@ import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -268,7 +269,9 @@ def status(sup):
                 for m in json.loads(response.read(262144))["data"]
                 if isinstance(m.get("id"), str)
             ]
-            if models and proc.poll() is None:
+            if models and proc.poll() is None and ("alias" not in info or info["alias"] in models):
+                if "alias" in info:
+                    models = [info["alias"]]
                 return dict(info, state="serving", models=models)
     except (OSError, http.client.HTTPException, ValueError, TypeError, KeyError, AttributeError):
         pass
@@ -292,6 +295,8 @@ def evaluation_source(sup, request):
         return None
     if proc.poll() is not None:
         raise ValueError("The managed server exited. Refresh the deployment first.")
+    if info.get("alias") and request.get("server_model") != info["alias"]:
+        raise ValueError("Use the managed adapter model ID for this evaluation")
     return {
         key: info[key]
         for key in ("id", "runner", "run", "source", "version", "hashes", "fingerprint", "command")
@@ -311,13 +316,72 @@ def shutdown(sup):
         sup._deployment = None
 
 
+def _check_port(port):
+    # Allow an immediate restart after the last HTTP connection enters TIME_WAIT.
+    # Listen as well as bind so a live listener still fails the check.
+    with socket.socket() as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", port))
+        sock.listen(1)
+
+
+def _ask(sup, body):
+    # Snapshot the owned process without holding a global lock during generation.
+    prompt = body.get("prompt")
+    if not isinstance(prompt, str) or not 1 <= len(prompt.strip()) <= 8000:
+        raise ValueError("Enter a question up to 8,000 characters")
+    with LOCK:
+        item = getattr(sup, "_deployment", None)
+        if (
+            not item
+            or item[0].poll() is not None
+            or item[1]["id"] != body.get("id")
+            or not item[1].get("alias")
+        ):
+            raise ValueError("Select a running local adapter")
+        info = item[1]
+    request = dict(
+        model=info["alias"],
+        messages=[dict(role="user", content=prompt)],
+        max_tokens=128,
+        temperature=0,
+        reasoning_effort="none",
+    )
+    conn = http.client.HTTPConnection("127.0.0.1", info["port"], timeout=180)
+    try:
+        conn.request(
+            "POST",
+            "/v1/chat/completions",
+            json.dumps(request),
+            {"Content-Type": "application/json"},
+        )
+        response = conn.getresponse()
+        data = json.loads(response.read(1048576))
+        if response.status != 200:
+            raise ValueError(str(data.get("error", "Local generation failed")))
+        result = data["choices"][0]
+        if item[0].poll() is not None or getattr(sup, "_deployment", None) is not item:
+            raise ValueError("The server changed while generating")
+        return dict(
+            answer=result["message"]["content"], capped=result.get("finish_reason") == "length"
+        )
+    finally:
+        conn.close()
+
+
 def handle(sup, action, body):
+    if action == "ask":
+        return _ask(sup, body)
     with LOCK:
         if action == "status":
             return status(sup)
         if action == "list":
             return dict(runners={x: executable(x) for x in BINS}, deployment=status(sup))
-        if action in ("stop", "start") and getattr(sup, "_serving_jobs", None):
+        if action == "choices":
+            from .local_model import choices
+
+            return dict(choices=choices(sup.runs_root), deployment=status(sup))
+        if action in ("stop", "start", "local") and getattr(sup, "_serving_jobs", None):
             raise ValueError("Wait for the managed server's evaluation to finish before switching")
         if action == "stop":
             item = getattr(sup, "_deployment", None)
@@ -325,6 +389,38 @@ def handle(sup, action, body):
                 raise ValueError("Deployment changed. Refresh first.")
             shutdown(sup)
             return status(sup)
+        if action == "local":
+            from .local_model import bundle, choices
+
+            current = getattr(sup, "_deployment", None)
+            if current and current[0].poll() is None:
+                raise ValueError("Stop the managed server before loading another adapter")
+            path = body.get("run_dir")
+            if not any(x["path"] == path for x in choices(sup.runs_root)):
+                raise ValueError("Choose a completed local run or search")
+            port = body.get("port", 12345)
+            if type(port) is not int or not 1024 <= port <= 65535:
+                raise ValueError("Choose a port between 1024 and 65535")
+            _check_port(port)
+            out = lab._folder(sup) / "exports" / uuid.uuid4().hex
+            d = bundle(Path(path), out, port)
+            argv = [sys.executable, "-I", "-m", "layerstream.cli", "serve", str(out)]
+            info = dict(
+                command=shlex.join(argv),
+                port=port,
+                run_dir=path,
+                run=Path(path).name,
+                source="final",
+                version=None,
+                runner="mlx-serve" if d["kind"] == "mini" else "openai_http",
+                alias=d["alias"],
+                hashes=d["hashes"],
+                bundle=str(out),
+                decision=d["decision"],
+                external_runtime_verified=False,
+                fingerprint=lab._sha(out / "bundle.json"),
+            )
+            return _start(sup, argv, info)
         if action not in ("preview", "start"):
             raise ValueError("Unknown deployment action")
         argv, info = plan(sup, body)
@@ -337,20 +433,23 @@ def handle(sup, action, body):
         if current_id != body.get("replace"):
             raise ValueError("The managed server changed. Review the launch again.")
         if not current_id or info["port"] != current[1]["port"]:
-            with socket.socket() as sock:
-                sock.bind(("127.0.0.1", info["port"]))
+            _check_port(info["port"])
         if current_id:
             shutdown(sup)
-        info.update(id=uuid.uuid4().hex, created=time.time())
-        log = lab._folder(sup) / (info["id"] + ".log")
-        with log.open("xb") as f:
-            proc = subprocess.Popen(
-                argv,
-                cwd=sup.workspace_dir,
-                stdout=f,
-                stderr=subprocess.STDOUT,
-                stdin=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        sup._deployment = (proc, info, log)
-        return dict(info, state="starting")
+        return _start(sup, argv, info)
+
+
+def _start(sup, argv, info):
+    info.update(id=uuid.uuid4().hex, created=time.time())
+    log = lab._folder(sup) / (info["id"] + ".log")
+    with log.open("xb") as f:
+        proc = subprocess.Popen(
+            argv,
+            cwd=sup.workspace_dir,
+            stdout=f,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    sup._deployment = (proc, info, log)
+    return dict(info, state="starting")

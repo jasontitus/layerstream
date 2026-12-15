@@ -13,7 +13,7 @@ from .trainer import LayerStreamTrainer
 
 def supported_model(spec):
     return (
-        spec.model_type.startswith("qwen4") and spec.native_quant == "stq_4"
+        spec.model_type.startswith("qwen4") and spec.native_quant in ("stq_4", "mlx_affine4")
     ) or (
         spec.model_type.startswith("inkling2_loop") and spec.native_quant == "nvfp4"
     )
@@ -23,7 +23,7 @@ def compatible(cfg, resume=False):
     return (
         not resume
         and cfg.backend == "mlx"
-        and (cfg.quant_mode == "stq_4" or (cfg.quant_mode == "nvfp4" and cfg.boundary_layer == 18))
+        and (cfg.quant_mode in ("stq_4", "mlx_affine4") or (cfg.quant_mode == "nvfp4" and cfg.boundary_layer == 18))
         and cfg.boundary_layer is not None
         and cfg.require_cache
         and not cfg.cache_only

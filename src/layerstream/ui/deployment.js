@@ -50,7 +50,7 @@
           line('Managed server', current.state) +
           (current.command ? '<pre>' + esc(current.command) + '</pre>' : '') +
           (current.tail ? '<pre>' + esc(current.tail) + '</pre>' : '') +
-          (current.models
+          (current.models && !current.alias
             ? '<label>Served model<select id="dpID">' +
               opts(current.models) +
               '</select></label><button id="dpUse">Use in Evaluations</button>'
@@ -65,7 +65,7 @@
               toast(e.message, true);
             }
           };
-        if (current.models)
+        if (current.models && !current.alias)
           $('dpUse').onclick = () => {
             const id = $('dpID').value;
             selectRun(current.run_dir);
@@ -123,4 +123,103 @@
     root.ontoggle = refresh;
     $('dpRefresh').onclick = refresh;
   };
+})();
+
+(() => {
+  const panel = $('localServing');
+  if (!panel) return;
+  const select = $('localChoice'), start = $('localStart'), stop = $('localStop');
+  const call = (action, body = {}) => api('deployment/' + action, body);
+  let choices = [], timer, current = {}, pending = false;
+
+  function controls() {
+    const choice = choices.find((x) => x.path === select.value);
+    const active = ['starting', 'serving'].includes(current.state);
+    start.disabled = pending || active || !choice;
+    select.disabled = $('localPort').disabled = pending || active;
+    stop.hidden = !active;
+    stop.disabled = $('localRefresh').disabled = pending;
+    start.textContent = choice?.decision === 'keep_stock' ? 'Preview adapter' : 'Run locally';
+    const notes = {
+      keep_stock: 'The adapter missed its test target. Keep stock for normal use.',
+      meets_target: 'The selected adapter met the test target.',
+      development_only: 'Selected on development answers only.',
+    };
+    $('localHint').textContent = active ? '' : choice
+      ? choice.model + ' · ' + (notes[choice.decision] || 'Check the tuned answers before relying on this run.')
+      : 'Complete a supported LoRA run or search to use it here.';
+  }
+
+  function renderLocal(value) {
+    clearTimeout(timer);
+    if (current.id !== value.id) $('localAnswer').textContent = '';
+    current = value;
+    $('localTry').hidden = !(value.state === 'serving' && value.alias);
+    controls();
+    const active = ['starting', 'serving'].includes(value.state);
+    const state = $('localStatus');
+    state.innerHTML = value.state === 'idle' ? '' : line('Managed server', value.state);
+    if (active && value.alias) {
+      state.innerHTML += line('Model', value.alias);
+      if (value.state === 'serving') {
+        state.innerHTML += line('API', 'http://127.0.0.1:' + value.port + '/v1') +
+          '<p>Use this model ID in a local chat client. For text chat in OMP, run</p><pre>' +
+          esc(shellQuote(value.bundle + '/Open OMP.command')) + '</pre>';
+      }
+    } else if (value.tail) state.innerHTML += '<pre>' + esc(value.tail) + '</pre>';
+    if (panel.open && active) timer = setTimeout(() => update('status'), value.state === 'starting' ? 2000 : 10000);
+  }
+
+  async function update(action, path) {
+    if (pending) return;
+    clearTimeout(timer);
+    pending = true;
+    controls();
+    try {
+      if (action === 'choices' || path) {
+        const result = await call('choices');
+        choices = result.choices;
+        const selectedPath = path || result.deployment.run_dir || select.value;
+        select.innerHTML = opts(choices.map((x) => [x.path, x.name]));
+        if (choices.some((x) => x.path === selectedPath)) select.value = selectedPath;
+        else if (path) throw Error('This adapter is unavailable. Check its original weights and export.');
+        renderLocal(result.deployment);
+      }
+      if (action === 'local') {
+        renderLocal(await call('local', { run_dir: select.value, port: Number($('localPort').value) }));
+      } else if (action !== 'choices') renderLocal(await call(action, { id: current.id }));
+    } catch (e) {
+      toast(e.message, true);
+    } finally {
+      pending = false;
+      controls();
+    }
+  }
+  window.runLocal = (path) => {
+    show('Dashboard');
+    panel.open = true;
+    panel.scrollIntoView();
+    update('local', path);
+  };
+  panel.ontoggle = () => panel.open ? update('choices') : clearTimeout(timer);
+  select.onchange = controls;
+  $('localAsk').onclick = async () => {
+    const id = current.id;
+    const reply = $('localAnswer');
+    reply.textContent = 'Generating…';
+    $('localAsk').disabled = true;
+    clearTimeout(timer);
+    try {
+      const result = await call('ask', { id, prompt: $('localPrompt').value });
+      if (current.id === id) reply.textContent = (result.answer || 'No text returned.') + (result.capped ? '\nReached the 128-token preview limit.' : '');
+    } catch (e) {
+      if (current.id === id) reply.textContent = e.message;
+    } finally {
+      $('localAsk').disabled = false;
+      if (panel.open && current.id === id) update('status');
+    }
+  };
+  $('localRefresh').onclick = () => update('choices');
+  start.onclick = () => update('local');
+  stop.onclick = () => update('stop');
 })();

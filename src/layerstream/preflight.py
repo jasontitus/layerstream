@@ -255,6 +255,14 @@ def preflight(
             publisher=deep_fp4,
             ink_boundary=spec.min_safe_boundary if ink else None,
         )
+        if (qwen and raw.get("model_type") == "qwen4_moe" and text.get("split_ngram_parts") == 128
+                and not require_cache and not issues):
+            from .qwen_pack import check_bf16
+
+            try:
+                check_bf16(root)
+            except (ValueError, OSError, KeyError, TypeError, AttributeError) as exc:
+                issues.append(f"Check Qwen4 BF16 n-grams. {exc}")
         if deep_fp4 and "omlx_deepseek_v41" in raw:
             issues.append(
                 "DeepSeek oQ4e has a different tensor layout. Use a compatible Sushi STQ 1.75 bpw pack."
