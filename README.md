@@ -75,7 +75,7 @@ Add `--plan-only` for the model fit and trial budget. Reserve `--test-data` for 
 
 ```bash
 uv run layerstream plan   --model <MODEL> [--target-memory-gb 24] [--purge-prefix-shards]
-uv run layerstream train  --model <MODEL> --data <DATA> --output runs/exp1 [--objective sft|looped_sft|dpo] [--detach]
+uv run layerstream train  --model <MODEL> --data <DATA> --output runs/exp1 [--objective sft|looped_sft|dpo] [--pass-tokens 24576] [--pack-bfd] [--detach]
 uv run layerstream verify runs/exp1
 uv run layerstream status [runs/exp1]
 uv run layerstream stop   runs/exp1

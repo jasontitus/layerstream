@@ -46,13 +46,43 @@ class TokenizedExample:
         return sum(1 for y in self.labels if y != IGNORE_INDEX)
 
 
-class SimpleTokenizerAdapter:
-    """Unified wrapper over HuggingFace `tokenizers.Tokenizer`, `AutoTokenizer`, or byte fallback."""
+def prepare_hf_tokenizer(tk: Any) -> Any:
+    """Clear serialized truncation/padding on `tokenizers.Tokenizer` and return its compiled runner."""
+    if callable(getattr(tk, "no_truncation", None)):
+        tk.no_truncation()
+    elif getattr(tk, "truncation", None) is not None:
+        try:
+            tk.truncation = None
+        except AttributeError:
+            pass
+    if callable(getattr(tk, "no_padding", None)):
+        tk.no_padding()
+    elif getattr(tk, "padding", None) is not None:
+        try:
+            tk.padding = None
+        except AttributeError:
+            pass
+    return tk.compile() if callable(getattr(tk, "compile", None)) else tk
 
-    def __init__(self, impl: Any, eos_token_id: int = 2, bos_token_id: int | None = 1):
+
+class SimpleTokenizerAdapter:
+    """Unified wrapper over HuggingFace `tokenizers.Tokenizer` (including v1 `CompiledTokenizer`),
+    `AutoTokenizer`, or deterministic byte fallback."""
+
+    def __init__(
+        self,
+        impl: Any,
+        eos_token_id: int = 2,
+        bos_token_id: int | None = 1,
+        *,
+        fast_impl: Any | None = None,
+    ):
         self.impl = impl
+        self._fast = fast_impl if fast_impl is not None else prepare_hf_tokenizer(impl)
         self.eos_token_id = int(eos_token_id)
         self.bos_token_id = int(bos_token_id) if bos_token_id is not None else None
+        self._encode_kw: bool | None = None
+        self._batch_kw: bool | None = None
 
     @classmethod
     def load(cls, model_path_or_id: str | Path, vocab_size_hint: int = 32000) -> "SimpleTokenizerAdapter":
@@ -84,13 +114,15 @@ class SimpleTokenizerAdapter:
             from tokenizers import Tokenizer
 
             tk = Tokenizer.from_file(str(tok_json))
+            fast_tk = prepare_hf_tokenizer(tk)
+            lookup = fast_tk if hasattr(fast_tk, "token_to_id") else tk
             if kind.startswith("qwen4"):
-                eos_id = tk.token_to_id("<|im_end|>") or eos_id
+                eos_id = lookup.token_to_id("<|im_end|>") or eos_id
                 bos_id = None
             if kind.startswith("inkling2"):
                 bos_id = None
-            adapter = cls(tk, eos_token_id=eos_id, bos_token_id=bos_id)
-            adapter.qwen4 = kind.startswith("qwen4") and tk.token_to_id("<|im_start|>") is not None
+            adapter = cls(tk, eos_token_id=eos_id, bos_token_id=bos_id, fast_impl=fast_tk)
+            adapter.qwen4 = kind.startswith("qwen4") and lookup.token_to_id("<|im_start|>") is not None
             return adapter
 
         has_local_tok_files = (not p.is_dir()) or any(
@@ -122,19 +154,56 @@ class SimpleTokenizerAdapter:
         # Deterministic UTF-8 byte-level fallback for synthetic/unit-test models without remote download
         return cls(_ByteFallbackTokenizer(vocab_size_hint), eos_token_id=eos_id, bos_token_id=bos_id)
 
+    @staticmethod
+    def _to_id_list(res: Any) -> list[int]:
+        if hasattr(res, "ids"):
+            ids = res.ids
+            return list(ids)
+        if isinstance(res, (list, tuple)):
+            return [int(i) for i in res]
+        return [int(i) for i in res]
+
     def encode(self, text: str) -> list[int]:
-        if hasattr(self.impl, "encode"):
-            res = self.impl.encode(text)
-            if hasattr(res, "ids"):
-                return [int(i) for i in res.ids]
-            if isinstance(res, list):
-                return [int(i) for i in res]
+        runner = self._fast
+        if hasattr(runner, "encode"):
+            if self._encode_kw is None:
+                try:
+                    res = runner.encode(text, add_special_tokens=False)
+                    self._encode_kw = True
+                except TypeError:
+                    res = runner.encode(text)
+                    self._encode_kw = False
+            elif self._encode_kw:
+                res = runner.encode(text, add_special_tokens=False)
+            else:
+                res = runner.encode(text)
+            return self._to_id_list(res)
         raise TypeError(f"Unsupported tokenizer implementation: {type(self.impl)}")
+
+    def encode_batch(self, texts: list[str]) -> list[list[int]]:
+        if not texts:
+            return []
+        runner = self._fast
+        if hasattr(runner, "encode_batch"):
+            if self._batch_kw is None:
+                try:
+                    batch_res = runner.encode_batch(texts, add_special_tokens=False)
+                    self._batch_kw = True
+                except TypeError:
+                    batch_res = runner.encode_batch(texts)
+                    self._batch_kw = False
+            elif self._batch_kw:
+                batch_res = runner.encode_batch(texts, add_special_tokens=False)
+            else:
+                batch_res = runner.encode_batch(texts)
+            return [self._to_id_list(r) for r in batch_res]
+        return [self.encode(t) for t in texts]
 
     def decode(self, ids: list[int]) -> str:
         clean = [int(i) for i in ids if i >= 0]
-        if hasattr(self.impl, "decode"):
-            return str(self.impl.decode(clean))
+        runner = self._fast if hasattr(self._fast, "decode") else self.impl
+        if hasattr(runner, "decode"):
+            return str(runner.decode(clean))
         return ""
 
 
@@ -261,8 +330,10 @@ def _extract_sft_pair(rec: dict[str, Any]) -> tuple[str, str, str]:
     raise ValueError(f"Unrecognized SFT record keys: {sorted(rec.keys())}")
 
 
-def _tokenize_pair(
+def _build_example_from_ids(
     tokenizer: SimpleTokenizerAdapter,
+    p_ids: list[int],
+    r_ids: list[int],
     prompt: str,
     response: str,
     *,
@@ -272,8 +343,6 @@ def _tokenize_pair(
     pair_id: str | None = None,
     is_chosen: bool = True,
 ) -> TokenizedExample | None:
-    p_ids = tokenizer.encode(prompt) if prompt else []
-    r_ids = tokenizer.encode(response)
     if not r_ids:
         return None
     if tokenizer.bos_token_id is not None and (not p_ids or p_ids[0] != tokenizer.bos_token_id):
@@ -302,6 +371,33 @@ def _tokenize_pair(
         labels=labels,
         prompt_text=prompt,
         response_text=response,
+        pair_id=pair_id,
+        is_chosen=is_chosen,
+    )
+
+
+def _tokenize_pair(
+    tokenizer: SimpleTokenizerAdapter,
+    prompt: str,
+    response: str,
+    *,
+    example_id: str,
+    group_id: str,
+    max_seq_len: int,
+    pair_id: str | None = None,
+    is_chosen: bool = True,
+) -> TokenizedExample | None:
+    p_ids = tokenizer.encode(prompt) if prompt else []
+    r_ids = tokenizer.encode(response)
+    return _build_example_from_ids(
+        tokenizer,
+        p_ids,
+        r_ids,
+        prompt,
+        response,
+        example_id=example_id,
+        group_id=group_id,
+        max_seq_len=max_seq_len,
         pair_id=pair_id,
         is_chosen=is_chosen,
     )
@@ -346,6 +442,27 @@ class PreparedDataset:
 def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_len: int, records: list[dict[str, Any]], prefix: str) -> tuple[list[TokenizedExample], int]:
     out: list[TokenizedExample] = []
     dropped = 0
+    if not records:
+        return out, dropped
+
+    # Stage all strings for a single multi-core Rust/CompiledTokenizer `encode_batch` pass.
+    texts: list[str] = []
+    staged_dpo: list[tuple[int, str, str, str, str, str, int | None, int, int]] = []
+    staged_sft: list[tuple[int, str, str, str, int | None, int]] = []
+
+    def stage_nonempty(s: str) -> int | None:
+        if not s:
+            return None
+        slot = len(texts)
+        texts.append(s)
+        return slot
+
+    def stage_always(s: str) -> int:
+        slot = len(texts)
+        texts.append(s)
+        return slot
+
+    is_qwen4 = bool(getattr(tokenizer, "qwen4", False))
     for idx, rec in enumerate(records):
         if objective == "dpo":
             if "chosen" not in rec or "rejected" not in rec:
@@ -364,8 +481,34 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
                 r_r = str(rec["rejected"])
             gid = str(rec.get("group_id") or hashlib.sha1(prompt.encode()).hexdigest()[:12])
             pid = f"{prefix}_pair_{idx}"
-            ex_c = _tokenize_pair(
+            staged_dpo.append(
+                (
+                    idx,
+                    prompt,
+                    r_c,
+                    r_r,
+                    gid,
+                    pid,
+                    stage_nonempty(prompt),
+                    stage_always(r_c),
+                    stage_always(r_r),
+                )
+            )
+        else:
+            prompt, resp, gid = _extract_sft_pair(rec)
+            if is_qwen4 and "messages" in rec:
+                prompt, resp = _qwen4_pair(rec["messages"])
+            staged_sft.append((idx, prompt, resp, gid, stage_nonempty(prompt), stage_always(resp)))
+
+    encoded = tokenizer.encode_batch(texts)
+
+    if objective == "dpo":
+        for _, prompt, r_c, r_r, gid, pid, p_slot, c_slot, r_slot in staged_dpo:
+            p_ids = list(encoded[p_slot]) if p_slot is not None else []
+            ex_c = _build_example_from_ids(
                 tokenizer,
+                p_ids,
+                list(encoded[c_slot]),
                 prompt,
                 r_c,
                 example_id=f"{pid}_chosen",
@@ -374,8 +517,10 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
                 pair_id=pid,
                 is_chosen=True,
             )
-            ex_r = _tokenize_pair(
+            ex_r = _build_example_from_ids(
                 tokenizer,
+                list(p_ids),
+                list(encoded[r_slot]),
                 prompt,
                 r_r,
                 example_id=f"{pid}_rejected",
@@ -388,12 +533,13 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
                 dropped += 1
             else:
                 out.extend([ex_c, ex_r])
-        else:
-            prompt, resp, gid = _extract_sft_pair(rec)
-            if getattr(tokenizer, "qwen4", False) and "messages" in rec:
-                prompt, resp = _qwen4_pair(rec["messages"])
-            ex = _tokenize_pair(
+    else:
+        for idx, prompt, resp, gid, p_slot, r_slot in staged_sft:
+            p_ids = list(encoded[p_slot]) if p_slot is not None else []
+            ex = _build_example_from_ids(
                 tokenizer,
+                p_ids,
+                list(encoded[r_slot]),
                 prompt,
                 resp,
                 example_id=f"{prefix}_{idx}",

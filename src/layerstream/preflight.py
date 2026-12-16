@@ -57,9 +57,12 @@ def _files(
         if check_files:
             from tokenizers import Tokenizer
 
+            from .data import prepare_hf_tokenizer
+
             try:
                 tok = Tokenizer.from_file(str(tokenizer))
-                if not tok.encode("test", add_special_tokens=False).ids:
+                runner = prepare_hf_tokenizer(tok)
+                if not runner.encode("test", add_special_tokens=False).ids:
                     issues.append("Tokenizer produced no tokens for a test string.")
             except Exception:
                 issues.append("Cannot parse or use tokenizer.json.")

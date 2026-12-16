@@ -18,7 +18,11 @@ from ..deepseek_data import Encoder, prepare_dataset, provenance
 def _token_map(root, config):
     from tokenizers import Regex, Tokenizer, normalizers
 
+    from ..data import prepare_hf_tokenizer
+
     tok = Tokenizer.from_file(str(root / "tokenizer.json"))
+    runner = prepare_hf_tokenizer(tok)
+    id_lookup = runner if hasattr(runner, "id_to_token") else tok
     # Match DeepSeek's compressed vocabulary, including whitespace-only tokens.
     sentinel = "\ue000"
     normalizer = normalizers.Sequence(
@@ -36,8 +40,8 @@ def _token_map(root, config):
     unique = {}
     ids = np.empty(config["vocab_size"], dtype=np.uint32)
     for i in range(len(ids)):
-        text = tok.decode([i], skip_special_tokens=False)
-        key = tok.id_to_token(i) if "\ufffd" in text else normalizer.normalize_str(text) or text
+        text = runner.decode([i], skip_special_tokens=False)
+        key = id_lookup.id_to_token(i) if "\ufffd" in text else normalizer.normalize_str(text) or text
         ids[i] = unique.setdefault(key, len(unique))
     if len(unique) != config["engram_compressed_vocab_size"]:
         raise ValueError("DeepSeek compressed vocabulary mismatch")

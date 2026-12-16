@@ -24,14 +24,17 @@ def prompt_ids(model, family, question):
 
     from tokenizers import Tokenizer
 
+    from .data import prepare_hf_tokenizer
+
     tok = Tokenizer.from_file(str(Path(model) / "tokenizer.json"))
+    runner = prepare_hf_tokenizer(tok)
     task = prompt(question)
     for token in tok.get_added_tokens_decoder().values():
         if token.content in task and (
             token.special or token.content.startswith(("<｜", "<|", "<think>", "</think>"))
         ):
             raise ValueError("Chat control in task")
-    encoded = tok.encode(render(family, question), add_special_tokens=False)
+    encoded = runner.encode(render(family, question), add_special_tokens=False)
     markers = (
         ("<|im_start|>", "<think>", "</think>")
         if family == "qwen"

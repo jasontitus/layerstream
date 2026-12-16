@@ -132,6 +132,7 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
             anchor_dropout=args.anchor_dropout,
             prog_margin_w=args.prog_margin_w,
             pass_tokens=args.pass_tokens,
+            pack_bfd=bool(getattr(args, "pack_bfd", False)),
             per_doc_ce=args.per_doc_ce,
             cache_only=args.cache_only,
             require_cache=args.require_cache,
@@ -586,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--anchor-dropout", type=float, default=0.0, help="50%% partial-span forced state carry probability")
     sp_train.add_argument("--prog-margin-w", type=float, default=0.0, help="Sequence-Mean Dual Progressive Margin weight")
     sp_train.add_argument("--pass-tokens", type=int, default=24576, help="Token-budget micro-batch cap (0 = disabled)")
+    sp_train.add_argument("--pack-bfd", action="store_true", help="Pack micro-batches with O(1) 3-level bitset BFD")
     sp_train.add_argument("--per-doc-ce", choices=("mean", "sqrt"), default="mean")
     sp_train.add_argument("--cache-only", action="store_true", help="Produce the frozen prefix cache and stop")
     sp_train.add_argument("--require-cache", action="store_true", help="Verify all cache records, refuse misses")

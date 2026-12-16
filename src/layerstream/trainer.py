@@ -67,6 +67,7 @@ def _structural_signature(cfg: RunConfig, boundary_k: int) -> dict[str, Any]:
         "loop_core_span": cfg.loop_core_span,
         "delta_rms_match": bool(cfg.delta_rms_match),
         "train_full_suffix": bool(cfg.train_full_suffix),
+        **({"pack_bfd": True} if getattr(cfg, "pack_bfd", False) else {}),
     }
 
 
@@ -677,6 +678,7 @@ class LayerStreamTrainer:
             pass_tokens=self.config.pass_tokens if self.config.objective != "dpo" else 0,
             long_row_tokens=self.config.long_row_tokens,
             long_row_max_passes=self.config.long_row_max_passes,
+            pack_bfd=bool(getattr(self.config, "pack_bfd", False)),
         )
         if start_step > 0:
             scheduler.fast_forward(start_step, units_per_step)

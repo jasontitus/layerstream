@@ -605,6 +605,7 @@ class RunConfig:
     prog_margin_prev: float = 0.025  # Target NLL margin below pass T-1 when T>=3
     ret_frac: float = 0.0            # Independent-cursor retention draw fraction
     pass_tokens: int = 24576         # Dynamic token-budget micro-batch cap (0 = disabled)
+    pack_bfd: bool = False           # O(1) 3-level bitset Best-Fit-Decreasing micro-batch packing
     long_row_tokens: int = 24576     # Cap rows longer than this to long_row_max_passes
     long_row_max_passes: int = 2
     per_doc_ce: str = "mean"         # 'mean' | 'sqrt' (Flash-Next SFT-v2.1 sqrt doc-weighting)

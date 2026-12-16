@@ -113,7 +113,7 @@ def _decode(model, rows, prompts, encoder, lora, scale, skip_prompt):
     answers = []
     for index, options in enumerate(paths.values()):
         tokens, complete = follow(options, encoder.encoder.eos)
-        text = encoder.encoder.tok.decode(tokens, skip_special_tokens=False)
+        text = encoder.encoder.decode(tokens, skip_special_tokens=False)
         answers.append(dict(index=index, text=text, complete=complete))
     return answers
 

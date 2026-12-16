@@ -92,7 +92,7 @@ class Session:
             raise ValueError("Invalid native generation")
         if mode == "record":
             self.records[slot] = tuple(ids)
-        row["text"] = self.encoder.tok.decode(
+        row["text"] = self.encoder.decode(
             tokens[:-1] if row["stop"] else tokens, skip_special_tokens=False
         )
         return row

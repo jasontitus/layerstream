@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from .data import IGNORE_INDEX, TokenizedExample
+from .packing import pack_bfd_bitset
 
 # Case-insensitive fenced code regex matching ```python, ```python3, ```py, or bare ```
 _CODE_FENCE_RE = re.compile(r"```(?:python3?|py)?\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
@@ -90,6 +91,7 @@ class TokenBudgetScheduler:
         pass_tokens: int = 0,
         long_row_tokens: int = 24576,
         long_row_max_passes: int = 2,
+        pack_bfd: bool = False,
     ):
         if not sup_units:
             raise ValueError("TokenBudgetScheduler requires at least one supervised unit")
@@ -99,6 +101,7 @@ class TokenBudgetScheduler:
         self.pass_tokens = int(pass_tokens)
         self.long_row_tokens = int(long_row_tokens)
         self.long_row_max_passes = int(long_row_max_passes)
+        self.pack_bfd = bool(pack_bfd)
         self.rng_streams = StepRNGStreams(seed)
 
         self._sup_order = list(range(len(self.sup_units)))
@@ -143,12 +146,14 @@ class TokenBudgetScheduler:
     ) -> tuple[list[list[TokenizedExample]], int]:
         """Return `(microbatches, sampled_depth)` respecting `pass_tokens` and `long_row_tokens`."""
         srng = self.rng_streams.batch_rng(step)
-        drawn_examples: list[TokenizedExample] = []
+        drawn_units: list[list[TokenizedExample]] = []
         for _ in range(max(1, units_per_step)):
             if self.ret_units and srng.random() < self.ret_frac:
-                drawn_examples.extend(self._draw_ret(srng))
+                drawn_units.append(list(self._draw_ret(srng)))
             else:
-                drawn_examples.extend(self._draw_sup(srng))
+                drawn_units.append(list(self._draw_sup(srng)))
+
+        drawn_examples = [ex for u in drawn_units for ex in u]
 
         # Sample loop depth T in {2..max_train_passes}
         depth = sample_loop_depth(srng, max_train_passes, t2_prob, min_train_passes)
@@ -158,21 +163,30 @@ class TokenBudgetScheduler:
         if self.long_row_tokens > 0 and max_obs_tok > self.long_row_tokens and depth > self.long_row_max_passes:
             depth = self.long_row_max_passes
 
-        # Split into token-bounded micro-batches if pass_tokens > 0
+        # Split into token-bounded micro-batches at atomic unit granularity so DPO pairs stay intact
         if self.pass_tokens <= 0:
             return [drawn_examples], depth
+
+        if self.pack_bfd and len(drawn_units) > 2:
+            unit_bins = pack_bfd_bitset(
+                drawn_units,
+                lambda u: sum(ex.seq_len for ex in u),
+                self.pass_tokens,
+            )
+            return [[ex for u in b for ex in u] for b in unit_bins], depth
 
         microbatches: list[list[TokenizedExample]] = []
         cur_mb: list[TokenizedExample] = []
         cur_tok = 0
-        for ex in drawn_examples:
-            if cur_mb and (cur_tok + ex.seq_len > self.pass_tokens):
+        for unit in drawn_units:
+            u_tok = sum(ex.seq_len for ex in unit)
+            if cur_mb and (cur_tok + u_tok > self.pass_tokens):
                 microbatches.append(cur_mb)
-                cur_mb = [ex]
-                cur_tok = ex.seq_len
+                cur_mb = list(unit)
+                cur_tok = u_tok
             else:
-                cur_mb.append(ex)
-                cur_tok += ex.seq_len
+                cur_mb.extend(unit)
+                cur_tok += u_tok
         if cur_mb:
             microbatches.append(cur_mb)
         return microbatches, depth
