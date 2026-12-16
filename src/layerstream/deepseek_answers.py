@@ -119,7 +119,7 @@ def compare(args):
     sup = JobSupervisor(run.parent.parent)
     run = sup.studio_run(str(run))
     cfg = RunConfig.load(run / "run_config.json")
-    if cfg.quant_mode != "stq_175" or not (run / "exported_adapters/deepseek").is_dir():
+    if cfg.quant_mode not in ("stq_175", "stq_270") or not (run / "exported_adapters/deepseek").is_dir():
         raise ValueError("Choose a completed DeepSeek layer-39 run")
     rows = load(args.source)[: args.count]
     check_bank(cfg, run, load(args.source, entire=True))

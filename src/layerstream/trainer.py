@@ -321,8 +321,8 @@ class LayerStreamTrainer:
         if self.spec.model_type.startswith("deepseek_v41"):
             if self.config.phone_gradient or self.config.native_workspace or self.config.early_stopping_patience:
                 raise ValueError("The external DeepSeek trainer cannot run native jobs, browser tiles or validation patience")
-            if self.spec.native_quant != "stq_175" or not Path(self.config.model).expanduser().is_dir():
-                raise ValueError("Use a local DeepSeek V4.1 Flash 1017 Sushi STQ 1.75 pack")
+            if self.spec.native_quant not in ("stq_175", "stq_270") or not Path(self.config.model).expanduser().is_dir():
+                raise ValueError("Use a local DeepSeek V4.1 Flash Sushi STQ pack (1.75 bpw or 2.7 bpw)")
             from .backends.deepseek_stq import train
             try:
                 return train(self, resume=resume)

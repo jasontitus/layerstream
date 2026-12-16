@@ -218,7 +218,7 @@ def evaluate(run, job, request, update, sampler):
         if request.get("managed_launch"):
             report["managed_launch"] = request["managed_launch"]
         return dict(external=report)
-    if cfg.quant_mode == "stq_175" and (run / "exported_adapters" / "deepseek").is_dir():
+    if cfg.quant_mode in ("stq_175", "stq_270") and (run / "exported_adapters" / "deepseek").is_dir():
         if answers_only:
             raise ValueError("Built-in DeepSeek evaluation supports scoring only")
         from .deepseek_eval import evaluate as evaluate_deepseek

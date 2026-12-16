@@ -6,32 +6,35 @@ All recipes below bake in the empirical lessons from `mlx-stq-trainer` (`DeepSee
 
 ## 1. Flagship Recipes for `64 GB` and `128 GB` Hardware
 
-### A. `DeepSeek-V4.1-Flash-1017` (`552B` MoE, `40` Layers) on a `128 GB` Mac or `96–141 GB` GPU
+### A. `DeepSeek-V4.1-Flash-1214` / `1017` (`552B` MoE, `40` Layers, `STQ 2.7 bpw` or `1.75 bpw`) on a `128 GB` Mac or `96–141 GB` GPU
 - **Looped-Depth Open-Channel Recipe (`L24..35` Core, `L36..37` Coda, `L38..39` Frozen Readout Guard):**
 ```bash
-uv run --directory /Users/jasontitus/experiments/layerstream layerstream train \
-  --model beamster/DeepSeek-V4.1-Flash-1017-Sushi-STQ-1.75bpw \
+uv run layerstream train \
+  --model beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw \
   --data /path/to/verified_traces.jsonl \
-  --output runs/dsv41-loop-128g \
+  --output runs/dsv41-1214-loop-128g \
   --objective looped_sft \
+  --quant-mode stq_270 \
   --boundary-layer 20 \
   --loop-core-span 24-35 \
   --freeze-readout-layers 2 \
   --lora-rank 16 \
-  --lr 1.5e-4 \
-  --anchor-dropout 0.25 \
+  --lr 2.0e-4 \
+  --anchor-dropout 0.35 \
   --prog-margin-w 1.0 \
   --pass-tokens 24576 \
-  --cache-dtype fp8 \
-  --steps 200 \
+  --cache-dtype bf16 \
+  --steps 300 \
   --eval-engine sushi \
   --detach
 ```
+- **Recommended `mlx-stq-trainer` `128 GB` Apple Silicon Fastpath Env:**
+  `EXL3_TRAIN_CACHE_GB=24 EXL3_STEM_CACHE_GB=4 EXL3_KEEP_ATTN_SIDE=1 EXL3_QUERY_CHUNK=64 EXL3_FAST_SPEC_BATCH=1 EXL3_METAL_XRAY_FAST=1` (`1.494×` layer ABBA speedup, `-27.75 GB` lower peak GPU memory; add `EXL3_SKIP_VAL=1` when offloading async `val` + `Sushi` generation scorecards to a second `128 GB` Mac over pinned IPv4 10GbE).
 
 ### B. `DeepSeek-V4.1-Flash-1017` (`552B` MoE) on a `64 GB` Machine
 - Uses **GSQ-RCO (`2.1–2.25 bpw` non-uniform mixed precision)** or **`STQ-1.75bpw`** + boundary `K=32` (`8` suffix layers resident = `~31 GB` active) OR two-tier suffix pinning (`--pin-suffix-layers 6`):
 ```bash
-uv run --directory /Users/jasontitus/experiments/layerstream layerstream train \
+uv run layerstream train \
   --model deepseek-ai/DeepSeek-V4.1-Flash-1017 \
   --data /path/to/sft_data.jsonl \
   --output runs/dsv41-sft-64g \
@@ -48,7 +51,7 @@ uv run --directory /Users/jasontitus/experiments/layerstream layerstream train \
 ### C. `Qwen4-35B-A3B` Pure Zero-LoRA Recurrence Bridge (`~24 MB` Adapter)
 - Reproduces the Qwen4-35B Phase-A pure recurrence bridge (`--lora-rank 0`, frozen `L36..39` readout):
 ```bash
-uv run --directory /Users/jasontitus/experiments/layerstream layerstream train \
+uv run layerstream train \
   --model Qwen/Qwen4-35B-A3B-FP8 \
   --data /path/to/qwen4_traces.jsonl \
   --output runs/qwen4-zero-lora-bridge \
@@ -67,7 +70,7 @@ uv run --directory /Users/jasontitus/experiments/layerstream layerstream train \
 ### D. `Qwen3.8-Flash-Next` (`180B` MoE) Readout-Protected Suffix / Continual Merge
 - Uses `--per-doc-ce sqrt` (`SFT-v2.1` document weighting) and freezes `L40..47`:
 ```bash
-uv run --directory /Users/jasontitus/experiments/layerstream layerstream train \
+uv run layerstream train \
   --model Qwen/Qwen3.8-Flash-Next-FP8 \
   --data /path/to/direct_and_think.jsonl \
   --output runs/qwen38-next-v2 \

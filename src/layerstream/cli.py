@@ -346,7 +346,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
                 raise ValueError("Choose 1–65536 tokens per external answer")
             cfg.eval.max_new_tokens = args.answer_tokens
     if args.fresh:
-        if args.model_dir and cfg.quant_mode != "stq_175":
+        if args.model_dir and cfg.quant_mode not in ("stq_175", "stq_270"):
             raise ValueError("--model-dir only applies to native DeepSeek rescoring")
         if args.prompts or args.server_model or args.server_url:
             raise ValueError(

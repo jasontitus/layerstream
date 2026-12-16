@@ -373,7 +373,7 @@ def _trial_spec(spec):
         raise ValueError("Unsupported LoRA projection")
     if (
         spec["quant_mode"] not in VALID_QUANTS
-        or spec["quant_mode"] == "stq_175"
+        or spec["quant_mode"] in ("stq_175", "stq_270")
         or spec["cache_dtype"] not in VALID_CACHE_DTYPES
     ):
         raise ValueError("Unsupported cached trial precision")

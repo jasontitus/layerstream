@@ -467,7 +467,8 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
             offload_lookup_gb = 196.6
             min_safe_boundary = 39
         if m_type.startswith("deepseek_v41") and raw.get("expert_quant", {}).get("format") == "stq":
-            native_quant = "stq_270" if "2.7bpw" in p.name.lower() else "stq_175"
+            eq_k = float(raw.get("expert_quant", {}).get("k", 0) or 0)
+            native_quant = "stq_270" if ("2.7bpw" in p.name.lower() or eq_k >= 3.0) else "stq_175"
             offload_lookup_gb = 202.76
             min_safe_boundary = 39
         ple_ids = [int(x) for x in (cfg.get("ple_layer_ids") or [])]

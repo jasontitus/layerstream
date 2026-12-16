@@ -177,3 +177,25 @@ def test_deepseek_1214_stq_remains_experimental(hw, tmp_path):
     info = preflight(path, hardware=hw, require_cache=True)["compatibility"]
     assert info["status"] == "experimental" and "1214" in str(info["cautions"])
     assert preflight(path, hardware=hw)["compatibility"]["status"] == "blocked"
+
+
+def test_deepseek_1214_stq_270_preflight(hw, tmp_path):
+    root = tmp_path / "DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw"
+    root.mkdir()
+    path = model(
+        root,
+        dict(
+            model_type="deepseek_v41",
+            num_hidden_layers=40,
+            hidden_size=5120,
+            engram_layer_ids=[1, 14],
+            expert_quant={"format": "stq", "k": 3.5},
+        ),
+    )
+    (root / "tokenizer_config.json").write_text("{}")
+    for part in ("globals", "trunk-39", "layer-39"):
+        (root / f"model-{part}.safetensors").touch()
+    plan = preflight(path, hardware=hw, require_cache=True)
+    assert plan["quant_mode"] == "stq_270"
+    assert plan["compatibility"]["status"] == "experimental"
+    assert "1214" in str(plan["compatibility"]["cautions"])

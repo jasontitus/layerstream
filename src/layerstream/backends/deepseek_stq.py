@@ -113,7 +113,7 @@ def _train(trainer, *, resume):
         or cfg.cache.purge_prefix_shards
         or cfg.warmstart_from
         or cfg.batch_size != 1
-        or cfg.quant_mode not in ("auto", "stq_175")
+        or cfg.quant_mode not in ("auto", "stq_175", "stq_270")
         or cfg.lora_dropout
     ):
         raise ValueError(
@@ -124,7 +124,7 @@ def _train(trainer, *, resume):
     c = raw.get("text_config", raw)
     if c["num_hidden_layers"] != 40 or c["engram_layer_ids"] != [1, 14]:
         raise ValueError("Expected DeepSeek V4.1 Flash 1017")
-    cfg.boundary_layer, cfg.quant_mode, cfg.backend = 39, "stq_175", "mlx"
+    cfg.boundary_layer, cfg.quant_mode, cfg.backend = 39, trainer.spec.native_quant or "stq_175", "mlx"
     cfg.cache.cache_dtype = "bf16"
     out = trainer.out_dir
     if (out / "states").exists():

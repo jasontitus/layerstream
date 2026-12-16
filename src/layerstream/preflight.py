@@ -199,7 +199,7 @@ def preflight(
         or options.get("cache_dtype", "fp8") not in VALID_CACHE_DTYPES
     ):
         raise ValueError("Unknown quantization or cache format")
-    if deep and (spec.native_quant == "stq_175" or deep_fp4):
+    if deep and (spec.native_quant in ("stq_175", "stq_270") or deep_fp4):
         # Match the dedicated DeepSeek engine, including the default 24 GiB cap.
         if options.get("target_memory_gb") is None:
             options["target_memory_gb"] = 24
@@ -366,9 +366,9 @@ def preflight(
     if (deep or ink) and objective != "sft":
         issues.append("Use supervised fine-tuning with this training path.")
     if deep:
-        if spec.native_quant != "stq_175" or plan.quant_mode != "stq_175":
+        if spec.native_quant not in ("stq_175", "stq_270") or plan.quant_mode not in ("stq_175", "stq_270"):
             issues.append(
-                "Use the local Sushi STQ 1.75 bpw pack. Publisher FP8/FP4 and oQ4e are unsupported."
+                "Use a local Sushi STQ pack (1.75 bpw or 2.7 bpw). Publisher FP8/FP4 and oQ4e are unsupported."
             )
             export = generation = "Unavailable for this layout."
         elif "1214" in spec.model_id:

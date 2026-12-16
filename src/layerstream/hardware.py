@@ -309,7 +309,7 @@ def plan_training_fit(
     qwen = spec.model_type.startswith("qwen4")
     ink = spec.model_type.startswith("inkling2")
     ink_small = spec.model_type in ("inkling2", "inkling2_text")
-    deep_stq = spec.model_type.startswith("deepseek_v41") and spec.native_quant == "stq_175"
+    deep_stq = spec.model_type.startswith("deepseek_v41") and spec.native_quant in ("stq_175", "stq_270")
     deep_fp4 = (
         spec.model_type.startswith("deepseek_v41")
         and spec.native_quant == "mxfp4" and spec.min_safe_boundary == 39
