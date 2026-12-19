@@ -683,7 +683,7 @@ class RunConfig:
                 or not 0 < self.native_timeout <= 86400
                 or not isinstance(self.native_target, str)
                 or len(self.native_target) > 256
-                or (self.backend == "mlx" and self.native_target not in ("", "head"))
+                or (self.backend == "mlx" and self.native_target not in ("", "head", "ane", "ane_head"))
                 or (self.backend == "torch" and self.native_target and
                     not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*",self.native_target))
             ):

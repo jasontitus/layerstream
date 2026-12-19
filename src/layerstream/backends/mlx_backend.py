@@ -29,6 +29,7 @@ from typing import Any, Callable
 import numpy as np
 
 from ..config import ModelSpec, RunConfig, resolve_model_spec
+from ..cpu_accel import BoundaryCachePrefetcher
 from ..data import TokenizedExample
 from ..loss import mlx_chunked_ce_loss, mlx_chunked_supervised_nll_sum
 from ..optimizations import StepRNGStreams, sample_loop_depth
@@ -967,7 +968,16 @@ class MLXStreamingBackend(StreamingBackend):
         import mlx.optimizers as optim
         from mlx.utils import tree_flatten
 
-        if config.native_workspace and self.inkling:
+        from ..native_head import is_ane_head_enabled
+
+        old_ane_pool = getattr(self, "_ane_head_pool", None)
+        if old_ane_pool is not None:
+            old_ane_pool.close()
+            self._ane_head_pool = None
+            self._ane_offloaded_head = None
+            self._ane_verified_jobs = 0
+
+        if (config.native_workspace or is_ane_head_enabled(config)) and self.inkling:
             raise ValueError("Native output-head jobs do not implement Inkling's logit softcap")
         if config.objective == "looped_sft" and self.inkling:
             raise ValueError("Inkling has its own fixed recurrence. Use SFT for its LoRA adapters.")
@@ -1248,8 +1258,13 @@ class MLXStreamingBackend(StreamingBackend):
         for _, _, mod in self._iter_lora_wrappers():
             mod.adapter_enabled = enabled
 
-    def _get_cached_mx(self, cache: PackedBoundaryCache, ckey: str) -> Any:
-        u16 = cache.get_bf16_u16(ckey)
+    def _get_cached_mx(
+        self,
+        cache: PackedBoundaryCache,
+        ckey: str,
+        prefetcher: BoundaryCachePrefetcher | None = None,
+    ) -> Any:
+        u16 = prefetcher.next_u16(ckey) if prefetcher is not None else cache.get_bf16_u16(ckey)
         return _u16_to_mlx_bf16(self.mx, u16[None, :, :])
 
     def _run_block(self, blk: Any, h: Any, mask: Any, *, use_ckpt: bool) -> Any:
@@ -1424,23 +1439,30 @@ class MLXStreamingBackend(StreamingBackend):
                 return mx.logaddexp(mx.array(0.0, dtype=mx.float32), -logits)
 
             vg = nn.value_and_grad(self.container, partial(_dpo_fn, self.container))
-            for pair in valid:
-                ec, er = pair["chosen"], pair["rejected"]
-                hc = self._get_cached_mx(cache, ec.cache_key)
-                hr = self._get_cached_mx(cache, er.cache_key)
-                rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
-                rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
-                if rc_opt is None or rr_opt is None:
-                    self.cache_reference_logprobs([ec, er], cache, chunk_tokens=config.ce_chunk_tokens)
+            use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+            dpo_keys = [ex.cache_key for pair in valid for ex in (pair["chosen"], pair["rejected"])]
+            pf = BoundaryCachePrefetcher(cache, dpo_keys) if use_pf else None
+            try:
+                for pair in valid:
+                    ec, er = pair["chosen"], pair["rejected"]
+                    hc = self._get_cached_mx(cache, ec.cache_key, prefetcher=pf)
+                    hr = self._get_cached_mx(cache, er.cache_key, prefetcher=pf)
                     rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
                     rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
                     if rc_opt is None or rr_opt is None:
-                        raise RuntimeError("Missing DPO reference score for the current labels")
-                loss_mx, grads = vg(hc, ec.labels, hr, er.labels, rc_opt, rr_opt)
-                mx.eval(loss_mx, grads)
-                total_loss += float(loss_mx.item()) / float(denom)
-                total_tokens += ec.supervised_tokens + er.supervised_tokens
-                acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+                        self.cache_reference_logprobs([ec, er], cache, chunk_tokens=config.ce_chunk_tokens)
+                        rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
+                        rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
+                        if rc_opt is None or rr_opt is None:
+                            raise RuntimeError("Missing DPO reference score for the current labels")
+                    loss_mx, grads = vg(hc, ec.labels, hr, er.labels, rc_opt, rr_opt)
+                    mx.eval(loss_mx, grads)
+                    total_loss += float(loss_mx.item()) / float(denom)
+                    total_tokens += ec.supervised_tokens + er.supervised_tokens
+                    acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+            finally:
+                if pf is not None:
+                    pf.close()
 
         elif config.objective == "looped_sft":
             depth = sampled_depth
@@ -1482,105 +1504,143 @@ class MLXStreamingBackend(StreamingBackend):
             # Capture the module. Passing it as an extra MLX argument also traces
             # every frozen trellis, defeating identity-based decoded weight reuse.
             vg = nn.value_and_grad(self.container, _looped_fn)
-            for r_idx, ex in enumerate(active_batch):
-                row_depth = (
-                    min(depth, config.long_row_max_passes)
-                    if (config.long_row_tokens > 0 and ex.seq_len > config.long_row_tokens)
-                    else depth
-                )
-                h_mx = self._get_cached_mx(cache, ex.cache_key)
-                # Pre-backward detached reference NLL evaluation (evicts pass-0/T-1 states before autograd!)
-                ref_d1 = 0.0
-                ref_prev: float | None = None
-                if config.prog_margin_w > 0.0 and row_depth >= 2:
-                    self._set_adapters_enabled(False)
-                    h_d1 = self._forward_container(h_mx, use_ckpt=False, loop_passes=1)
-                    l_d1, _ = mlx_chunked_ce_loss(h_d1, ex.labels, self.container.head, chunk_tokens=config.ce_chunk_tokens)
-                    mx.eval(l_d1)
-                    ref_d1 = float(l_d1.item())
-                    del h_d1
-                    self._set_adapters_enabled(True)
-                    if row_depth >= 3:
-                        h_p = self._forward_container(h_mx, use_ckpt=False, loop_passes=row_depth - 1)
-                        l_p, _ = mlx_chunked_ce_loss(h_p, ex.labels, self.container.head, chunk_tokens=config.ce_chunk_tokens)
-                        mx.eval(l_p)
-                        ref_prev = float(l_p.item())
-                        del h_p
+            use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+            pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in active_batch]) if use_pf else None
+            try:
+                for r_idx, ex in enumerate(active_batch):
+                    row_depth = (
+                        min(depth, config.long_row_max_passes)
+                        if (config.long_row_tokens > 0 and ex.seq_len > config.long_row_tokens)
+                        else depth
+                    )
+                    h_mx = self._get_cached_mx(cache, ex.cache_key, prefetcher=pf)
+                    # Pre-backward detached reference NLL evaluation (evicts pass-0/T-1 states before autograd!)
+                    ref_d1 = 0.0
+                    ref_prev: float | None = None
+                    if config.prog_margin_w > 0.0 and row_depth >= 2:
+                        self._set_adapters_enabled(False)
+                        h_d1 = self._forward_container(h_mx, use_ckpt=False, loop_passes=1)
+                        l_d1, _ = mlx_chunked_ce_loss(h_d1, ex.labels, self.container.head, chunk_tokens=config.ce_chunk_tokens)
+                        mx.eval(l_d1)
+                        ref_d1 = float(l_d1.item())
+                        del h_d1
+                        self._set_adapters_enabled(True)
+                        if row_depth >= 3:
+                            h_p = self._forward_container(h_mx, use_ckpt=False, loop_passes=row_depth - 1)
+                            l_p, _ = mlx_chunked_ce_loss(h_p, ex.labels, self.container.head, chunk_tokens=config.ce_chunk_tokens)
+                            mx.eval(l_p)
+                            ref_prev = float(l_p.item())
+                            del h_p
 
-                cmask = self._build_partial_carry_mask(ex.seq_len, step, r_idx, config)
-                doc_w = (1.0 / math.sqrt(max(1, ex.supervised_tokens))) * 16.0 if config.per_doc_ce == "sqrt" else 1.0
-                loss_mx, grads = vg(h_mx, ex.labels, row_depth, cmask, ref_d1, ref_prev, doc_w)
-                mx.eval(loss_mx, grads)
-                total_loss += float(loss_mx.item()) / float(denom)
-                total_tokens += ex.supervised_tokens
-                acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+                    cmask = self._build_partial_carry_mask(ex.seq_len, step, r_idx, config)
+                    doc_w = (1.0 / math.sqrt(max(1, ex.supervised_tokens))) * 16.0 if config.per_doc_ce == "sqrt" else 1.0
+                    loss_mx, grads = vg(h_mx, ex.labels, row_depth, cmask, ref_d1, ref_prev, doc_w)
+                    mx.eval(loss_mx, grads)
+                    total_loss += float(loss_mx.item()) / float(denom)
+                    total_tokens += ex.supervised_tokens
+                    acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+            finally:
+                if pf is not None:
+                    pf.close()
 
         else:
             active_batch = [ex for ex in batch if ex.supervised_tokens > 0]
             denom = max(1, len(active_batch))
+            from ..native_head import ane_pipelined_batch, assisted_head, is_ane_head_enabled
 
-            def _ce_fn(model: Any, h_in: Any, labels: list[int], doc_weight: float):
-                h_out = self._forward_container(h_in, use_ckpt=use_ckpt, loop_passes=1)
-                # STQ returns its input dtype. Keep supervised logits and CE
-                # gradients in FP32, as on the decoded native output head.
-                if type(model.head).__name__ == "STQLinear":
-                    h_out = h_out.astype(mx.float32)
-                loss, _ = mlx_chunked_ce_loss(
-                    h_out, labels, model.head, chunk_tokens=config.ce_chunk_tokens
+            use_ane_head = is_ane_head_enabled(config) and not config.phone_gradient
+            if use_ane_head and active_batch:
+                if native_stats is None:
+                    native_stats = dict(site="ane_head", rows=0, jobs=0, verified=config.native_verify)
+                else:
+                    native_stats["site"] = "ane_head"
+                total_loss, total_tokens, acc_grads = ane_pipelined_batch(
+                    self, active_batch, cache, config, native_stats, use_ckpt=use_ckpt
                 )
-                return loss * doc_weight
+            else:
+                def _ce_fn(model: Any, h_in: Any, labels: list[int], doc_weight: float):
+                    h_out = self._forward_container(h_in, use_ckpt=use_ckpt, loop_passes=1)
+                    # STQ returns its input dtype. Keep supervised logits and CE
+                    # gradients in FP32, as on the decoded native output head.
+                    if type(model.head).__name__ == "STQLinear":
+                        h_out = h_out.astype(mx.float32)
+                    loss, _ = mlx_chunked_ce_loss(
+                        h_out, labels, model.head, chunk_tokens=config.ce_chunk_tokens
+                    )
+                    return loss * doc_weight
 
-            vg = nn.value_and_grad(self.container, partial(_ce_fn, self.container))
-            for ex in active_batch:
-                h_mx = self._get_cached_mx(cache, ex.cache_key)
-                doc_w = (1.0 / math.sqrt(max(1, ex.supervised_tokens))) * 16.0 if config.per_doc_ce == "sqrt" else 1.0
-                assisted = None
-                if native_stats is not None:
-                    from ..native_head import assisted_head
-                    assisted = assisted_head(
-                        self, h_mx, ex.labels, doc_w, config, native_stats, use_ckpt=use_ckpt
-                    )
-                if config.phone_gradient and not phone_stats["attempts"] and lora_lr > 0:
-                    from ..phone import assisted_grad
-                    assisted = assisted_grad(
-                        self, _ce_fn, ex, h_mx, doc_w, phone_stats,
-                        step=step, projection=config.phone_target,
-                    )
-                loss_mx, grads = assisted if assisted is not None else vg(h_mx, ex.labels, doc_w)
-                mx.eval(loss_mx, grads)
-                total_loss += float(loss_mx.item()) / float(denom)
-                total_tokens += ex.supervised_tokens
-                acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+                vg = nn.value_and_grad(self.container, partial(_ce_fn, self.container))
+                use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+                pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in active_batch]) if use_pf else None
+                try:
+                    for ex in active_batch:
+                        h_mx = self._get_cached_mx(cache, ex.cache_key, prefetcher=pf)
+                        doc_w = (1.0 / math.sqrt(max(1, ex.supervised_tokens))) * 16.0 if config.per_doc_ce == "sqrt" else 1.0
+                        assisted = None
+                        if native_stats is not None:
+                            assisted = assisted_head(
+                                self, h_mx, ex.labels, doc_w, config, native_stats, use_ckpt=use_ckpt
+                            )
+                        if config.phone_gradient and not phone_stats["attempts"] and lora_lr > 0:
+                            from ..phone import assisted_grad
+                            assisted = assisted_grad(
+                                self, _ce_fn, ex, h_mx, doc_w, phone_stats,
+                                step=step, projection=config.phone_target,
+                            )
+                        loss_mx, grads = assisted if assisted is not None else vg(h_mx, ex.labels, doc_w)
+                        mx.eval(loss_mx, grads)
+                        total_loss += float(loss_mx.item()) / float(denom)
+                        total_tokens += ex.supervised_tokens
+                        acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+                finally:
+                    if pf is not None:
+                        pf.close()
 
         grad_norm_val = 0.0
         if acc_grads is not None:
-            mean_grads = tree_map(lambda g: g / float(denom), acc_grads)
-            # Separate gradient norm clipping & optimizer updates for LoRA/blocks vs WorkspaceEntry gates/mixer!
-            blk_grads = mean_grads.get("blocks_group")
-            if blk_grads and tree_flatten(blk_grads) and lora_lr > 0.0:
-                clipped_blk, b_gnorm = optim.clip_grad_norm(blk_grads, max_norm=config.max_grad_norm)
-                if native_stats is not None and not math.isfinite(float(b_gnorm.item())):
-                    raise ValueError("Non-finite native gradient norm. No optimizer update applied.")
-                self.lora_optimizer.update(self.container.blocks_group, clipped_blk)
-                mx.eval(b_gnorm)
-                grad_norm_val = float(b_gnorm.item())
-
-            entry_grads = mean_grads.get("workspace_entry")
-            if self.workspace_entry is not None and entry_grads:
-                clipped_ent, e_gnorm = optim.clip_grad_norm(entry_grads, max_norm=config.max_grad_norm)
-                if "gates" in clipped_ent:
-                    self.gate_optimizer.update(self.workspace_entry.gates, clipped_ent["gates"])
-                if "mixer" in clipped_ent:
-                    self.mixer_optimizer.update(self.workspace_entry.mixer, clipped_ent["mixer"])
-                mx.eval(e_gnorm)
-                grad_norm_val = math.hypot(grad_norm_val, float(e_gnorm.item()))
-
-            mx.eval(
-                self.container.parameters(),
-                self.lora_optimizer.state,
-                self.gate_optimizer.state,
-                self.mixer_optimizer.state,
+            use_cpu_opt = (
+                not on_mlx_cuda()
+                and not config.train_full_suffix
+                and os.environ.get("LAYERSTREAM_CPU_OPTIM", "0").strip().lower() in ("1", "true", "yes", "on")
             )
+            opt_stream = mx.cpu if use_cpu_opt else mx.default_device()
+            b_gnorm = None
+            e_gnorm = None
+            with mx.stream(opt_stream):
+                mean_grads = tree_map(lambda g: g / float(denom), acc_grads)
+                # Separate gradient norm clipping & optimizer updates for LoRA/blocks vs WorkspaceEntry gates/mixer!
+                blk_grads = mean_grads.get("blocks_group")
+                if blk_grads and tree_flatten(blk_grads) and lora_lr > 0.0:
+                    clipped_blk, b_gnorm = optim.clip_grad_norm(blk_grads, max_norm=config.max_grad_norm)
+                    if native_stats is not None:
+                        mx.eval(b_gnorm)
+                        if not math.isfinite(float(b_gnorm.item())):
+                            raise ValueError("Non-finite native gradient norm. No optimizer update applied.")
+                    self.lora_optimizer.update(self.container.blocks_group, clipped_blk)
+
+                entry_grads = mean_grads.get("workspace_entry")
+                if self.workspace_entry is not None and entry_grads:
+                    clipped_ent, e_gnorm = optim.clip_grad_norm(entry_grads, max_norm=config.max_grad_norm)
+                    if "gates" in clipped_ent:
+                        self.gate_optimizer.update(self.workspace_entry.gates, clipped_ent["gates"])
+                    if "mixer" in clipped_ent:
+                        self.mixer_optimizer.update(self.workspace_entry.mixer, clipped_ent["mixer"])
+
+                eval_targets = [
+                    self.container.parameters(),
+                    self.lora_optimizer.state,
+                    self.gate_optimizer.state,
+                    self.mixer_optimizer.state,
+                ]
+                if b_gnorm is not None:
+                    eval_targets.append(b_gnorm)
+                if e_gnorm is not None:
+                    eval_targets.append(e_gnorm)
+                mx.eval(*eval_targets)
+                if b_gnorm is not None:
+                    grad_norm_val = float(b_gnorm.item())
+                if e_gnorm is not None:
+                    grad_norm_val = math.hypot(grad_norm_val, float(e_gnorm.item()))
 
         self._check_memory_limit(f"train_step_{step}")
         if on_mlx_cuda():
@@ -1628,9 +1688,11 @@ class MLXStreamingBackend(StreamingBackend):
         total_nll = 0.0
         total_sup = 0
         questions = []
+        use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+        pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in examples]) if use_pf else None
         try:
             for ex in examples:
-                h_mx = self._get_cached_mx(cache, ex.cache_key)
+                h_mx = self._get_cached_mx(cache, ex.cache_key, prefetcher=pf)
                 h_out = self._forward_container(h_mx, use_ckpt=False, loop_passes=passes)
                 matches = [] if track_questions and len(questions) < 32 else None
                 nll_sum, n_sup = mlx_chunked_supervised_nll_sum(
@@ -1643,6 +1705,8 @@ class MLXStreamingBackend(StreamingBackend):
                     questions.append(dict(nll=round(loss / max(1,n_sup), 6), exact=bool(matches) and all(matches)))
                 total_sup += n_sup
         finally:
+            if pf is not None:
+                pf.close()
             self._set_adapters_enabled(True)
 
         mean_nll = total_nll / max(1, total_sup)
@@ -1690,19 +1754,25 @@ class MLXStreamingBackend(StreamingBackend):
             from mlx_lm.models.base import create_attention_mask
 
             self._set_adapters_enabled(True)
-            for ex in examples:
-                h = self._get_cached_mx(cache, ex.cache_key)
-                mask = None if self._layer_kw_qwen4 else create_attention_mask(h)
-                start = self._loop_start(h, mask, use_ckpt=False)
-                mx.eval(*start)
-                for d, control in trials:
-                    output = self._finish_loop(start, mask, d, anchor_only=control)
-                    loss, count = mlx_chunked_supervised_nll_sum(
-                        output, ex.labels, self.container.head, chunk_tokens=chunk_tokens
-                    )
-                    mx.eval(loss)
-                    totals[d, control] += float(loss.item())
-                tokens += count
+            use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+            pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in examples]) if use_pf else None
+            try:
+                for ex in examples:
+                    h = self._get_cached_mx(cache, ex.cache_key, prefetcher=pf)
+                    mask = None if self._layer_kw_qwen4 else create_attention_mask(h)
+                    start = self._loop_start(h, mask, use_ckpt=False)
+                    mx.eval(*start)
+                    for d, control in trials:
+                        output = self._finish_loop(start, mask, d, anchor_only=control)
+                        loss, count = mlx_chunked_supervised_nll_sum(
+                            output, ex.labels, self.container.head, chunk_tokens=chunk_tokens
+                        )
+                        mx.eval(loss)
+                        totals[d, control] += float(loss.item())
+                    tokens += count
+            finally:
+                if pf is not None:
+                    pf.close()
 
         anchor_only_t2 = None
         for (d, control), total in totals.items():

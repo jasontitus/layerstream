@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import tempfile
+import threading
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -28,6 +29,7 @@ from typing import Any
 import numpy as np
 import psutil
 
+from .cpu_accel import is_neon_codec_enabled, neon_dequantize_to_bf16_u16
 from .shards import bf16_u16_to_f32, f32_to_bf16_u16
 
 CACHE_FORMAT_VERSION = "layerstream-packed-boundary-v1"
@@ -189,7 +191,8 @@ class StemHostCache:
     def put_u16(self, key: str, u16_arr: np.ndarray) -> None:
         if self.max_bytes <= 0:
             return
-        u16 = np.ascontiguousarray(u16_arr, dtype=np.uint16)
+        u16 = np.array(u16_arr, dtype=np.uint16, copy=True, order="C")
+        u16.setflags(write=False)
         nbytes = int(u16.nbytes)
         if nbytes > self.max_bytes:
             return
@@ -258,6 +261,7 @@ class PackedBoundaryCache:
         self.quota_bytes = int(float(disk_quota_gb) * (1024**3))
         self.pack_max_bytes = max(1 << 20, int(pack_shard_max_mb) * (1024**2))
         self.l1_cache = StemHostCache(stem_ram_cache_gb)
+        self._io_lock = threading.RLock()
 
         self.binding = json.loads(json.dumps(binding, sort_keys=True))
         self.binding_path = self.dir / "binding.json"
@@ -306,18 +310,20 @@ class PackedBoundaryCache:
             raise
 
     def flush_index(self) -> None:
-        payload = {
-            "format": CACHE_FORMAT_VERSION,
-            "cache_dtype": self.cache_dtype,
-            "total_bytes": self.total_bytes,
-            "num_entries": len(self.entries),
-            "active_pack_idx": self._active_pack_idx,
-            "entries": {k: asdict(v) for k, v in self.entries.items()},
-        }
-        self._atomic_write_json(self.index_path, payload)
+        with self._io_lock:
+            payload = {
+                "format": CACHE_FORMAT_VERSION,
+                "cache_dtype": self.cache_dtype,
+                "total_bytes": self.total_bytes,
+                "num_entries": len(self.entries),
+                "active_pack_idx": self._active_pack_idx,
+                "entries": {k: asdict(v) for k, v in self.entries.items()},
+            }
+            self._atomic_write_json(self.index_path, payload)
 
     def has(self, key: str) -> bool:
-        return key in self.entries
+        with self._io_lock:
+            return key in self.entries
 
     def put(
         self,
@@ -328,65 +334,71 @@ class PackedBoundaryCache:
         flush: bool = False,
     ) -> CacheEntryMeta:
         """Quantize and append a boundary activation tensor to the active pack shard."""
-        if key in self.entries:
-            existing = self.entries[key]
-            if ref_logprob is not None and existing.ref_logprob != ref_logprob:
-                existing.ref_logprob = float(ref_logprob)
-                if flush:
-                    self.flush_index()
-            return existing
+        with self._io_lock:
+            if key in self.entries:
+                existing = self.entries[key]
+                if ref_logprob is not None and existing.ref_logprob != ref_logprob:
+                    existing.ref_logprob = float(ref_logprob)
+                    if flush:
+                        self.flush_index()
+                return existing
 
         raw_bytes, qmeta = quantize_activation_block(
             hidden_state, mode=self.cache_dtype, group_size=self.group_size
         )
         nbytes = len(raw_bytes)
-        if self.total_bytes + self.generation_bytes + nbytes > self.quota_bytes:
-            raise RuntimeError(
-                f"Boundary cache disk quota exceeded ({(self.total_bytes + self.generation_bytes + nbytes) / (1024**3):.2f} GB > "
-                f"{self.quota_bytes / (1024**3):.2f} GB). Increase disk_quota_gb or use int4/fp8."
-            )
+        digest = hashlib.sha256(raw_bytes).hexdigest()
 
-        pack_name = f"pack_{self._active_pack_idx:04d}.bin"
-        pack_path = self.dir / pack_name
-        cur_size = pack_path.stat().st_size if pack_path.is_file() else 0
-        if cur_size > 0 and (cur_size + nbytes > self.pack_max_bytes):
-            self._active_pack_idx += 1
+        with self._io_lock:
+            if key in self.entries:
+                return self.entries[key]
+            if self.total_bytes + self.generation_bytes + nbytes > self.quota_bytes:
+                raise RuntimeError(
+                    f"Boundary cache disk quota exceeded ({(self.total_bytes + self.generation_bytes + nbytes) / (1024**3):.2f} GB > "
+                    f"{self.quota_bytes / (1024**3):.2f} GB). Increase disk_quota_gb or use int4/fp8."
+                )
+
             pack_name = f"pack_{self._active_pack_idx:04d}.bin"
             pack_path = self.dir / pack_name
-            cur_size = 0
+            cur_size = pack_path.stat().st_size if pack_path.is_file() else 0
+            if cur_size > 0 and (cur_size + nbytes > self.pack_max_bytes):
+                self._active_pack_idx += 1
+                pack_name = f"pack_{self._active_pack_idx:04d}.bin"
+                pack_path = self.dir / pack_name
+                cur_size = 0
 
-        self._mmaps.pop(pack_name, None)
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        with pack_path.open("ab") as f:
-            offset = f.tell()
-            f.write(raw_bytes)
-            f.flush()
+            self._mmaps.pop(pack_name, None)
+            with pack_path.open("ab") as f:
+                offset = f.tell()
+                f.write(raw_bytes)
+                f.flush()
 
-        entry = CacheEntryMeta(
-            key=key,
-            pack_file=pack_name,
-            offset=offset,
-            length=nbytes,
-            sha256=digest,
-            quant_meta=qmeta,
-            ref_logprob=float(ref_logprob) if ref_logprob is not None else None,
-        )
-        self.entries[key] = entry
-        self.total_bytes += nbytes
-        if flush:
-            self.flush_index()
-        return entry
+            entry = CacheEntryMeta(
+                key=key,
+                pack_file=pack_name,
+                offset=offset,
+                length=nbytes,
+                sha256=digest,
+                quant_meta=qmeta,
+                ref_logprob=float(ref_logprob) if ref_logprob is not None else None,
+            )
+            self.entries[key] = entry
+            self.total_bytes += nbytes
+            if flush:
+                self.flush_index()
+            return entry
 
     def _read_raw_slice(self, key: str, *, verify_checksum: bool = False) -> tuple[memoryview, CacheEntryMeta]:
-        meta = self.entries.get(key)
-        if meta is None:
-            raise KeyError(f"Missing boundary cache key {key[:16]}... in {self.dir}")
-        mm = self._mmaps.get(meta.pack_file)
-        if mm is None:
-            pack_path = self.dir / meta.pack_file
-            mm = np.memmap(pack_path, dtype=np.uint8, mode="r")
-            self._mmaps[meta.pack_file] = mm
-        raw_slice = memoryview(mm[meta.offset : meta.offset + meta.length])
+        with self._io_lock:
+            meta = self.entries.get(key)
+            if meta is None:
+                raise KeyError(f"Missing boundary cache key {key[:16]}... in {self.dir}")
+            mm = self._mmaps.get(meta.pack_file)
+            if mm is None:
+                pack_path = self.dir / meta.pack_file
+                mm = np.memmap(pack_path, dtype=np.uint8, mode="r")
+                self._mmaps[meta.pack_file] = mm
+            raw_slice = memoryview(mm[meta.offset : meta.offset + meta.length])
         if verify_checksum:
             obs = hashlib.sha256(raw_slice).hexdigest()
             if obs != meta.sha256:
@@ -395,27 +407,35 @@ class PackedBoundaryCache:
 
     def get_bf16_u16(self, key: str, *, verify_checksum: bool = False) -> np.ndarray:
         """Read boundary activation directly as compact 2-byte `uint16` BF16 bit-patterns (`0` float32 retention)."""
-        hit = None if verify_checksum else self.l1_cache.get_u16(key)
-        if hit is not None:
-            return hit
+        if not verify_checksum:
+            with self._io_lock:
+                hit = self.l1_cache.get_u16(key)
+            if hit is not None:
+                return hit
         raw_slice, meta = self._read_raw_slice(key, verify_checksum=verify_checksum)
         if meta.quant_meta["mode"] == "bf16":
             shape = tuple(int(d) for d in meta.quant_meta["shape"])
             u16 = np.frombuffer(raw_slice, dtype=np.uint16, count=int(math.prod(shape))).reshape(shape).copy()
+        elif is_neon_codec_enabled():
+            u16 = neon_dequantize_to_bf16_u16(raw_slice, meta.quant_meta)
         else:
             u16 = f32_to_bf16_u16(dequantize_activation_block(raw_slice, meta.quant_meta))
-        self.l1_cache.put_u16(key, u16)
+        with self._io_lock:
+            self.l1_cache.put_u16(key, u16)
         return u16
 
     def get(self, key: str, *, verify_checksum: bool = False) -> np.ndarray:
         """Read and dequantize a boundary activation `[seq_len, ...]` float32 (via BF16 L1 LRU -> L2 mmap)."""
-        hit = None if verify_checksum else self.l1_cache.get_u16(key)
-        if hit is not None:
-            return bf16_u16_to_f32(hit)
+        if not verify_checksum:
+            with self._io_lock:
+                hit = self.l1_cache.get_u16(key)
+            if hit is not None:
+                return bf16_u16_to_f32(hit)
 
         raw_slice, meta = self._read_raw_slice(key, verify_checksum=verify_checksum)
         arr = dequantize_activation_block(raw_slice, meta.quant_meta)
-        self.l1_cache.put(key, arr)
+        with self._io_lock:
+            self.l1_cache.put(key, arr)
         return arr
 
     def get_ref_logprob(self, key: str, *, labels: list[int] | None = None) -> float | None:
@@ -435,27 +455,28 @@ class PackedBoundaryCache:
         self.entries[key].ref_logprob = float(value)
 
     def summary(self) -> dict[str, Any]:
-        total_tokens = sum(int(m.quant_meta["shape"][0]) for m in self.entries.values())
-        width = next(
-            (int(math.prod(m.quant_meta["shape"][1:])) for m in self.entries.values()),
-            0,
-        )
-        bf16_equiv = total_tokens * width * 2
-        disk_bytes = self.total_bytes + self.generation_bytes
-        return {
-            "cache_dir": str(self.dir),
-            "cache_dtype": self.cache_dtype,
-            "num_entries": len(self.entries),
-            "total_tokens": total_tokens,
-            "generation_bytes": self.generation_bytes,
-            "disk_bytes": disk_bytes,
-            "disk_mb": round(disk_bytes / (1024**2), 2),
-            "disk_gb": round(disk_bytes / (1024**3), 4),
-            "bf16_equivalent_gb": round(bf16_equiv / (1024**3), 4),
-            "compression_ratio": round(bf16_equiv / max(1, self.total_bytes), 2) if bf16_equiv else 1.0,
-            "stem_l1_cache": self.l1_cache.stats(),
-            "binding": self.binding,
-        }
+        with self._io_lock:
+            total_tokens = sum(int(m.quant_meta["shape"][0]) for m in self.entries.values())
+            width = next(
+                (int(math.prod(m.quant_meta["shape"][1:])) for m in self.entries.values()),
+                0,
+            )
+            bf16_equiv = total_tokens * width * 2
+            disk_bytes = self.total_bytes + self.generation_bytes
+            return {
+                "cache_dir": str(self.dir),
+                "cache_dtype": self.cache_dtype,
+                "num_entries": len(self.entries),
+                "total_tokens": total_tokens,
+                "generation_bytes": self.generation_bytes,
+                "disk_bytes": disk_bytes,
+                "disk_mb": round(disk_bytes / (1024**2), 2),
+                "disk_gb": round(disk_bytes / (1024**3), 4),
+                "bf16_equivalent_gb": round(bf16_equiv / (1024**3), 4),
+                "compression_ratio": round(bf16_equiv / max(1, self.total_bytes), 2) if bf16_equiv else 1.0,
+                "stem_l1_cache": self.l1_cache.stats(),
+                "binding": self.binding,
+            }
 
 
 def _auto_pingpong_ram_limit_bytes() -> int:
