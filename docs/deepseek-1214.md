@@ -51,3 +51,26 @@ To compare against the [pinned LiveCodeBench Lite v6 development bank](deepseek-
 1. Build each request with [progression.payload](../src/layerstream/progression.py) using temperature `0`, top-p `1`, deterministic seed, and explicit reasoning/completion token budgets.
 2. Send one request at a time (`--max-concurrent 1`, zero GPU co-residency) when measuring throughput or paired `Stock (T=1, --no-loop)` vs `Looped (T=3, --loop)` latency and pass rates.
 3. Score generated programs inside an isolated grader ([livecodebench.py](../src/layerstream/livecodebench.py)) and keep sealed holdout splits untouched until final checkpoint selection.
+
+---
+
+## 3. Dedicated Non-Looped (`T=1`, `--control`) 12-Language X-Ray Adapter & Guardrails
+
+Using boundary-20 (`b20`) pre-caching + `H128-QMM` on `DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw` (warm-started from the `23/26` `step-000240` general `1214` checkpoint, `L24–35` core + `L36–37` coda rank-16 LoRAs, `--control` single-pass `T=1`), LayerStream's rapid multi-arm screening pruned `arm_a_balanced` early after 8 steps (`val_probe` NLL regressed `+0.0417` to `3.5177`) and promoted `arm_b_concise_repair_antistall` (`81.4%` multi-turn X-Ray tool-feedback repairs, `lr=3.5e-5`, `kl=0.05` retention-only, `val_probe` NLL `-0.4919` at step 8 -> `0.4662` full `val_32` NLL at `step-000048`).
+
+### Sealed Hardware Holdout Results (`step-000048` `T=1` vs. Stock `1214` `T=1`, `0` GPU Co-Residency)
+
+| Sealed Holdout | Metric | Stock `1214` (`T=1`) | `xray_1214_step000048_t1` (`T=1`) | Delta |
+|---|---|---:|---:|---:|
+| **`val_m3_36`** (`36` Metal-3 tasks, 3-turn `metal-xray` AIR repair, scored on idle `Apple9` M4 Pro GPU) | Turn-1 / Turn-2 / Turn-3 `is_verified_fast` (`>= 1.1093×`) | `2/36` (`5.6%`) / — / `4/36` (`11.1%`) | **`11/36` (`30.6%`) / `17/36` (`47.2%`) / `18/36` (`50.0%`)** | **`+38.9 pp` (`4.50×` at T3)** |
+| | Turn-1 -> Turn-3 Functionally Correct | `3/36` -> `6/36` (`16.7%`) | **`15/36` -> `22/36` (`61.1%`, `2.22×` geomean)** | **`+44.4 pp` (`3.67×`)** |
+| **`cpu-xray` Multi-Language** (`12` tasks across C11, Safe Rust, C++20, Zig `0.17.1`, Python) | Turn-1 -> Turn-2 Verified Fast (ABBA cycle timing) | `4/12` (`33.3%`) -> `6/12` (`50.0%`) | **`7/12` (`58.3%`) -> `9/12` (`75.0%`, `13.15×` geomean)** | **`+25.0 pp` (`3/4` every suite)** |
+| **`panel11` General Retention** (`11` general coding & anti-stall tasks) | Pass Rate / Incomplete / Total Tokens | `8/11` (`72.7%`) / `1` inc / `32,045` tok | **`9/11` (`81.8%`) / `0` inc / `27,351` tok** | **`+1` gain, `0` losses, `-14.6%` tok** |
+
+### Production Serving & Validation Guardrails
+1. **Preserve `CED` (`946 B/tok`) on `128 GiB` M1 Ultra (`Apple7`):**
+   Serve exported `T=1` `--control` bundles via `sushi --serve --model <pack> --loop <export_dir> --loop-depth 1 --memory-budget-gb 101 --ssd-prefetch 0` (`101,390 MB <= 101,926 MB` `vm.user_wire_limit`, `167/256` wired expert slots/layer, `0.0 MB` unwired, `108.0 tok/s` Turn-2 prefill, `10.81 tok/s` decode). Avoid `--prefix-cache-mem` on `DeepSeek-V4.1`, which disables `CED` (`946 B/tok -> 4,730 B/tok` full 40-layer KV) and drops 2-turn throughput to `0.74×` (`6.92 tok/s`) under Palindromic ABBA verification.
+2. **Recurrent MoE Router-Drift Telemetry (`deepseek_loops.py` + `PersistentStems`):**
+   On looped runs (`T >= 2`), `deepseek_loops.py` passes `router_out` into `loop_sft.val_nll_multi` (backed by `p0_route_<L>` `int16` entries persisted inside `PersistentStems` `first.safetensors`) and logs `router` (`jaccard_vs_p0`, `load_entropy_norm`, `top_k_expert_share`, `weight_entropy_norm`) plus `router_warnings` on every validation event to catch expert-routing shift or mode collapse above `L20`.
+3. **Adversarial Non-Benchmark Shape Canaries (`mlx-stq-trainer/tools/xray_canary_gate.py`):**
+   Pair Palindromic ABBA timing with prime, sub-SIMD, unaligned-row-stride (`(5, 131)`), above-benchmark (`4099`), high-dynamic-range (`950.0` `fp16`-overflow), and 256-byte-aligned head/tail OOB guard-band canaries so speedups cannot game fixed benchmark grid dimensions.

@@ -285,22 +285,41 @@ def _fit(args, log, mode):
     log("loaded", warmstart=trainer.warmstart_info, peak_gib=mx.get_peak_memory() / 2**30)
 
     def validate(step):
+        import inspect
+
         start = time.monotonic()
         scorer = loop_sft.val_nll if control else loop_sft.val_nll_multi
+        router_diag = {}
+        extra_val_kw = {"control_t1": True} if control else {}
+        if not control and "router_out" in inspect.signature(scorer).parameters:
+            extra_val_kw["router_out"] = router_diag
         scores = scorer(
             model,
             rows[len(ds.train) :],
             [1] if control else sorted({1, 2, 3, args.depth}),
             scale=config.scale,
             batch=config.rows_per_pass,
-            **({"control_t1": True} if control else {}),
+            **extra_val_kw,
         )
+        router_extra = {}
+        if router_diag:
+            router_extra["router"] = router_diag
+            if hasattr(loop, "router_drift_warnings"):
+                warns = loop.router_drift_warnings(
+                    router_diag,
+                    min_jaccard_vs_p0=getattr(config, "router_warn_jaccard", 0.25),
+                    min_load_entropy_norm=getattr(config, "router_warn_load_entropy", 0.35),
+                    min_weight_entropy_norm=getattr(config, "router_warn_weight_entropy", 0.20),
+                )
+                if warns:
+                    router_extra["router_warnings"] = warns
         log(
             "validation",
             step=step,
             nll_by_T=scores,
             seconds=time.monotonic() - start,
             peak_gib=mx.get_peak_memory() / 2**30,
+            **router_extra,
         )
 
     ckpt = None

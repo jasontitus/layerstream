@@ -4,7 +4,7 @@ LayerStream fine-tunes a model by running its frozen layers once for each input,
 
 ## First run on Apple Silicon
 
-Start with [a single-machine comparison](docs/single-machine.md). Use Qwen4 MLX 4-bit with [BF16 n-grams](docs/local-serving.md#prepare-qwen4-mlx-with-original-n-grams), Qwen4 Sushi STQ 4bpw or the publisher Inkling 2 Mini checkpoint. All three have completed real training, export, reload and generated-answer checks. [DeepSeek V4.1 Flash 1214](docs/deepseek-1214.md) supports `stq_270` (`STQ 2.7 bpw`) boundary-20 open-channel looped training, `metal-xray` custom STQ kernel acceleration, two-Mac async `Sushi` evaluation offload, and publisher-checkpoint streaming.
+Start with [a single-machine comparison](docs/single-machine.md). Use Qwen4 MLX 4-bit with [BF16 n-grams](docs/local-serving.md#prepare-qwen4-mlx-with-original-n-grams), Qwen4 Sushi STQ 4bpw or the publisher Inkling 2 Mini checkpoint. All three have completed real training, export, reload and generated-answer checks. [DeepSeek V4.1 Flash 1214](docs/deepseek-1214.md) supports `stq_270` (`STQ 2.7 bpw`) boundary-20 open-channel looped and dedicated `T=1` (`--control`) 12-language X-Ray adapter training, recurrent MoE router-drift telemetry, `metal-xray` custom STQ kernel acceleration, two-Mac async `Sushi` evaluation offload, and publisher-checkpoint streaming.
 
 ```sh
 uv sync --frozen --extra inkling
