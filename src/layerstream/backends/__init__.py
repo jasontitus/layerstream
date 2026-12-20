@@ -60,6 +60,19 @@ def create_backend(
 ) -> StreamingBackend:
     chosen = resolve_backend_name(requested)
     if chosen == "mlx":
+        from ..config import resolve_model_spec
+
+        if resolve_model_spec(model_path_or_id).model_type == "mistral5":
+            from .mistral5_backend import Mistral5StreamingBackend
+
+            return Mistral5StreamingBackend(
+                model_path_or_id,
+                evict_page_cache=evict_page_cache,
+                local_cache_dir=local_cache_dir,
+                target_memory_gb=target_memory_gb,
+                reserve_memory_gb=reserve_memory_gb,
+            )
+
         from .mlx_backend import MLXStreamingBackend
 
         return MLXStreamingBackend(

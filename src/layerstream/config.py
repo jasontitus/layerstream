@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -314,7 +315,33 @@ MODEL_PRESETS: dict[str, ModelSpec] = {
         total_params_b=27.4,
         active_params_b=27.4,
     ),
+    # Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview-Sushi):
+    # `dsa.sharing` across all 72 sublayers has `full` at [5, 12, 21, 30, 39, 48, 57, 64]
+    # and `off` elsewhere (0 `shared` consumers), so no suffix layer consumes a prefix DSA KV
+    # (`min_safe_boundary=0`); `Mistral5StreamingBackend` also persists a DSA KV sidecar if
+    # a checkpoint uses `shared` DSA modes across a boundary.
+    "nemochonk-nano": ModelSpec(
+        model_id="beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi",
+        model_type="mistral5",
+        num_layers=72,
+        hidden_size=3072,
+        intermediate_size=12288,
+        vocab_size=262144,
+        num_attention_heads=16,
+        num_key_value_heads=1,
+        total_params_b=95.2,
+        active_params_b=6.7,
+        num_experts=512,
+        num_experts_per_tok=10,
+        expert_intermediate_size=4096,
+        hc_streams=3,
+        min_safe_boundary=0,
+        recommended_freeze_tail=2,
+        native_quant="mxfp4",
+    ),
 }
+
+MODEL_PRESETS["mistral5-nano"] = dataclasses.replace(MODEL_PRESETS["nemochonk-nano"])
 
 
 # Same trunk dimensions as Flash 1017. The publisher pack uses FP4 experts
@@ -341,10 +368,75 @@ def parse_lora_layers(text: str) -> list[int]:
     return sorted(layers)
 
 
+MISTRAL5_ATTENTION_LORA_TARGETS: list[str] = [
+    "wq",
+    "wk",
+    "wv",
+    "wo",
+    "wo_gate",
+    "w_beta",
+    "w_decay",
+]
+MISTRAL5_MLP_LORA_TARGETS: list[str] = [
+    "w1",
+    "w2",
+    "shared_experts.w1",
+    "shared_experts.w2",
+    "routed_expert_down_proj",
+    "routed_expert_up_proj",
+]
+
+
+def compute_mistral5_min_safe_boundary(sharing: str | None, num_layers: int) -> int:
+    """Return smallest boundary `K` such that no suffix sublayer `>= K` consumes a prefix DSA KV.
+
+    In `params.json` (`mistral5_config.zig:applySharing`), `dsa.sharing` lists one comma-separated
+    mode (`off`, `full`, or `shared`) per sublayer:
+    - `full` computes its own `wq, wk, wv` and `indexer` from the 3 wide residual streams.
+    - `shared` reuses the DSA KV/index from the most recent `full` provider.
+    When `shared` never appears (as in NemoChonk-Nano where all 8 `*` sublayers are `full`),
+    every boundary `0 .. num_layers-1` is self-contained (`0`).
+    """
+    if not sharing or num_layers <= 1:
+        return 0
+    modes = [m.strip() for m in sharing.split(",") if m.strip()]
+    last_shared = -1
+    for idx, mode in enumerate(modes[:num_layers]):
+        if mode == "shared":
+            last_shared = idx
+    if last_shared < 0:
+        return 0
+    return min(max(0, num_layers - 1), last_shared + 1)
+
+
+def parse_span_shares(spec: str) -> tuple[float, float, float]:
+    """Parse Fixed-Share Span Loss specification `'think,think_end,code'`, e.g. `'0.45,0.05,0.50'`."""
+    if not isinstance(spec, str) or not spec.strip():
+        raise ValueError("span_shares must be a comma-separated triple like '0.45,0.05,0.50'")
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 3:
+        raise ValueError(f"span_shares requires 3 comma-separated weights (think,[/THINK],code), got {spec!r}")
+    try:
+        vals = tuple(float(x) for x in parts)
+    except ValueError as exc:
+        raise ValueError(f"Invalid float in span_shares {spec!r}") from exc
+    if any(not math.isfinite(v) or v < 0.0 for v in vals) or sum(vals) <= 0.0:
+        raise ValueError(f"span_shares weights must be finite, non-negative, and sum > 0, got {spec!r}")
+    return (vals[0], vals[1], vals[2])
+
+
 def lora_targets(model_type: str, sites: str) -> list[str]:
     """Map a named override to projections before any expensive cache build."""
     if model_type.startswith("deepseek"):
         raise ValueError("DeepSeek uses fixed wq_a and wo_b sites. Omit --lora-sites.")
+    if model_type == "mistral5" or model_type.startswith("mistral5"):
+        if sites == "attention":
+            return list(MISTRAL5_ATTENTION_LORA_TARGETS)
+        if sites == "mlp":
+            return list(MISTRAL5_MLP_LORA_TARGETS)
+        if sites in ("all", "default"):
+            return list(MISTRAL5_ATTENTION_LORA_TARGETS) + list(MISTRAL5_MLP_LORA_TARGETS)
+        raise ValueError(f"Unsupported Mistral 5 LoRA sites: {sites}")
     if sites == "attention":
         return ["q_proj", "k_proj", "v_proj", "o_proj"]
     if sites == "mlp":
@@ -358,15 +450,131 @@ def supports_direct_answers(model_type: str) -> bool:
     return model_type.startswith(("qwen4", "inkling2_loop")) or model_type in {"llama", "qwen2"}
 
 
+def _resolve_mistral5_params_spec(model_dir: Path, raw: dict[str, Any]) -> ModelSpec:
+    """Build an exact `ModelSpec(model_type='mistral5')` from a consolidated `params.json`."""
+    pattern = str(raw.get("hybrid_layer_pattern") or "")
+    num_layers = int(raw.get("n_layers") or len(pattern) or 72)
+    hidden = int(raw.get("dim", 3072))
+    inter = int(raw.get("hidden_dim", hidden * 4))
+    vocab = int(raw.get("vocab_size", 262144))
+    heads = int(raw.get("n_heads", 16))
+    kv_heads = int(raw.get("n_kv_heads", 1))
+    head_dim = int(raw.get("head_dim", hidden // max(1, heads)))
+
+    moe = raw.get("moe") or {}
+    n_exp = int(moe.get("num_experts", 0) or 0)
+    top_k = int(moe.get("num_experts_per_tok", 0) or 0)
+    exp_inter = int(moe.get("expert_hidden_dim", inter) or inter)
+    latent_dim = int(moe.get("expert_latent_dim", hidden) or hidden)
+    n_shared = int(moe.get("num_shared_experts", 1) or 1)
+
+    wide = ((raw.get("residual") or {}).get("wide_residual")) or {}
+    hc_streams = int(wide.get("num_residuals", 3) or 3)
+
+    gdp = raw.get("gdp") or {}
+    n_qk_heads = int(gdp.get("n_qk_heads", 24))
+    n_v_heads = int(gdp.get("n_v_heads", 24))
+    qk_head_dim = int(gdp.get("qk_head_dim", 128))
+    v_head_dim = int(gdp.get("v_head_dim", 64))
+    num_hh = int(gdp.get("num_householder", 3))
+    conv_k = int(gdp.get("conv_kernel_size", 4))
+
+    dsa = raw.get("dsa") or {}
+    dsa_heads = int(dsa.get("n_heads", 4))
+    dsa_head_dim = int(dsa.get("head_dim", 128))
+    min_safe_boundary = compute_mistral5_min_safe_boundary(dsa.get("sharing"), num_layers)
+
+    pack = raw.get("sushi_mistral5_pack") or {}
+    native_quant: str | None = None
+    if pack.get("expert_format") == "mxfp4" or moe.get("experts_fake_quant") == "mxfp4":
+        native_quant = "mxfp4"
+    elif (raw.get("quantization") or {}).get("qformat_weight") in ("fp8_e4m3", "fp8"):
+        native_quant = "fp8"
+
+    if pattern and len(pattern) == num_layers:
+        n_gdp = pattern.count("M")
+        n_dsa = pattern.count("*")
+        n_dense = pattern.count("-")
+        n_moe = pattern.count("E")
+    else:
+        n_gdp = int(round(num_layers * (32.0 / 72.0)))
+        n_dsa = int(round(num_layers * (8.0 / 72.0)))
+        n_dense = 4 if n_exp > 1 else num_layers // 2
+        n_moe = max(0, (num_layers - n_gdp - n_dsa - n_dense)) if n_exp > 1 else 0
+
+    qk_dim = n_qk_heads * qk_head_dim
+    v_dim = n_v_heads * v_head_dim
+    gdp_in_rows = qk_dim + qk_dim * num_hh + v_dim * num_hh + v_dim + n_v_heads + n_v_heads * num_hh
+    gdp_params = float(hidden) * (gdp_in_rows + v_dim) + float(qk_dim + qk_dim * num_hh + v_dim * num_hh) * conv_k
+
+    q_dim = heads * head_dim
+    kv_dim = kv_heads * head_dim
+    dsa_params = float(hidden) * (2.0 * q_dim + 2.0 * kv_dim + dsa_heads * dsa_head_dim + dsa_head_dim + dsa_heads)
+
+    # Mistral 5 uses 2-matrix squared-ReLU FFNs (w1, w2) and latent MoE experts [expert_hidden_dim, latent_dim].
+    dense_params = 2.0 * hidden * inter
+    if n_exp > 1:
+        routed_all = float(n_exp) * 2.0 * latent_dim * exp_inter
+        routed_act = float(max(1, top_k)) * 2.0 * latent_dim * exp_inter
+        moe_shared = (
+            float(n_shared) * 2.0 * hidden * exp_inter
+            + 2.0 * hidden * latent_dim
+            + float(hidden) * n_exp
+        )
+        moe_total_per = routed_all + moe_shared
+        moe_active_per = routed_act + moe_shared
+    else:
+        moe_total_per = dense_params
+        moe_active_per = dense_params
+
+    embed_and_head = 2.0 * vocab * hidden
+    trunk_total = n_gdp * gdp_params + n_dsa * dsa_params + n_dense * dense_params + n_moe * moe_total_per
+    trunk_active = n_gdp * gdp_params + n_dsa * dsa_params + n_dense * dense_params + n_moe * moe_active_per
+    total_b = (trunk_total + embed_and_head) / 1e9
+    active_b = (trunk_active + float(vocab) * hidden) / 1e9
+
+    return ModelSpec(
+        model_id=str(model_dir),
+        model_type="mistral5",
+        num_layers=num_layers,
+        hidden_size=hidden,
+        intermediate_size=inter,
+        vocab_size=vocab,
+        num_attention_heads=heads,
+        num_key_value_heads=kv_heads,
+        total_params_b=round(max(0.0001, total_b), 1),
+        active_params_b=round(max(0.0001, active_b), 1),
+        num_experts=n_exp,
+        num_experts_per_tok=top_k,
+        expert_intermediate_size=exp_inter,
+        hc_streams=hc_streams,
+        min_safe_boundary=min_safe_boundary,
+        recommended_freeze_tail=2 if num_layers >= 8 else 0,
+        native_quant=native_quant,
+    )
+
+
 def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
     """Inspect a local model folder, preset key, or HF-style ID and return a normalized ModelSpec."""
     p = Path(model_path_or_id).expanduser()
+    params_path = p / "params.json"
+    if params_path.is_file():
+        raw_params = json.loads(params_path.read_text())
+        if (
+            "sushi_mistral5_pack" in raw_params
+            or "hybrid_layer_pattern" in raw_params
+            or "gdp" in raw_params
+        ):
+            return _resolve_mistral5_params_spec(p, raw_params)
+
     cfg_path = p / "config.json"
     if not cfg_path.is_file():
         key = model_path_or_id.strip().lower()
         for preset_key, spec in MODEL_PRESETS.items():
             if key == preset_key or key == spec.model_id.lower():
                 return dataclasses.replace(spec, model_id=model_path_or_id)
+        if "nemochonk" in key or "mistral5" in key or "mistral-5" in key:
+            return dataclasses.replace(MODEL_PRESETS["nemochonk-nano"], model_id=model_path_or_id)
         if "qwen4-35b-a3b" in key and "stq" in key and "4bpw" in key:
             return dataclasses.replace(
                 MODEL_PRESETS["qwen4-35b-a3b"], model_id=model_path_or_id, native_quant="stq_4",
@@ -609,6 +817,8 @@ class RunConfig:
     long_row_tokens: int = 24576     # Cap rows longer than this to long_row_max_passes
     long_row_max_passes: int = 2
     per_doc_ce: str = "mean"         # 'mean' | 'sqrt' (Flash-Next SFT-v2.1 sqrt doc-weighting)
+    span_shares: str | None = None   # Optional Fixed-Share Span Loss e.g. '0.45,0.05,0.50' (think,[/THINK],code)
+    export_sushi_fold: bool = False  # Fold LoRA directly into Sushi pack under export_dir / 'sushi_folded_pack'
     cache_only: bool = False
     require_cache: bool = False
     warmstart_from: str | None = None  # Donor checkpoint path (logs exact copied/skipped tensors)
@@ -756,6 +966,10 @@ class RunConfig:
                 raise ValueError("lora_rank must be >= 1 unless train_full_suffix is True or objective='looped_sft'")
         if self.per_doc_ce not in ("mean", "sqrt"):
             raise ValueError(f"per_doc_ce must be 'mean' or 'sqrt', got {self.per_doc_ce!r}")
+        if self.span_shares is not None:
+            parse_span_shares(self.span_shares)
+        if type(self.export_sushi_fold) is not bool:
+            raise ValueError("export_sushi_fold must be boolean")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

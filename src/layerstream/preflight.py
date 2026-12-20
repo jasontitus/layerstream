@@ -49,34 +49,50 @@ def _files(
     boundary,
     publisher=False,
     ink_boundary=None,
+    mistral5=False,
 ):
     tokenizer = root / "tokenizer.json"
-    if not tokenizer.is_file() and not deep:
-        tokenizer = root / "tokenizer-compat/tokenizer.json"
-    if tokenizer.is_file():
+    tekken = root / "tekken.json"
+    if mistral5 and tekken.is_file():
         if check_files:
-            from tokenizers import Tokenizer
-
-            from .data import prepare_hf_tokenizer
+            from .mistral5_tekken import TekkenV15Tokenizer
 
             try:
-                tok = Tokenizer.from_file(str(tokenizer))
-                runner = prepare_hf_tokenizer(tok)
-                if not runner.encode("test", add_special_tokens=False).ids:
-                    issues.append("Tokenizer produced no tokens for a test string.")
+                tok_m5 = TekkenV15Tokenizer.from_file(tekken)
+                if not tok_m5.encode("test"):
+                    issues.append("Tekken tokenizer produced no tokens for a test string.")
             except Exception:
-                issues.append("Cannot parse or use tokenizer.json.")
-    elif not deep and any(
-        (root / f).is_file()
-        for f in ("tokenizer.model", "vocab.json", "spiece.model", "tiktoken.model")
-    ):
-        cautions.append("Confirm the Transformers tokenizer loads correctly before training.")
+                issues.append("Cannot parse or use tekken.json.")
     else:
-        issues.append(
-            "Supply the checkpoint's tokenizer.json to avoid byte fallback or a failed load."
-        )
+        if not tokenizer.is_file() and not deep:
+            tokenizer = root / "tokenizer-compat/tokenizer.json"
+        if tokenizer.is_file():
+            if check_files:
+                from tokenizers import Tokenizer
+
+                from .data import prepare_hf_tokenizer
+
+                try:
+                    tok = Tokenizer.from_file(str(tokenizer))
+                    runner = prepare_hf_tokenizer(tok)
+                    if not runner.encode("test", add_special_tokens=False).ids:
+                        issues.append("Tokenizer produced no tokens for a test string.")
+                except Exception:
+                    issues.append("Cannot parse or use tokenizer.json.")
+        elif not deep and any(
+            (root / f).is_file()
+            for f in ("tokenizer.model", "vocab.json", "spiece.model", "tiktoken.model")
+        ):
+            cautions.append("Confirm the Transformers tokenizer loads correctly before training.")
+        else:
+            wanted = "tekken.json or tokenizer.json" if mistral5 else "tokenizer.json"
+            issues.append(
+                f"Supply the checkpoint's {wanted} to avoid byte fallback or a failed load."
+            )
 
     index = root / "model.safetensors.index.json"
+    if mistral5 and not index.is_file() and (root / "consolidated.safetensors.index.json").is_file():
+        index = root / "consolidated.safetensors.index.json"
     files = defaultdict(set)
     if index.is_file():
         mapping = json.loads(index.read_text()).get("weight_map")
@@ -148,7 +164,7 @@ def _files(
                 if not files[name] or any(
                     (layer := tensor_layer_index(key)) is not None
                     and layer >= boundary
-                    or key.startswith(("lm_head.", "model.norm.", "model.llm.attn_res."))
+                    or key.startswith(("lm_head.", "model.norm.", "model.llm.attn_res.", "output.", "norm."))
                     for key in files[name]
                 ):
                     issues.append(f"Cached training still requires {name}.")
@@ -187,8 +203,11 @@ def preflight(
     spec = resolve_model_spec(model) if isinstance(model, str) else model
     hw = hardware or detect_hardware()
     root = Path(spec.model_id).expanduser()
-    local = (root / "config.json").is_file()
     kind = spec.model_type
+    m5 = kind == "mistral5"
+    has_config = (root / "config.json").is_file()
+    has_m5_params = m5 and (root / "params.json").is_file()
+    local = has_config or has_m5_params
     deep = kind.startswith("deepseek_v41")
     ink = kind.startswith("inkling2")
     ink_small = kind in ("inkling2", "inkling2_text")
@@ -226,10 +245,16 @@ def preflight(
         assets = ["mlx", "exl3_mlx"]
         export = "Native DeepSeek layer-39 adapter"
         generation = "Needs the complete pack and a Sushi build with DeepSeek LoRA support."
+    elif m5:
+        assets = ["mlx"]
+        export = "MLX + Sushi wide1 adapter (optional folded FAST6-G1 pack)"
+        generation = "Fold trunk LoRA into a Sushi pack and serve with Sushi v1.11+."
     if not local:
         export = generation = "Check a local checkpoint first."
         if root.is_absolute() or root.exists() or spec.model_id.startswith("."):
-            issues.append("Choose a local model directory containing config.json.")
+            issues.append(
+                "Choose a local model directory containing config.json (or params.json for Mistral 5)."
+            )
         else:
             cautions.append(
                 "No local config.json. The estimate uses a preset or generic dimensions. Plan again on a downloaded checkpoint."
@@ -237,12 +262,18 @@ def preflight(
         if check_files:
             issues.append("File inspection needs a local model directory.")
     else:
-        raw = json.loads((root / "config.json").read_text())
-        text = raw.get("text_config", raw)
-        if not text.get("model_type", raw.get("model_type")) or not text.get(
-            "num_hidden_layers", text.get("n_layer")
-        ):
-            issues.append("config.json must identify the model type and layer count.")
+        if has_config:
+            raw = json.loads((root / "config.json").read_text())
+            text = raw.get("text_config", raw)
+            if not text.get("model_type", raw.get("model_type")) or not text.get(
+                "num_hidden_layers", text.get("n_layer")
+            ):
+                issues.append("config.json must identify the model type and layer count.")
+        else:
+            raw = json.loads((root / "params.json").read_text())
+            text = raw
+            if not (raw.get("hybrid_layer_pattern") or raw.get("wide_residual")) or not raw.get("n_layers"):
+                issues.append("params.json must define Mistral 5 hybrid_layer_pattern/wide_residual and n_layers.")
         if options.get("purge_prefix_shards"):
             issues.append(
                 "Keep local checkpoint files. Purging is only supported with disposable remote staging."
@@ -257,6 +288,7 @@ def preflight(
             boundary=plan.boundary_layer,
             publisher=deep_fp4,
             ink_boundary=spec.min_safe_boundary if ink else None,
+            mistral5=m5,
         )
         if (qwen and raw.get("model_type") == "qwen4_moe" and text.get("split_ngram_parts") == 128
                 and not require_cache and not issues):
@@ -364,8 +396,10 @@ def preflight(
         )
     if fixed is not None and plan.boundary_layer != fixed:
         issues.append(f"Use boundary layer {fixed} for this model.")
-    if (ink or deep or (qwen and spec.native_quant)) and route != "mlx":
+    if (ink or deep or m5 or (qwen and spec.native_quant)) and route != "mlx":
         issues.append("Select the MLX backend for this checkpoint.")
+    if m5 and objective == "looped_sft":
+        issues.append("Mistral 5 supports SFT or DPO, not looped_sft.")
     if (deep or ink) and objective != "sft":
         issues.append("Use supervised fine-tuning with this training path.")
     if deep:

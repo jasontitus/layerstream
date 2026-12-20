@@ -68,6 +68,7 @@ def _structural_signature(cfg: RunConfig, boundary_k: int) -> dict[str, Any]:
         "delta_rms_match": bool(cfg.delta_rms_match),
         "train_full_suffix": bool(cfg.train_full_suffix),
         **({"pack_bfd": True} if getattr(cfg, "pack_bfd", False) else {}),
+        **({"span_shares": cfg.span_shares} if getattr(cfg, "span_shares", None) is not None else {}),
     }
 
 
@@ -304,8 +305,8 @@ class LayerStreamTrainer:
 
     def _run(self, *, resume: bool) -> dict[str, Any]:
         if self.config.lora_layers is not None:
-            if not self.spec.model_type.startswith(("qwen4", "inkling2")):
-                raise ValueError("Explicit layer selection supports Qwen4 and Inkling on MLX")
+            if not self.spec.model_type.startswith(("qwen4", "inkling2", "mistral5")):
+                raise ValueError("Explicit layer selection supports Qwen4, Inkling, and Mistral 5 on MLX")
             if max(self.config.lora_layers) >= self.spec.num_layers:
                 raise ValueError("Requested LoRA layer outside model")
         if self.config.stq_resident_gb and (
@@ -330,13 +331,15 @@ class LayerStreamTrainer:
             except Exception as exc:
                 self._update_status(state="failed", error=str(exc))
                 raise
-        if self.spec.model_type.startswith(("inkling2", "qwen4")):
+        if self.spec.model_type.startswith(("inkling2", "qwen4", "mistral5")):
             if self.config.backend == "torch" and self.spec.native_quant:
-                raise ValueError("Use --backend mlx for the native Qwen4, Qwen Next and Inkling loaders")
+                raise ValueError("Use --backend mlx for the native Qwen4, Qwen Next, Inkling, and Mistral 5 loaders")
             if self.config.train_full_suffix and self.spec.native_quant:
                 raise ValueError("Packed weights are frozen. Use LoRA for suffix training.")
             if self.config.backend == "auto":
                 self.config.backend = "mlx"
+        if self.spec.model_type.startswith("mistral5") and self.config.objective == "looped_sft":
+            raise ValueError("Mistral 5 does not use looped recurrent blocks; choose --objective sft or dpo.")
         if self.spec.model_type.startswith("inkling2"):
             fixed = self.spec.min_safe_boundary
             if self.config.objective != "sft" or self.config.boundary_layer not in (None, fixed):

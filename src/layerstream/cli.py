@@ -134,6 +134,8 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
             pass_tokens=args.pass_tokens,
             pack_bfd=bool(getattr(args, "pack_bfd", False)),
             per_doc_ce=args.per_doc_ce,
+            span_shares=getattr(args, "span_shares", None),
+            export_sushi_fold=bool(getattr(args, "export_sushi_fold", False)),
             cache_only=args.cache_only,
             require_cache=args.require_cache,
             warmstart_from=args.warmstart_from,
@@ -165,6 +167,11 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
                 compare_generations=bool(args.gen_compare and not args.no_gen_compare),
             ),
         )
+    if getattr(args, "config", None):
+        if getattr(args, "span_shares", None) is not None:
+            cfg.span_shares = args.span_shares
+        if getattr(args, "export_sushi_fold", False):
+            cfg.export_sushi_fold = True
     if getattr(args, "lora_layers", None) is not None:
         cfg.lora_layers = parse_lora_layers(args.lora_layers)
     if getattr(args, "lora_sites", None):
@@ -589,6 +596,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--pass-tokens", type=int, default=24576, help="Token-budget micro-batch cap (0 = disabled)")
     sp_train.add_argument("--pack-bfd", action="store_true", help="Pack micro-batches with O(1) 3-level bitset BFD")
     sp_train.add_argument("--per-doc-ce", choices=("mean", "sqrt"), default="mean")
+    sp_train.add_argument("--span-shares", default=None, help="Fixed-share loss weights 'think,delim,final' for reasoning traces (e.g. 0.45,0.05,0.50)")
+    sp_train.add_argument("--export-sushi-fold", action="store_true", help="Fold Mistral 5 trunk LoRA weights into a zero-overhead Sushi pack on export")
     sp_train.add_argument("--cache-only", action="store_true", help="Produce the frozen prefix cache and stop")
     sp_train.add_argument("--require-cache", action="store_true", help="Verify all cache records, refuse misses")
     sp_train.add_argument("--early-stopping-patience", type=int, default=0, help="Stop after N validations without improvement, 0 disables")

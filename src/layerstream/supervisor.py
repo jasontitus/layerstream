@@ -21,6 +21,36 @@ from .telemetry import LIVE, Journal, history, json_file
 from .trainer import _atomic_write_json
 
 
+def _worker_env() -> dict[str, str]:
+    """Ensure detached workers load this worktree's `layerstream` package even with a shared `.venv`."""
+    env = os.environ.copy()
+    src_root = str(Path(__file__).resolve().parents[1])
+    existing = env.get("PYTHONPATH", "")
+    parts = [p for p in existing.split(os.pathsep) if p]
+    if not parts or parts[0] != src_root:
+        parts = [src_root] + [p for p in parts if p != src_root]
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+    _arch_to_chip = {
+        "applegpu_g13": "M1",
+        "applegpu_g14": "M2",
+        "applegpu_g15": "M3",
+        "applegpu_g16": "M4",
+        "applegpu_g17": "M5",
+    }
+    gpu_arch = env.get("MLX_METAL_GPU_ARCH", "")
+    req_chip = next((chip for pfx, chip in _arch_to_chip.items() if gpu_arch.startswith(pfx)), None)
+    if req_chip is not None:
+        try:
+            brand = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True, timeout=2
+            )
+            if req_chip not in brand:
+                env.pop("MLX_METAL_GPU_ARCH", None)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return env
+
+
 def _pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
@@ -263,6 +293,7 @@ class JobSupervisor:
                 proc = subprocess.Popen(
                     [sys.executable, "-m", "layerstream.studio_eval", str(job)],
                     cwd=self.workspace_dir,
+                    env=_worker_env(),
                     stdout=log,
                     stderr=subprocess.STDOUT,
                     start_new_session=True,
@@ -368,6 +399,7 @@ class JobSupervisor:
                     stderr=subprocess.STDOUT,
                     text=True,
                     cwd=str(self.workspace_dir),
+                    env=_worker_env(),
                     start_new_session=True,
                 )
             self._children[str(out_dir)] = proc

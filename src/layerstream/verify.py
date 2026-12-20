@@ -21,6 +21,9 @@ _FORMATS = {
 }
 
 
+_M5_META = ("params.json", "tekken.json", "consolidated.safetensors.index.json")
+
+
 def _fingerprints(root: Path, model: Path) -> dict:
     files = {}
     for folder, name in _FORMATS.items():
@@ -29,9 +32,10 @@ def _fingerprints(root: Path, model: Path) -> dict:
             if not path.is_file() or path.resolve() != root.resolve() / folder / filename:
                 raise ValueError(f"Missing or redirected adapter file: {folder}/{filename}")
             files[f"{folder}/{filename}"] = sha(path)
+    meta_keys = list(dict.fromkeys([*META, *_M5_META]))
     return {
         "files": files,
-        "model_metadata": {key: sha(model / key) for key in META if (model / key).is_file()},
+        "model_metadata": {key: sha(model / key) for key in meta_keys if (model / key).is_file()},
     }
 
 
@@ -273,6 +277,9 @@ def inspect_export(directory: Path, *, model_dir: Path | None = None) -> dict:
             warnings.append(
                 "Verify the exact Inkling size and quantization. Reduced fixtures cannot certify a full pack."
             )
+    elif (model / "params.json").is_file():
+        result["model_type"] = "mistral5"
+        native = True
     unbound = {}
     for name, keys in (("peft", peft.get("target_modules", [])), ("mlx", params.get("keys", []))):
         missing = [
