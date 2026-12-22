@@ -1,0 +1,20 @@
+# Minimal LayerStream SFT configuration (`layerstream train --config examples/quickstart_sft.yaml`)
+# Works on any 8 GB+ Apple Silicon Mac (MLX) or Linux machine (PyTorch).
+
+model: Qwen/Qwen2.5-0.5B-Instruct
+data: examples/sft_sample.jsonl
+output_dir: runs/quickstart_yaml
+
+objective: sft
+lora_rank: 16
+lora_alpha: 32.0
+
+steps: 8
+batch_size: 1
+grad_accum_steps: 1
+learning_rate: 0.0001
+max_seq_len: 256
+save_every_steps: 4
+
+cache:
+  cache_dtype: fp8

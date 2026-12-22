@@ -72,7 +72,7 @@ sushi --serve \
     --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
     --port 18421 --no-vision --ctx-size 49152 --prefix-cache-disk 0 --no-update-check
   ```
-- For `Inkling-2-Mini (3p + LoopCD w=0.5)` & `mini-rft-3p-skip0`: use the existing `varloop` / `with_passes.py` harness in `~/experiments/inkling-adaptive-loop` (`thinkingmachines/Inkling-2-Mini` and `sliderforthewin/inkling-2-mini-metal-loop-r{4,5,6}` are cached in `~/.cache/huggingface/hub`).
+- For `Inkling-2-Mini (3p + LoopCD w=0.5)` & `mini-rft-3p-skip0`: use the existing `varloop` / `with_passes.py` harness in `~/experiments/inkling-adaptive-loop` (`thinkingmachines/Inkling-2-Mini` and `sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit` are cached in `~/.cache/huggingface/hub`).
 
 ---
 

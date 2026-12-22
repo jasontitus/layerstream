@@ -46,13 +46,20 @@ layerstream train \
   --save-every 4 \
   --max-seq-len 256
 
-# 3. Inspect run status and verify exported MLX + PEFT + Sushi adapters
+# 3. Inspect run status, verify exported adapters, and generate an answer!
 layerstream status runs/hello
 layerstream verify runs/hello
+python -m mlx_lm generate \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --adapter-path runs/hello/exported_adapters/mlx_adapter \
+  --prompt "Return the HTTP status code for Not Found." \
+  --max-tokens 32
 
 # 4. Launch the local Observatory & Auto-Tune Studio at http://127.0.0.1:8765
 layerstream ui --port 8765
 ```
+
+*(Prefer YAML configs? Run `layerstream train --config examples/quickstart_sft.yaml` — see the full [**Getting Started & Recipes Guide**](docs/getting-started.md) for custom JSONL/CSV data, DPO, multi-run cache reuse, `35B`–`552B` scaling recipes, and troubleshooting.)*
 
 ---
 

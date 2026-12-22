@@ -7,7 +7,7 @@ Start with a short task where you can tell whether each answer is correct. The e
 Use Python 3.11 or later on Apple Silicon. Keep the entire model on a local SSD. The optional Inkling dependency is only needed for that family.
 
 ```sh
-uv sync --frozen --extra inkling
+uv sync                # add `--extra inkling` only if training Inkling-2-Mini
 source .venv/bin/activate
 model="$HOME/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw"
 layerstream plan --model "$model" --backend mlx --check-files --strict \
@@ -66,7 +66,7 @@ Inspection checks the export manifest and deployment requirements without runnin
 
 ## DeepSeek release check
 
-DeepSeek uses the [native layer 39 recipe](low-memory-training.md) with fixed attention targets. Flash 1017 has prior training results. Sushi started [stock 1214 generation from the publisher checkpoint](deepseek-1214.md) on a 128 GiB M5 Max. The 1214 training path still needs separate verification. Neither the publisher nor Basalt layout can replace the Sushi STQ pack for this training recipe. The practice command does not run this architecture.
+DeepSeek uses either the [native layer 39 recipe](low-memory-training.md) or the [boundary-20 (`STQ 2.7 bpw`) `T=1` & `T=2/3` looped training workflow](deepseek-1214.md) on `128 GiB+` Macs (used to train [`Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214) and [`DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi`](https://huggingface.co/sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi)). Neither the publisher nor Basalt layout can replace the Sushi STQ pack for training. The `practice` command does not run this architecture.
 
 ```sh
 python scripts/check-deepseek-1214.py
