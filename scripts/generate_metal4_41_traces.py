@@ -26,6 +26,7 @@ Pipeline:
 from __future__ import annotations
 
 import argparse
+import base64
 import concurrent.futures
 import fcntl
 import hashlib
@@ -42,6 +43,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT / "src") not in sys.path:
@@ -327,21 +329,21 @@ def call_chat_completion(
     if gpu_lock_gen_host:
         local_port = urllib.parse.urlparse(api_base).port or 50543
         local_url = f"http://127.0.0.1:{local_port}/v1/chat/completions"
+        b64_z = base64.b64encode(zlib.compress(json.dumps(payload).encode("utf-8"), level=6)).decode("ascii")
         rem_py = (
-            "import json, sys, urllib.request\n"
-            "req_data = sys.stdin.buffer.read()\n"
-            f"req = urllib.request.Request({local_url!r}, data=req_data, headers={{'Content-Type': 'application/json'}}, method='POST')\n"
-            f"with urllib.request.urlopen(req, timeout={int(timeout_s)}) as r:\n"
-            "    sys.stdout.buffer.write(r.read())\n"
+            "import base64, sys, urllib.request, zlib; "
+            "req_data = zlib.decompress(base64.b64decode(sys.argv[1])); "
+            f"req = urllib.request.Request({local_url!r}, data=req_data, headers={{'Content-Type': 'application/json'}}, method='POST'); "
+            f"r = urllib.request.urlopen(req, timeout={int(timeout_s)}); "
+            "sys.stdout.buffer.write(r.read())"
         )
         rem_sh = (
             "LOCK_SH=~/experiments/mlx-stq-trainer/tools/with_gpu_lock.sh; "
-            f"if [ -x \"$LOCK_SH\" ]; then \"$LOCK_SH\" m5-local-gen -- python3 -c {subprocess.list2cmdline([rem_py])}; "
-            f"else python3 -c {subprocess.list2cmdline([rem_py])}; fi"
+            f"if [ -x \"$LOCK_SH\" ]; then \"$LOCK_SH\" m5-local-gen -- python3 -c {subprocess.list2cmdline([rem_py])} {b64_z}; "
+            f"else python3 -c {subprocess.list2cmdline([rem_py])} {b64_z}; fi"
         )
         r = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", gpu_lock_gen_host, rem_sh],
-            input=json.dumps(payload).encode("utf-8"),
             capture_output=True,
             timeout=timeout_s + 180,
             check=True,
