@@ -16,6 +16,7 @@ from layerstream.xray_ir import (
     XRayIRValidationError,
     XRayOptimizationRecord,
     build_protected_8gram_index,
+    classify_metal_shader_standard,
     convert_kbench_manifest_entry_to_ir,
 )
 
@@ -193,3 +194,46 @@ def test_kbench_manifest_direct_conversion_without_llm():
     )
     assert rec.verification.speedup_median_x == pytest.approx(76.713)
     assert rec.arch_applicability == "all_apple_silicon"
+
+
+def test_metal40_vs_metal41_classification_and_cross_standard_guard():
+    m40_code = (
+        "#include <metal_stdlib>\n#include <metal_tensor>\n"
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+        "using namespace metal;\nusing namespace mpp::tensor_ops;\n"
+        "kernel void mm_m40(device const half* X [[buffer(0)]]) {\n"
+        "  constexpr auto d = matmul2d_descriptor(64, 32, 16);\n"
+        "  matmul2d<d, execution_simdgroups<4>> op;\n}\n"
+    )
+    m41_code = (
+        "#include <metal_stdlib>\n#include <metal_tensor>\n"
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+        "using namespace metal;\nusing namespace mpp::tensor_ops;\n"
+        "kernel void mm_m41(device const half* X [[buffer(0)]]) {\n"
+        "  using layout = matmul2d_cooperative_tensor_layout;\n"
+        "  constexpr auto d = matmul2d_descriptor(32, 64, 32);\n"
+        "  matmul2d<d, execution_simdgroup> op;\n"
+        "  auto c = op.get_destination_cooperative_tensor<half, half, float, int, layout::linear>();\n}\n"
+    )
+    assert classify_metal_shader_standard(m40_code) == ("metal4.0", "metal4_mpp_msl", "apple10_m5_metal4_g16")
+    assert classify_metal_shader_standard(m40_code, portable_apple9_verified=True) == ("metal4.0", "metal4_mpp_msl", "apple9_10_metal4_0")
+    assert classify_metal_shader_standard(m41_code) == ("metal4.1", "metal4_1_nax_msl", "apple10_m5_metal4_1_nax")
+
+    # Metal 4.1 code labeled as Metal 4.0 MUST fail validation (prevents macOS 27.3 AIR 2.9 leakage onto macOS 26)!
+    with pytest.raises(XRayIRValidationError, match="metal4_1_nax_msl"):
+        _valid_record(
+            champion_code=m41_code,
+            domain="metal4_mpp_msl",
+            arch_applicability="apple10_m5_metal4_g16",
+        ).validate()
+
+    # Properly labeled Metal 4.1 NAX record validates and emits -std=metal4.1 in <think>
+    rec41 = _valid_record(
+        task_id="mlp_fused_linear_coop_mtl41",
+        champion_code=m41_code,
+        domain="metal4_1_nax_msl",
+        arch_applicability="apple10_m5_metal4_1_nax",
+    )
+    rec41.validate()
+    think41, _ = rec41.render_concise_think_and_answer()
+    assert "-std=metal4.1" in think41

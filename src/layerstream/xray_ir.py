@@ -52,6 +52,7 @@ ALLOWED_LICENSES: frozenset[str] = frozenset({
 ALLOWED_DOMAINS: frozenset[str] = frozenset({
     "metal3_msl",
     "metal4_mpp_msl",
+    "metal4_1_nax_msl",
     "c11",
     "cpp20",
     "rust_safe",
@@ -65,12 +66,59 @@ ALLOWED_ARCH_TAGS: frozenset[str] = frozenset({
     "apple7_m1_g13",
     "apple8_m2_g14",
     "apple9_m3_m4_g15",
+    "apple9_10_metal4_0",
     "apple10_m5_metal4_g16",
+    "apple10_m5_metal4_1_nax",
     "arm64_neon_amx",
     "x86_64_avx2_avx512",
     "cuda_sm80_sm90",
     "portable_cpu",
 })
+
+_METAL41_FEATURE_MARKERS: tuple[str, ...] = (
+    "matmul2d_cooperative_tensor_layout::linear",
+    "layout::linear",
+    "reduce_rows(",
+    "reduce_columns(",
+    "get_row_reduction_destination_cooperative_tensor",
+    "get_column_reduction_destination_cooperative_tensor",
+    "metal_fp4_e2m1_format",
+    "metal_fp8_e4m3_format",
+    "metal_fp8_e5m2_format",
+    "int4b_format",
+    "uint4b_format",
+    "int2b_format",
+    "uint2b_format",
+    "@metal_std: metal4.1",
+    "-std=metal4.1",
+)
+
+_METAL40_FEATURE_MARKERS: tuple[str, ...] = (
+    "MetalPerformancePrimitives",
+    "mpp::tensor_ops",
+    "<metal_tensor>",
+    "matmul2d_descriptor",
+    "tensor_inline",
+    "cooperative_tensor",
+)
+
+
+def classify_metal_shader_standard(code: str, *, portable_apple9_verified: bool = False) -> tuple[str, str, str]:
+    """Classify a Metal shader into `(metal_std, domain, arch_applicability)` using SDK feature markers.
+
+    - Metal 4.1 (`-std=metal4.1 -mmacosx-version-min=27.3`, AIR 2.9): linear cooperative tensors,
+      in-register row/column reductions, native int8->fp16/bf16/f32 & int2/int4/fp4/fp8 NAX tensor formats.
+    - Metal 4.0 (`-std=metal4.0 -mmacosx-version-min=26.2`, AIR 2.8): `MetalPerformancePrimitives`
+      `mpp::tensor_ops::matmul2d`, `tensor_inline`, automatic `cooperative_tensor`.
+    - Metal 3.1 (`-std=metal3.1`): portable `simdgroup_matrix` / standard MSL across M1-M5.
+    """
+    src = code or ""
+    if any(m in src for m in _METAL41_FEATURE_MARKERS):
+        return ("metal4.1", "metal4_1_nax_msl", "apple10_m5_metal4_1_nax")
+    if any(m in src for m in _METAL40_FEATURE_MARKERS):
+        arch = "apple9_10_metal4_0" if portable_apple9_verified else "apple10_m5_metal4_g16"
+        return ("metal4.0", "metal4_mpp_msl", arch)
+    return ("metal3.1", "metal3_msl", "all_apple_silicon")
 
 # Canonical Source Engine Registry (Includes TensorFold, Strata, Sushi, mlx-serve, MLX, llama.cpp, PyTorch, mistral.rs, LayerStream, STQ Trainer)
 SOURCE_ENGINE_SPECS: tuple[dict[str, Any], ...] = (
@@ -363,15 +411,31 @@ class XRayOptimizationRecord:
         if self.arch_applicability not in ALLOWED_ARCH_TAGS:
             raise XRayIRValidationError(f"Invalid arch_applicability '{self.arch_applicability}' in {self.record_id}")
 
-        # 1. Architecture / Header Consistency Check (Adversarial Guard against teaching Metal-4 MPP on Metal-3!)
-        uses_mpp = "MetalPerformancePrimitives" in self.champion_code or "mpp::tensor_ops" in self.champion_code
-        if uses_mpp and self.arch_applicability != "apple10_m5_metal4_g16":
+        # 1. Architecture / Header Consistency Check (Adversarial Guard against teaching Metal-4/4.1 MPP on Metal-3 or Metal-4.1 on macOS 26!)
+        detected_std, _, _ = classify_metal_shader_standard(self.champion_code)
+        metal40_archs = {"apple9_10_metal4_0", "apple10_m5_metal4_g16", "apple10_m5_metal4_1_nax"}
+        if detected_std == "metal4.1":
+            if self.domain != "metal4_1_nax_msl" or self.arch_applicability != "apple10_m5_metal4_1_nax":
+                raise XRayIRValidationError(
+                    f"{self.record_id}: Champion uses Metal 4.1 (macOS 27.3+ NAX linear cooperative tensor / low-bit MPP) "
+                    f"features, requiring domain='metal4_1_nax_msl' and arch_applicability='apple10_m5_metal4_1_nax' "
+                    f"(got domain='{self.domain}', arch='{self.arch_applicability}')!"
+                )
+        elif detected_std == "metal4.0":
+            if self.domain not in ("metal4_mpp_msl", "metal4_1_nax_msl") or self.arch_applicability not in metal40_archs:
+                raise XRayIRValidationError(
+                    f"{self.record_id}: Champion uses Metal 4 MetalPerformancePrimitives/mpp::tensor_ops "
+                    f"but domain='{self.domain}', arch_applicability='{self.arch_applicability}' "
+                    f"(expected apple10_m5_metal4_g16 or apple9_10_metal4_0)!"
+                )
+        if self.domain == "metal4_1_nax_msl" and self.arch_applicability != "apple10_m5_metal4_1_nax":
             raise XRayIRValidationError(
-                f"{self.record_id}: Champion uses Metal 4 MetalPerformancePrimitives/mpp::tensor_ops "
-                f"but arch_applicability is '{self.arch_applicability}' (must be 'apple10_m5_metal4_g16')!"
+                f"{self.record_id}: metal4_1_nax_msl requires arch_applicability='apple10_m5_metal4_1_nax'"
             )
-        if self.domain == "metal4_mpp_msl" and self.arch_applicability != "apple10_m5_metal4_g16":
-            raise XRayIRValidationError(f"{self.record_id}: metal4_mpp_msl requires arch_applicability='apple10_m5_metal4_g16'")
+        if self.domain == "metal4_mpp_msl" and self.arch_applicability not in ("apple10_m5_metal4_g16", "apple9_10_metal4_0"):
+            raise XRayIRValidationError(
+                f"{self.record_id}: metal4_mpp_msl requires arch_applicability in ('apple10_m5_metal4_g16', 'apple9_10_metal4_0')"
+            )
 
         # 2. Sealed Holdout Firewall (ID + Symbol + Mandatory Non-Empty 8-gram Code Containment)
         if protected_8grams is not None and len(protected_8grams) == 0:
@@ -410,7 +474,14 @@ class XRayOptimizationRecord:
 
     def render_concise_think_and_answer(self) -> tuple[str, str]:
         """Render a concise, model-agnostic reasoning trace (<750 tokens, zero rambling) + verified code output."""
-        arch_line = f"Target Architecture: `{self.arch_applicability}` (`{self.domain}`)."
+        std_note = ""
+        if self.domain == "metal4_1_nax_msl":
+            std_note = " [Compiler: `-std=metal4.1 -mmacosx-version-min=27.3`, Apple10 M5 NAX]"
+        elif self.domain == "metal4_mpp_msl":
+            std_note = " [Compiler: `-std=metal4.0 -mmacosx-version-min=26.2`, Metal 4 MPP]"
+        elif self.domain == "metal3_msl":
+            std_note = " [Compiler: `-std=metal3.1`, Portable Metal 3]"
+        arch_line = f"Target Architecture: `{self.arch_applicability}` (`{self.domain}`){std_note}."
         cnt_str = ", ".join(f"{k}={v}" for k, v in sorted(self.baseline_forensics.counters.items()))
         diag_line = f"Baseline Bottleneck ({self.baseline_forensics.measured_by}): `{self.baseline_forensics.bottleneck_class}`" + (
             f" ({cnt_str})." if cnt_str else "."
@@ -522,14 +593,13 @@ def convert_kbench_manifest_entry_to_ir(
 
     tid = str(manifest_row["task"])
     teacher_id = str(manifest_row.get("teacher") or tid)
-    uses_mpp = (
-        "MetalPerformancePrimitives" in champ_code
-        or "mpp::tensor_ops" in champ_code
-        or manifest_row.get("target") == "metal4"
-        or tid.endswith("_mtl4")
-    )
-    domain = "metal4_mpp_msl" if uses_mpp else "metal3_msl"
-    arch = "apple10_m5_metal4_g16" if uses_mpp else "all_apple_silicon"
+    det_std, det_domain, det_arch = classify_metal_shader_standard(champ_code)
+    if det_std == "metal4.1":
+        domain, arch = det_domain, det_arch
+    elif det_std == "metal4.0" or manifest_row.get("target") == "metal4" or tid.endswith("_mtl4"):
+        domain, arch = "metal4_mpp_msl", "apple10_m5_metal4_g16"
+    else:
+        domain, arch = "metal3_msl", "all_apple_silicon"
 
     ver = manifest_row.get("verified") if isinstance(manifest_row.get("verified"), dict) else {}
     sp = float(ver.get("speedup") if ver.get("speedup") is not None else (manifest_row.get("speedup") or 0.0))
