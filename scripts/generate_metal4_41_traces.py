@@ -159,9 +159,6 @@ sys.path.insert(0, str(KB_DIR))
 kb = importlib.import_module("kbench")
 for f in sorted(KB_DIR.glob("tasks_*.py")):
     importlib.import_module(f.stem)
-for sub_f in sorted((KB_DIR / "tasks_up").glob("*.py")) if (KB_DIR / "tasks_up").is_dir() else []:
-    if sub_f.stem != "__init__":
-        importlib.import_module(f"tasks_up.{sub_f.stem}")
 
 M41_MARKERS = (
     "matmul2d_cooperative_tensor_layout::linear",
@@ -302,10 +299,6 @@ def discover_decontaminated_m4_and_m41_work_queue(
     kb = importlib.import_module("kbench")
     for f in sorted(kbench_dir.glob("tasks_*.py")):
         importlib.import_module(f.stem)
-    if (kbench_dir / "tasks_up").is_dir():
-        for sub_f in sorted((kbench_dir / "tasks_up").glob("*.py")):
-            if sub_f.stem != "__init__":
-                importlib.import_module(f"tasks_up.{sub_f.stem}")
 
     tasks_map = dict(getattr(kb, "TASKS", {}))
     build_prompt = getattr(kb, "build_prompt")
@@ -362,8 +355,8 @@ def discover_decontaminated_m4_and_m41_work_queue(
             "baseline_code": base_src,
         })
 
-    # Also add explicit Metal 4.1 dual-target jobs on the top 10 native `*_mtl4` / `matmul_prefill` tasks so models learn BOTH 4.0 and 4.1 on identical tasks!
-    for t_obj in native_m4_tasks[:10]:
+    # Also add explicit Metal 4.1 dual-target jobs on up to 10 native `*_mtl4` / `matmul_prefill` tasks so models learn BOTH 4.0 and 4.1 on identical tasks!
+    for t_obj in native_m4_tasks[: min(10, max_tasks)]:
         tid = str(t_obj.name)
         wid_41 = f"{tid}__metal4_1"
         if not any(w["work_id"] == wid_41 for w in work_items):
