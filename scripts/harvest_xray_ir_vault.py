@@ -44,6 +44,10 @@ def load_kbench_registry_and_holdouts(kbench_dir: Path) -> tuple[dict[str, Any],
         kb_mod = importlib.import_module("kbench")
         for mod_file in sorted(kbench_dir.glob("tasks_*.py")):
             importlib.import_module(mod_file.stem)
+        if (kbench_dir / "tasks_up").is_dir():
+            for sub_file in sorted((kbench_dir / "tasks_up").glob("*.py")):
+                if sub_file.stem != "__init__":
+                    importlib.import_module(f"tasks_up.{sub_file.stem}")
         tasks_map = dict(getattr(kb_mod, "TASKS", {}))
         extra_eval_ids: set[str] = set()
         eval_grams: set[tuple[str, ...]] = set()
