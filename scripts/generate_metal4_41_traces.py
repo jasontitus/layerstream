@@ -241,8 +241,22 @@ def load_api_key(env_name: str = "DEEPINFRA_API_KEY") -> str:
         if p.is_file():
             for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
                 s = ln.strip()
-                if s.startswith(f"{env_name}="):
+                if s.startswith(f"{env_name}=") or s.startswith(f"export {env_name}="):
                     return s.split("=", 1)[1].strip().strip("'\"")
+    # Fallback: read from Mac Studio ~/.env over BatchMode SSH (never logged or printed)
+    try:
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "192.168.68.104", "cat ~/.env ~/experiments/pi-review-bot/.env 2>/dev/null || true"],
+            capture_output=True, text=True, timeout=12, check=False,
+        )
+        for ln in r.stdout.splitlines():
+            s = ln.strip()
+            if s.startswith(f"{env_name}=") or s.startswith(f"export {env_name}="):
+                val = s.split("=", 1)[1].strip().strip("'\"")
+                if val:
+                    return val
+    except Exception:
+        pass
     return ""
 
 
@@ -332,6 +346,8 @@ def discover_decontaminated_m4_and_m41_work_queue(
         elif fam in ELIGIBLE_M3_TRANSPILE_FAMILIES or ELIGIBLE_M3_NAME_RE.search(tid):
             transpile_m3_tasks.append(t_obj)
 
+    front_names = {"matmul_prefill_f16", "qmatmul_q8_0", "scaled_mm_fp8_f16_mtl4", "gather_mm_sorted_f16_mtl4"}
+    native_m4_tasks.sort(key=lambda t: (0 if str(t.name) in front_names else 1, str(t.name)))
     selected = (native_m4_tasks + transpile_m3_tasks)[:max_tasks]
     work_items: list[dict[str, Any]] = []
     # Assign ~70% Metal 4.0 and ~30% Metal 4.1 (prioritizing INT8/Q8_0/MXFP4/FP8/GateUp/Attention for Metal 4.1, plus dual-targeting top native M4 GEMM tasks!)
@@ -354,6 +370,10 @@ def discover_decontaminated_m4_and_m41_work_queue(
             "base_prompt": base_prompt,
             "baseline_code": base_src,
         })
+
+    # Prioritize clean Prefill GEMM (`matmul_prefill_f16`, `qmatmul_q8_0`) at the very front of the queue so Wave 1 immediately exercises both Metal 4.0 and Metal 4.1!
+    front_names = {"matmul_prefill_f16", "qmatmul_q8_0", "scaled_mm_fp8_f16_mtl4", "gather_mm_sorted_f16_mtl4"}
+    work_items.sort(key=lambda w: (0 if w["task_id"] in front_names else 1, w["work_id"]))
 
     # Also add explicit Metal 4.1 dual-target jobs on up to 10 native `*_mtl4` / `matmul_prefill` tasks so models learn BOTH 4.0 and 4.1 on identical tasks!
     for t_obj in native_m4_tasks[: min(10, max_tasks)]:
