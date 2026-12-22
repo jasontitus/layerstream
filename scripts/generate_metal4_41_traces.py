@@ -40,6 +40,7 @@ import tempfile
 import time
 from typing import Any
 import urllib.error
+import urllib.parse
 import urllib.request
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -145,6 +146,7 @@ Reads a JSONL of `{req_id, task_id, target_std, response_text}` and writes `{req
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import glob
 import importlib
 import json
@@ -221,30 +223,39 @@ def _precompile_one(it: dict) -> None:
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pre_pool:
     list(pre_pool.map(_precompile_one, raw_items))
 
+# Acquire M5 Max `/tmp/sushi-gpu.lock.d` ONCE for the entire batched measurement burst (replacing inner kb.gpu_lock
+# with nullcontext so time_task_v2 does not self-deadlock), allowing M5 Max's local Sushi LLM generator to run
+# uninterrupted between batched measurement bursts!
+_orig_gpu_lock = kb.gpu_lock
 results = []
-for item in raw_items:
-    req_id = item["req_id"]
-    tid = item["task_id"]
-    resp_txt = item["response_text"]
-    t_obj = tasks_map.get(tid)
-    if t_obj is None:
-        results.append({"req_id": req_id, "task_id": tid, "status": "missing_task", "speedup": 0.0, "error": f"Unknown task {tid}"})
-        continue
+with _orig_gpu_lock(f"kbench-batch-{os.getpid()}"):
+    kb.gpu_lock = lambda *_a, **_kw: contextlib.nullcontext()
     try:
-        ev = kb.score_v2(t_obj, resp_txt, do_time=True)
-    except Exception as exc:
-        ev = {"status": "harness_error", "speedup": 0.0, "error": f"{type(exc).__name__}: {exc}"[:1500]}
-    wls = ev.get("workloads") or []
-    ev["workload_speedups"] = [float(w["speedup"]) for w in wls if isinstance(w, dict) and "speedup" in w] or [float(ev.get("speedup") or 0.0)]
-    ev["baseline_us"] = (sum(float(w["base_us"]) for w in wls if isinstance(w, dict) and "base_us" in w) / len(wls)) if wls else 0.0
-    ev["candidate_us"] = (sum(float(w["cand_us"]) for w in wls if isinstance(w, dict) and "cand_us" in w) / len(wls)) if wls else 0.0
-    det_std = _patched_metal_std(resp_txt)
-    ev["req_id"] = req_id
-    ev["task_id"] = tid
-    ev["detected_metal_std"] = det_std
-    ev["uses_mpp"] = any(k in resp_txt for k in ("MetalPerformancePrimitives", "mpp::tensor_ops", "matmul2d"))
-    ev["uses_m41_feature"] = any(k in resp_txt for k in M41_MARKERS)
-    results.append(ev)
+        for item in raw_items:
+            req_id = item["req_id"]
+            tid = item["task_id"]
+            resp_txt = item["response_text"]
+            t_obj = tasks_map.get(tid)
+            if t_obj is None:
+                results.append({"req_id": req_id, "task_id": tid, "status": "missing_task", "speedup": 0.0, "error": f"Unknown task {tid}"})
+                continue
+            try:
+                ev = kb.score_v2(t_obj, resp_txt, do_time=True)
+            except Exception as exc:
+                ev = {"status": "harness_error", "speedup": 0.0, "error": f"{type(exc).__name__}: {exc}"[:1500]}
+            wls = ev.get("workloads") or []
+            ev["workload_speedups"] = [float(w["speedup"]) for w in wls if isinstance(w, dict) and "speedup" in w] or [float(ev.get("speedup") or 0.0)]
+            ev["baseline_us"] = (sum(float(w["base_us"]) for w in wls if isinstance(w, dict) and "base_us" in w) / len(wls)) if wls else 0.0
+            ev["candidate_us"] = (sum(float(w["cand_us"]) for w in wls if isinstance(w, dict) and "cand_us" in w) / len(wls)) if wls else 0.0
+            det_std = _patched_metal_std(resp_txt)
+            ev["req_id"] = req_id
+            ev["task_id"] = tid
+            ev["detected_metal_std"] = det_std
+            ev["uses_mpp"] = any(k in resp_txt for k in ("MetalPerformancePrimitives", "mpp::tensor_ops", "matmul2d"))
+            ev["uses_m41_feature"] = any(k in resp_txt for k in M41_MARKERS)
+            results.append(ev)
+    finally:
+        kb.gpu_lock = _orig_gpu_lock
 
 OUT_JSONL.parent.mkdir(parents=True, exist_ok=True)
 with OUT_JSONL.open("w", encoding="utf-8") as wf:
@@ -277,6 +288,15 @@ def load_api_key(env_name: str = "DEEPINFRA_API_KEY") -> str:
     return ""
 
 
+def _is_local_or_private_lan_url(api_base: str) -> bool:
+    host = (urllib.parse.urlparse(api_base).hostname or "").lower()
+    if host in {"127.0.0.1", "localhost", "::1"} or host.endswith(".local"):
+        return True
+    if re.match(r"^(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+)$", host):
+        return True
+    return False
+
+
 def call_chat_completion(
     *,
     api_base: str,
@@ -284,11 +304,16 @@ def call_chat_completion(
     model: str,
     messages: list[dict[str, str]],
     temperature: float,
-    reasoning_effort: str | None = "medium",
-    max_tokens: int = 18432,
-    timeout_s: int = 150,
+    reasoning_effort: str | None = None,
+    max_tokens: int = 8192,
+    timeout_s: int = 480,
+    gpu_lock_gen_host: str = "",
 ) -> tuple[str, str]:
-    """Return `(reasoning_content, content)` from an OpenAI-compatible `/v1/chat/completions` endpoint."""
+    """Return `(reasoning_content, content)` from an OpenAI-compatible `/v1/chat/completions` endpoint.
+    When `gpu_lock_gen_host` is set (e.g. M5 Max running both local `Sushi` generation and `kbench` ABBA verification),
+    executes the HTTP request on `gpu_lock_gen_host` inside `with_gpu_lock.sh` (`/tmp/sushi-gpu.lock.d`) so local GPU
+    generation and `kbench` ABBA GPU timing never contend!
+    """
     url = api_base.rstrip("/") + "/chat/completions"
     payload: dict[str, Any] = {
         "model": model,
@@ -298,6 +323,39 @@ def call_chat_completion(
     }
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
+
+    if gpu_lock_gen_host:
+        local_port = urllib.parse.urlparse(api_base).port or 50543
+        local_url = f"http://127.0.0.1:{local_port}/v1/chat/completions"
+        rem_py = (
+            "import json, sys, urllib.request\n"
+            "req_data = sys.stdin.buffer.read()\n"
+            f"req = urllib.request.Request({local_url!r}, data=req_data, headers={{'Content-Type': 'application/json'}}, method='POST')\n"
+            f"with urllib.request.urlopen(req, timeout={int(timeout_s)}) as r:\n"
+            "    sys.stdout.buffer.write(r.read())\n"
+        )
+        rem_sh = (
+            "LOCK_SH=~/experiments/mlx-stq-trainer/tools/with_gpu_lock.sh; "
+            f"if [ -x \"$LOCK_SH\" ]; then \"$LOCK_SH\" m5-local-gen -- python3 -c {subprocess.list2cmdline([rem_py])}; "
+            f"else python3 -c {subprocess.list2cmdline([rem_py])}; fi"
+        )
+        r = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", gpu_lock_gen_host, rem_sh],
+            input=json.dumps(payload).encode("utf-8"),
+            capture_output=True,
+            timeout=timeout_s + 180,
+            check=True,
+        )
+        body = json.loads(r.stdout.decode("utf-8"))
+        msg = body["choices"][0]["message"]
+        content = str(msg.get("content") or "")
+        reasoning = str(msg.get("reasoning_content") or "")
+        if not reasoning and "<think>" in content and "</think>" in content:
+            m = re.search(r"<think>\s*(.*?)\s*</think>\s*(.*)", content, flags=re.DOTALL)
+            if m:
+                reasoning = m.group(1).strip()
+                content = m.group(2).strip()
+        return reasoning, content
     headers = {"Content-Type": "application/json", "User-Agent": "layerstream-metal41-factory/1.0"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -636,22 +694,31 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kbench-dir", type=Path, default=Path.home() / "kforge-scorer/releases/d2a5b05160ba421a/kbench")
     ap.add_argument("--m5-host", default=os.environ.get("XRAY_M5_HOST", ""))
-    ap.add_argument("--api-base", default="https://api.deepinfra.com/v1/openai")
-    ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
-    ap.add_argument("--k-rollouts", type=int, default=12, help="Parallel rollouts per task (default k=12 temperature + reasoning_effort ladder)")
-    ap.add_argument("--max-tasks", type=int, default=80)
-    ap.add_argument("--wave-size", type=int, default=2, help="Tasks per concurrent generation + M5 Max locked scoring wave")
+    ap.add_argument("--api-base", default="http://127.0.0.1:18422/v1", help="Local Sushi / mlx-serve OpenAI-compatible endpoint (defaults to 100% local)")
+    ap.add_argument("--allow-paid-cloud", action="store_true", help="Required safety flag before calling any non-local/paid endpoint (never set without explicit user approval)")
+    ap.add_argument("--model", default="sushi_folded_pack")
+    ap.add_argument("--k-rollouts", type=int, default=12, help="Rollouts per task (default k=12 with hot KV-prefix-cache reuse)")
+    ap.add_argument("--max-tasks", type=int, default=95)
+    ap.add_argument("--wave-size", type=int, default=3, help="Tasks batched per M5 Max measurement burst (3 tasks x k=12 = 36 rollouts per measurement burst)")
     ap.add_argument("--min-speedup", type=float, default=1.20)
-    ap.add_argument("--max-gen-workers", type=int, default=32, help="Max concurrent generation HTTP requests (set 1 for local single-stream Sushi KV-prefix reuse)")
-    ap.add_argument("--request-timeout", type=int, default=150, help="Per-rollout HTTP timeout in seconds")
-    ap.add_argument("--max-tokens", type=int, default=18432, help="Max completion tokens per rollout")
-    ap.add_argument("--reverse-queue", action="store_true", help="Work back-to-front so a local Sushi worker and cloud worker meet in the middle without overlap")
+    ap.add_argument("--max-gen-workers", type=int, default=1, help="Max concurrent generation HTTP requests (1 for local single-stream Sushi KV-prefix reuse)")
+    ap.add_argument("--request-timeout", type=int, default=600, help="Per-rollout HTTP timeout in seconds")
+    ap.add_argument("--max-tokens", type=int, default=8192, help="Max completion tokens per rollout")
+    ap.add_argument("--reverse-queue", action="store_true", help="Work back-to-front (N-1 -> 0)")
+    ap.add_argument("--middle-out", action="store_true", help="Work middle-out (N//2 alternating outward) so a 3rd local machine never collides with front or back workers")
+    ap.add_argument("--gpu-lock-gen-host", default="", help="Acquire `/tmp/sushi-gpu.lock.d` on this SSH host during each local rollout so generation yields cleanly to kbench ABBA GPU timing")
     ap.add_argument("--shared-done-file", type=Path, default=None, help="Optional shared completed_work_ids.jsonl coordinated across multiple workers")
     ap.add_argument("--generator-tag", default="", help="Optional provenance label recorded in generator_model")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--hf-stage-dir", type=Path, default=None, help="Optional staged HF dataset dir for periodic live uploads")
     ap.add_argument("--sync-every-waves", type=int, default=2)
     args = ap.parse_args()
+
+    if not _is_local_or_private_lan_url(args.api_base) and not args.allow_paid_cloud:
+        raise SystemExit(
+            f"BLOCKED PAID/EXTERNAL API `{args.api_base}`: generate_metal4_41_traces.py runs 100% locally by default. "
+            "Never call paid endpoints without explicit user approval + `--allow-paid-cloud`."
+        )
 
     out_dir = args.out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -678,6 +745,14 @@ def main() -> int:
     )
     if args.reverse_queue:
         work_queue = list(reversed(work_queue))
+    elif args.middle_out and work_queue:
+        mid = len(work_queue) // 2
+        reordered = []
+        for off in range(len(work_queue)):
+            for idx_cand in ([mid] if off == 0 else [mid + off, mid - off]):
+                if 0 <= idx_cand < len(work_queue):
+                    reordered.append(work_queue[idx_cand])
+        work_queue = reordered
 
     shared_done_p = args.shared_done_file.expanduser().resolve() if args.shared_done_file else None
 
@@ -777,6 +852,7 @@ def main() -> int:
                 reasoning_effort=r_eff,
                 max_tokens=args.max_tokens,
                 timeout_s=args.request_timeout,
+                gpu_lock_gen_host=args.gpu_lock_gen_host,
             )
             return rc0, ans0, False
 
@@ -882,6 +958,7 @@ def main() -> int:
                         reasoning_effort=r_eff2,
                         max_tokens=args.max_tokens,
                         timeout_s=args.request_timeout,
+                        gpu_lock_gen_host=args.gpu_lock_gen_host,
                     ): (item, draft_r, draft_sc, fb_txt, r_idx)
                     for (item, draft_r, draft_sc, fb_txt, r_idx, r_eff2, r_temp) in repair_jobs
                 }

@@ -1,5 +1,10 @@
 # Agent Engineering & Optimization Guardrails (`layerstream`)
 
+## Hard Zero-Spend Rule (NEVER Spend `$0.01+` Without Asking First)
+
+- **Hard Ban on Unapproved Paid Cloud / API Spend (`$0.00` Default):** NEVER spend a single cent (`$0.01+`) on **any** paid API, serverless LLM endpoint (`DeepInfra`, `OpenAI`, `Anthropic`, `Together`, `Fireworks`, etc.), cloud VM (`GCP`, `AWS`), or GPU pod (`RunPod`) without **asking the user first**, quoting the projected dollar cost, and receiving explicit user approval.
+- **Local-First Mandate:** Whenever local Apple Silicon machines (`128 GB M5 Max`, `128 GB Mac Studio M1 Ultra`, `64 GB M2 Max`, `M4` / `M1` minis) can run the workload — and especially when the user asks to use an idle local machine — run **100% locally (`$0.00`)** using our local `Sushi` / `mlx-serve` engines and fine-tuned adapters. All trace-generation and evaluation scripts must default to local endpoints (`127.0.0.1` / LAN) and fail closed on external paid URLs unless `--allow-paid-cloud` is explicitly passed after user approval.
+
 ## Mandatory Pre-Optimization Gate (Never Waste Rounds on Ineffective Optimizations)
 
 Before writing or benchmarking **any** GPU (Metal/CUDA), CPU (AMX/NEON/SIMD), or I/O/runtime optimization, verify **all four gates up front**. Reject any candidate that fails a gate before writing implementation code:
