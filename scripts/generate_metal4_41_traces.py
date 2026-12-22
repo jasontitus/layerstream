@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import hashlib
 import importlib
 import json
@@ -544,6 +545,23 @@ def sync_to_hf_dataset(hf_stage_dir: Path, new_sft_rows: list[dict], new_vault_r
     if not token or not (hf_stage_dir / "data").is_dir():
         return
 
+    lock_f = (hf_stage_dir / ".hf_sync.lock").open("w", encoding="utf-8")
+    fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+    try:
+        _sync_to_hf_dataset_locked(hf_stage_dir, token, new_sft_rows, new_vault_rows, new_dpo_rows)
+    finally:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+        lock_f.close()
+
+
+def _sync_to_hf_dataset_locked(
+    hf_stage_dir: Path,
+    token: str,
+    new_sft_rows: list[dict],
+    new_vault_rows: list[dict],
+    new_dpo_rows: list[dict],
+) -> None:
+
     data_dir = hf_stage_dir / "data"
     m4_file = data_dir / "metal4_0_and_4_1_nax.jsonl"
     vault_file = data_dir / "xray_ir_v1_vault.jsonl"
@@ -624,6 +642,12 @@ def main() -> int:
     ap.add_argument("--max-tasks", type=int, default=80)
     ap.add_argument("--wave-size", type=int, default=2, help="Tasks per concurrent generation + M5 Max locked scoring wave")
     ap.add_argument("--min-speedup", type=float, default=1.20)
+    ap.add_argument("--max-gen-workers", type=int, default=32, help="Max concurrent generation HTTP requests (set 1 for local single-stream Sushi KV-prefix reuse)")
+    ap.add_argument("--request-timeout", type=int, default=150, help="Per-rollout HTTP timeout in seconds")
+    ap.add_argument("--max-tokens", type=int, default=18432, help="Max completion tokens per rollout")
+    ap.add_argument("--reverse-queue", action="store_true", help="Work back-to-front so a local Sushi worker and cloud worker meet in the middle without overlap")
+    ap.add_argument("--shared-done-file", type=Path, default=None, help="Optional shared completed_work_ids.jsonl coordinated across multiple workers")
+    ap.add_argument("--generator-tag", default="", help="Optional provenance label recorded in generator_model")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--hf-stage-dir", type=Path, default=None, help="Optional staged HF dataset dir for periodic live uploads")
     ap.add_argument("--sync-every-waves", type=int, default=2)
@@ -652,14 +676,28 @@ def main() -> int:
         args.kbench_dir.expanduser(),
         max_tasks=args.max_tasks,
     )
-    completed_ids: set[str] = set()
-    if done_p.is_file():
-        for ln in done_p.read_text(encoding="utf-8").splitlines():
-            if ln.strip():
-                completed_ids.add(json.loads(ln)["work_id"])
+    if args.reverse_queue:
+        work_queue = list(reversed(work_queue))
 
+    shared_done_p = args.shared_done_file.expanduser().resolve() if args.shared_done_file else None
+
+    def _read_all_completed() -> set[str]:
+        done_ids: set[str] = set()
+        for dp in (done_p, shared_done_p):
+            if dp is not None and dp.is_file():
+                for ln in dp.read_text(encoding="utf-8").splitlines():
+                    if ln.strip():
+                        try:
+                            done_ids.add(json.loads(ln)["work_id"])
+                        except Exception:
+                            pass
+        return done_ids
+
+    completed_ids = _read_all_completed()
     pending = [w for w in work_queue if w["work_id"] not in completed_ids]
     remote_root = ensure_m5_remote_scorer(args.m5_host)
+    send_effort = "deepinfra" in args.api_base
+    gen_model_label = args.generator_tag.strip() or args.model
 
     print(
         f"[metal4/4.1-factory] Queue={len(work_queue)} total ({len(pending)} pending; "
@@ -701,21 +739,32 @@ def main() -> int:
     unsynced_vault: list[dict] = []
     unsynced_dpo: list[dict] = []
 
-    for wave_idx, start_i in enumerate(range(0, len(pending), args.wave_size), 1):
-        wave = pending[start_i : start_i + args.wave_size]
+    wave_idx = 0
+    cursor = 0
+    while cursor < len(pending):
+        live_done = _read_all_completed()
+        wave: list[dict[str, Any]] = []
+        while cursor < len(pending) and len(wave) < args.wave_size:
+            cand_w = pending[cursor]
+            cursor += 1
+            if cand_w["work_id"] not in live_done:
+                wave.append(cand_w)
+        if not wave:
+            break
+        wave_idx += 1
         t_wave0 = time.time()
 
         # 1. Parallel Turn-1 SDK-grounded rollouts (wave_size * k_rollouts concurrent requests)
-        gen_jobs: list[tuple[dict[str, Any], int, str, float, str, str]] = []
+        gen_jobs: list[tuple[dict[str, Any], int, str | None, float, str, str]] = []
         for item in wave:
             distilled_p, grounded_p = build_distilled_and_grounded_prompts(item)
             for s_idx, (r_eff, temp) in enumerate(rollout_schedule):
-                gen_jobs.append((item, s_idx, r_eff, temp, distilled_p, grounded_p))
+                gen_jobs.append((item, s_idx, (r_eff if send_effort else None), temp, distilled_p, grounded_p))
 
         rollouts_by_wid: dict[str, list[dict[str, Any]]] = {w["work_id"]: [] for w in wave}
         score_batch: list[dict[str, Any]] = []
 
-        def _gen_or_cached(req_id: str, messages: list[dict[str, str]], r_eff: str, temp: float) -> tuple[str, str, bool]:
+        def _gen_or_cached(req_id: str, messages: list[dict[str, str]], r_eff: str | None, temp: float) -> tuple[str, str, bool]:
             if req_id in rollout_cache and rollout_cache[req_id][1].strip():
                 rc0, ans0 = rollout_cache[req_id]
                 return rc0, ans0, True
@@ -726,10 +775,12 @@ def main() -> int:
                 messages=messages,
                 temperature=temp,
                 reasoning_effort=r_eff,
+                max_tokens=args.max_tokens,
+                timeout_s=args.request_timeout,
             )
             return rc0, ans0, False
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(gen_jobs))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.max_gen_workers, len(gen_jobs)))) as pool:
             futs = {
                 pool.submit(
                     _gen_or_cached,
@@ -807,13 +858,14 @@ def main() -> int:
                     "Fix the root cause while preserving exact `1x1` and prime/odd ragged tail correctness, "
                     "and output one complete ```metal``` block and one ```json``` dispatch block."
                 )
-                for r_idx, (r_eff2, r_temp) in enumerate((("low", 0.2), ("medium", 0.35), ("medium", 0.55))):
+                repair_schedule = (("low", 0.2), ("medium", 0.35), ("medium", 0.55)) if send_effort else ((None, 0.2), (None, 0.45))
+                for r_idx, (r_eff2, r_temp) in enumerate(repair_schedule):
                     repair_jobs.append((item, draft_r, draft_sc, fb_txt, r_idx, r_eff2, r_temp))
 
         if repair_jobs:
             t2_score_batch = []
             t2_meta: dict[str, tuple[dict, dict, dict, str, str, str, tuple[str, dict] | None]] = {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(repair_jobs))) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(args.max_gen_workers, 16, len(repair_jobs)))) as pool:
                 futs2 = {
                     pool.submit(
                         call_chat_completion,
@@ -828,6 +880,8 @@ def main() -> int:
                         ],
                         temperature=r_temp,
                         reasoning_effort=r_eff2,
+                        max_tokens=args.max_tokens,
+                        timeout_s=args.request_timeout,
                     ): (item, draft_r, draft_sc, fb_txt, r_idx)
                     for (item, draft_r, draft_sc, fb_txt, r_idx, r_eff2, r_temp) in repair_jobs
                 }
@@ -879,8 +933,17 @@ def main() -> int:
                 else:
                     rejected_cands.append((sp_med, code_str, disp_dict, r, sc))
 
+            done_line = json.dumps({"work_id": wid, "task_id": item["task_id"], "target_std": item["target_std"], "verified_count": len(valid_cands), "generator": gen_model_label}) + "\n"
             with done_p.open("a", encoding="utf-8") as df:
-                df.write(json.dumps({"work_id": wid, "task_id": item["task_id"], "target_std": item["target_std"], "verified_count": len(valid_cands)}) + "\n")
+                df.write(done_line)
+            if shared_done_p is not None and shared_done_p != done_p:
+                with shared_done_p.open("a", encoding="utf-8") as sdf:
+                    fcntl.flock(sdf.fileno(), fcntl.LOCK_EX)
+                    try:
+                        sdf.write(done_line)
+                        sdf.flush()
+                    finally:
+                        fcntl.flock(sdf.fileno(), fcntl.LOCK_UN)
 
             if not valid_cands:
                 statuses = [f"{r.get('turn')}t:{(r.get('score') or {}).get('status','unparsed')}:{float((r.get('score') or {}).get('speedup') or 0.0):.2f}x" for r in rollouts_by_wid[wid]]
@@ -966,7 +1029,7 @@ def main() -> int:
                     zero_ulp_or_tol_ok=True,
                 ),
                 trajectory=traj,
-                generator_model=args.model,
+                generator_model=gen_model_label,
                 rollout_k=args.k_rollouts,
             )
 
@@ -995,7 +1058,7 @@ def main() -> int:
                 "license_spdx": str(d["license_spdx"]),
                 "commit_sha": "",
                 "parent_sha": "",
-                "generator_model": str(args.model),
+                "generator_model": str(gen_model_label),
                 "speedup_median_x": float(best_sp),
                 "min_shape_speedup_x": float(best_min_sp),
                 "host_chip": "Apple M5 Max (Apple10 NAX, macOS 27.3)",
@@ -1075,8 +1138,10 @@ def main() -> int:
 
         st_doc = {
             "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "generator_model": gen_model_label,
+            "reverse_queue": bool(args.reverse_queue),
             "wave": wave_idx,
-            "processed_tasks": min(len(pending), start_i + len(wave)),
+            "processed_tasks": min(len(pending), cursor),
             "total_pending_at_start": len(pending),
             "wave_champions": wave_wins,
             "total_verified_champions": total_champions,
