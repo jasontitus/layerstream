@@ -133,8 +133,8 @@ You MUST target **Metal 4.1** on Apple M5 Max and use at least ONE of these genu
    }
    ```
    - Or use `layout::linear` on a single-pass / epilogue destination `auto yT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), float, int, layout::linear>();` where `&yT[r * BN]` gives each lane its contiguous row of `BN` outputs (`uint local_r = uint(yT.get_multidimensional_index(r * BN)[1]);`) for zero-SRAM row softmax, RMSNorm, or vectorized `half4`/`float4` stores!
-2. **Native `int8_t x int8_t -> float / half / bfloat` Cooperative NAX `matmul2d` (`macOS 27.3+`)**:
-   - In Metal 4.1 (`27.3`), `matmul2d` natively multiplies `tensor<..., int8_t, ...>` by `tensor<..., int8_t, ...>` directly into a **`float` (or `half` / `bfloat`) destination cooperative tensor** (`get_destination_cooperative_tensor<..., float>()`) on M5 NAX without converting `int8_t` weights/activations to `half` first!
+2. **Native `int8_t x int8_t -> int32_t` Cooperative NAX `matmul2d` (`macOS 27.3+`)**:
+   - In Metal 4.1 (`27.3`), `matmul2d` natively multiplies `tensor<..., int8_t, ...>` by `tensor<..., int8_t, ...>` on M5 NAX! Note: unscaled integer `matmul2d` requires an **`int32_t` destination cooperative tensor** (`auto cT = op.get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();`, zero-initialized to `0`), which you then scale in register (`float(cT[i]) * scale_a * scale_b`) during the epilogue!
 """
 
 M5_REMOTE_SCORER_CODE = r'''#!/usr/bin/env python3
@@ -143,13 +143,23 @@ Reads a JSONL of `{req_id, task_id, target_std, response_text}` and writes `{req
 """
 from __future__ import annotations
 
+import glob
 import importlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import sys
 
 os.environ["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
+_plists = sorted(
+    glob.glob(
+        "/private/var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain-*/Metal.xctoolchain/ToolchainInfo.plist"
+    )
+)
+if _plists:
+    _tc_id = plistlib.loads(Path(_plists[-1]).read_bytes())["Identifier"]
+    os.environ["TOOLCHAINS"] = f"{_tc_id} com.apple.dt.toolchain.XcodeDefault"
 
 KB_DIR = Path(sys.argv[1]).expanduser().resolve()
 IN_JSONL = Path(sys.argv[2]).expanduser().resolve()
@@ -206,7 +216,14 @@ for ln in IN_JSONL.read_text(encoding="utf-8").splitlines():
     if t_obj is None:
         results.append({"req_id": req_id, "task_id": tid, "status": "missing_task", "speedup": 0.0, "error": f"Unknown task {tid}"})
         continue
-    ev = kb.evaluate(t_obj, resp_txt, timed=True)
+    try:
+        ev = kb.score_v2(t_obj, resp_txt, do_time=True)
+    except Exception as exc:
+        ev = {"status": "harness_error", "speedup": 0.0, "error": f"{type(exc).__name__}: {exc}"[:1500]}
+    wls = ev.get("workloads") or []
+    ev["workload_speedups"] = [float(w["speedup"]) for w in wls if isinstance(w, dict) and "speedup" in w] or [float(ev.get("speedup") or 0.0)]
+    ev["baseline_us"] = (sum(float(w["base_us"]) for w in wls if isinstance(w, dict) and "base_us" in w) / len(wls)) if wls else 0.0
+    ev["candidate_us"] = (sum(float(w["cand_us"]) for w in wls if isinstance(w, dict) and "cand_us" in w) / len(wls)) if wls else 0.0
     det_std = _patched_metal_std(resp_txt)
     ev["req_id"] = req_id
     ev["task_id"] = tid
@@ -401,7 +418,7 @@ def build_distilled_and_grounded_prompts(item: dict[str, Any]) -> tuple[str, str
             "Write a high-throughput **Metal 4.1** compute kernel using `<metal_tensor>` and "
             "`<MetalPerformancePrimitives/MetalPerformancePrimitives.h>` (`mpp::tensor_ops::matmul2d`), leveraging "
             "Metal 4.1 NAX capabilities (`matmul2d_cooperative_tensor_layout::linear` whole-row register ownership "
-            "or native `int8_t x int8_t -> float/half/bfloat` cooperative `matmul2d`) while keeping the exact host "
+            "or native `int8_t x int8_t -> int32_t` cooperative `matmul2d`) while keeping the exact host "
             "`[[buffer(i)]]` pointer signature and exact `1x1` / ragged odd-tail correctness.\n"
             "Include `// @metal_std: metal4.1` inside your ```metal``` block, followed by one ```json``` dispatch block."
         )
@@ -476,7 +493,7 @@ def score_batch_on_m5_max(
         rem_cmd = (
             "PY_USE=$(ls -1 ~/experiments/inkling-adaptive-loop/.venv/bin/python ~/experiments/mlx-stq-trainer/.venv/bin/python /opt/homebrew/bin/python3 2>/dev/null | head -n 1); "
             "LOCK_SH=~/experiments/mlx-stq-trainer/tools/with_gpu_lock.sh; "
-            f"if [ -x \"$LOCK_SH\" ]; then \"$LOCK_SH\" m41-factory \"$PY_USE\" {remote_root}/m5_metal41_kbench_scorer.py {remote_root}/kbench {rem_in} {rem_out}; "
+            f"if [ -x \"$LOCK_SH\" ]; then \"$LOCK_SH\" m41-factory -- \"$PY_USE\" {remote_root}/m5_metal41_kbench_scorer.py {remote_root}/kbench {rem_in} {rem_out}; "
             f"else \"$PY_USE\" {remote_root}/m5_metal41_kbench_scorer.py {remote_root}/kbench {rem_in} {rem_out}; fi; "
             f"rm -f {rem_in}"
         )
@@ -506,6 +523,12 @@ def parse_metal_and_dispatch(resp_txt: str) -> tuple[str, dict[str, Any]] | None
         return None
 
 
+def _scrub_public_line(line: str) -> str:
+    line = re.sub(r"/Users/[A-Za-z0-9_.-]+", "/workspace", line)
+    line = re.sub(r"\b(?:192\.168|10\.\d+|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b", "<lan-host>", line)
+    return line
+
+
 def sync_to_hf_dataset(hf_stage_dir: Path, new_sft_rows: list[dict], new_vault_rows: list[dict], new_dpo_rows: list[dict]) -> None:
     """Append newly verified Metal 4.0 / 4.1 traces into the staged HF dataset directory and push to Hugging Face."""
     if not new_sft_rows and not new_vault_rows:
@@ -532,7 +555,7 @@ def sync_to_hf_dataset(hf_stage_dir: Path, new_sft_rows: list[dict], new_vault_r
         for r in new_sft_rows:
             if r["id"] not in existing_ids:
                 existing_ids.add(r["id"])
-                line = json.dumps(r, ensure_ascii=False) + "\n"
+                line = _scrub_public_line(json.dumps(r, ensure_ascii=False)) + "\n"
                 mf.write(line)
                 ef.write(line)
                 added += 1
@@ -546,7 +569,7 @@ def sync_to_hf_dataset(hf_stage_dir: Path, new_sft_rows: list[dict], new_vault_r
         for vr in new_vault_rows:
             if vr["record_id"] not in existing_vids:
                 existing_vids.add(vr["record_id"])
-                vf.write(json.dumps(vr, ensure_ascii=False) + "\n")
+                vf.write(_scrub_public_line(json.dumps(vr, ensure_ascii=False)) + "\n")
 
     if new_dpo_rows:
         existing_dpo = set()
@@ -558,7 +581,7 @@ def sync_to_hf_dataset(hf_stage_dir: Path, new_sft_rows: list[dict], new_vault_r
             for dr in new_dpo_rows:
                 if dr["id"] not in existing_dpo:
                     existing_dpo.add(dr["id"])
-                    df.write(json.dumps(dr, ensure_ascii=False) + "\n")
+                    df.write(_scrub_public_line(json.dumps(dr, ensure_ascii=False)) + "\n")
 
     if added == 0:
         return
@@ -607,6 +630,13 @@ def main() -> int:
     dpo_out_p = out_dir / "metal4_41_dpo_pairs.jsonl"
     done_p = out_dir / "completed_work_ids.jsonl"
     status_p = out_dir / "live_factory_status.json"
+    rollout_cache_p = out_dir / "raw_rollouts_cache.jsonl"
+    rollout_cache: dict[str, tuple[str, str]] = {}
+    if rollout_cache_p.is_file():
+        for ln in rollout_cache_p.read_text(encoding="utf-8").splitlines():
+            if ln.strip():
+                cd = json.loads(ln)
+                rollout_cache[cd["req_id"]] = (cd.get("reasoning", ""), cd.get("answer", ""))
 
     api_key = load_api_key("DEEPINFRA_API_KEY") if "deepinfra" in args.api_base else os.environ.get("OPENAI_API_KEY", "")
     if "deepinfra" in args.api_base and not api_key:
@@ -663,40 +693,56 @@ def main() -> int:
         rollouts_by_wid: dict[str, list[dict[str, Any]]] = {w["work_id"]: [] for w in wave}
         score_batch: list[dict[str, Any]] = []
 
+        def _gen_or_cached(req_id: str, messages: list[dict[str, str]], temp: float) -> tuple[str, str, bool]:
+            if req_id in rollout_cache:
+                rc0, ans0 = rollout_cache[req_id]
+                return rc0, ans0, True
+            rc0, ans0 = call_chat_completion(
+                api_base=args.api_base,
+                api_key=api_key,
+                model=args.model,
+                messages=messages,
+                temperature=temp,
+            )
+            return rc0, ans0, False
+
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(gen_jobs))) as pool:
             futs = {
                 pool.submit(
-                    call_chat_completion,
-                    api_base=args.api_base,
-                    api_key=api_key,
-                    model=args.model,
-                    messages=[{"role": "system", "content": sys_msg}, {"role": "user", "content": grounded_p}],
-                    temperature=temp,
+                    _gen_or_cached,
+                    f"{item['work_id']}__t1_s{s_idx}",
+                    [{"role": "system", "content": sys_msg}, {"role": "user", "content": grounded_p}],
+                    temp,
                 ): (item, s_idx, distilled_p, grounded_p)
                 for (item, s_idx, temp, distilled_p, grounded_p) in gen_jobs
             }
-            for fut in concurrent.futures.as_completed(futs):
-                item, s_idx, distilled_p, grounded_p = futs[fut]
-                wid = item["work_id"]
-                req_id = f"{wid}__t1_s{s_idx}"
-                try:
-                    rc_txt, ans_txt = fut.result()
-                    parsed = parse_metal_and_dispatch(ans_txt)
-                    rec_d = {
-                        "req_id": req_id,
-                        "turn": 1,
-                        "sample_idx": s_idx,
-                        "reasoning": rc_txt,
-                        "answer": ans_txt,
-                        "parsed": parsed,
-                        "distilled_prompt": distilled_p,
-                        "grounded_prompt": grounded_p,
-                    }
-                    rollouts_by_wid[wid].append(rec_d)
-                    if parsed is not None:
-                        score_batch.append({"req_id": req_id, "task_id": item["task_id"], "target_std": item["target_std"], "response_text": ans_txt})
-                except Exception as exc:
-                    rollouts_by_wid[wid].append({"req_id": req_id, "turn": 1, "sample_idx": s_idx, "error": str(exc), "parsed": None})
+            with rollout_cache_p.open("a", encoding="utf-8") as cache_wf:
+                for fut in concurrent.futures.as_completed(futs):
+                    item, s_idx, distilled_p, grounded_p = futs[fut]
+                    wid = item["work_id"]
+                    req_id = f"{wid}__t1_s{s_idx}"
+                    try:
+                        rc_txt, ans_txt, was_cached = fut.result()
+                        if not was_cached:
+                            rollout_cache[req_id] = (rc_txt, ans_txt)
+                            cache_wf.write(json.dumps({"req_id": req_id, "reasoning": rc_txt, "answer": ans_txt}) + "\n")
+                            cache_wf.flush()
+                        parsed = parse_metal_and_dispatch(ans_txt)
+                        rec_d = {
+                            "req_id": req_id,
+                            "turn": 1,
+                            "sample_idx": s_idx,
+                            "reasoning": rc_txt,
+                            "answer": ans_txt,
+                            "parsed": parsed,
+                            "distilled_prompt": distilled_p,
+                            "grounded_prompt": grounded_p,
+                        }
+                        rollouts_by_wid[wid].append(rec_d)
+                        if parsed is not None:
+                            score_batch.append({"req_id": req_id, "task_id": item["task_id"], "target_std": item["target_std"], "response_text": ans_txt})
+                    except Exception as exc:
+                        rollouts_by_wid[wid].append({"req_id": req_id, "turn": 1, "sample_idx": s_idx, "error": str(exc), "parsed": None})
 
         # 2. Score all parseable Turn-1 candidates in one locked M5 Max GPU batch!
         t1_scores = score_batch_on_m5_max(args.m5_host, remote_root, score_batch)
@@ -727,7 +773,7 @@ def main() -> int:
                 err_msg = str(draft_sc.get("error") or "")[:1800]
                 feat_note = ""
                 if want_41 and not draft_sc.get("uses_m41_feature"):
-                    feat_note = "\nNOTE: You MUST include a genuine Metal 4.1 feature (`matmul2d_cooperative_tensor_layout::linear` or native `int8_t x int8_t -> float/half/bfloat` `matmul2d`) and `// @metal_std: metal4.1`!"
+                    feat_note = "\nNOTE: You MUST include a genuine Metal 4.1 feature (`matmul2d_cooperative_tensor_layout::linear` or native `int8_t x int8_t -> int32_t` `matmul2d`) and `// @metal_std: metal4.1`!"
                 elif not draft_sc.get("uses_mpp"):
                     feat_note = "\nNOTE: You MUST use `<MetalPerformancePrimitives/MetalPerformancePrimitives.h>` `mpp::tensor_ops::matmul2d`!"
                 fb_txt = (
@@ -812,6 +858,8 @@ def main() -> int:
                 df.write(json.dumps({"work_id": wid, "task_id": item["task_id"], "target_std": item["target_std"], "verified_count": len(valid_cands)}) + "\n")
 
             if not valid_cands:
+                statuses = [f"{r.get('turn')}t:{(r.get('score') or {}).get('status','unparsed')}:{float((r.get('score') or {}).get('speedup') or 0.0):.2f}x" for r in rollouts_by_wid[wid]]
+                print(f"  [no-champion] {wid} ({item['target_std']}): {statuses}", flush=True)
                 continue
 
             valid_cands.sort(key=lambda x: x[0], reverse=True)
