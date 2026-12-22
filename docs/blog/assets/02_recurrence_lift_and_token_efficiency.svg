@@ -58,7 +58,7 @@
   <rect x="40" y="27" width="10" height="10" rx="2.5" fill="#38BDF8"/>
   <text x="58" y="36" font-family="SF Mono, Menlo, monospace" font-size="12.5" font-weight="700" letter-spacing="1.4" fill="#38BDF8">PAIRED SAME-ADAPTER ABLATION &amp; ARCHITECTURE · DEEPSEEK-V4.1-FLASH-1214</text>
   <text x="40" y="71" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="28.0" font-weight="700" fill="#F8FAFC" letter-spacing="-0.4">Recurrence Does the Work: Paired Same-Adapter Lift &amp; Single-Mac Training</text>
-  <text x="40" y="97" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#94A3B8">Disabling recurrence on the exact same 135 MiB sidecar drops Magnus 333 to 300/333; Pass 2 + Phase-Gating hits 311/333 in 18.5% fewer tokens</text>
+  <text x="40" y="97" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#94A3B8">Disabling recurrence on the exact same adapter drops the 4-suite score to 300/333; Pass 2 + Phase-Gating hits 311/333 in 18.5% fewer tokens</text>
   <line x1="40" y1="112" x2="1360" y2="112" stroke="#243154" stroke-width="1"/>
 
   <rect x="40" y="126" width="648" height="602" rx="14" fill="#11182C" stroke="#243154" stroke-width="1.1"/>
@@ -102,7 +102,7 @@
   <rect x="440" y="395" width="16.0" height="18" rx="4" fill="url(#cyanGrad)"/>
   <text x="463.0" y="408" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#38BDF8">+4.8% (+4.0 pp)</text>
   <rect x="52" y="441" width="624" height="52" rx="8" fill="#0E1F36" stroke="#0EA5E9" stroke-opacity="0.4" stroke-width="1"/>
-  <text x="62" y="463" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.8" font-weight="700" fill="#38BDF8">Magnus 333 Total</text>
+  <text x="62" y="463" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.8" font-weight="700" fill="#38BDF8">4-Suite Total (333)</text>
   <text x="62" y="481" font-family="SF Mono, Menlo, monospace" font-size="10.6" fill="#94A3B8">300 → 311/333</text>
   <rect x="383.1" y="451" width="50.9" height="18" rx="4" fill="url(#greenLeftGrad)"/>
   <text x="376.1" y="464" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34D399">-18.5%</text>
@@ -116,10 +116,10 @@
   <rect x="349.9" y="507" width="84.2" height="18" rx="4" fill="url(#greenLeftGrad)"/>
   <text x="342.9" y="520" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34D399">-30.6%</text>
   <text x="428.0" y="539" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#64748B">60.8K→42.1K tok</text>
-  <rect x="440" y="507" width="94.0" height="18" rx="4" fill="url(#violetGrad)"/>
-  <text x="541.0" y="520" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#A78BFA">+66.7% (+33.3 pp)</text>
+  <rect x="440" y="507" width="94.0" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="541.0" y="520" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#38BDF8">+66.7% (+33.3 pp)</text>
   <rect x="58" y="560" width="612" height="152" rx="11" fill="#162038" stroke="#243154" stroke-width="1.1"/>
-  <text x="74" y="582" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" letter-spacing="0.8" fill="#FBBF24">MECHANISM · WHY T=1 WITH RECURRENT LORAS DEGRADES REPRESENTATIONS (MAGNUS 333)</text>
+  <text x="74" y="582" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" letter-spacing="0.8" fill="#FBBF24">MECHANISM · WHY T=1 WITH RECURRENT LORAS DEGRADES REPRESENTATIONS (333 PUBLIC TASKS)</text>
   <rect x="72" y="594" width="170" height="82" rx="9" fill="#11182C" stroke="#94A3B8" stroke-width="1.3"/>
   <text x="157.0" y="616" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" fill="#94A3B8">1. Stock Base (T=1)</text>
   <text x="157.0" y="641" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#E2E8F0">308 / 333 (92.5%)</text>
@@ -166,27 +166,27 @@
   <path d="M 1154,379 C 1170,379 1170,346 1183,346" fill="none" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
   <rect x="730" y="450" width="298" height="124" rx="11" fill="#162038" stroke="#34D399" stroke-opacity="0.65" stroke-width="1.2"/>
   <text x="744" y="472" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#34D399">SINGLE-MAC LAYERSTREAM TRAINING</text>
-  <text x="744" y="501" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">180 Steps · 5.5h · $0</text>
-  <text x="744" y="528" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">1× 128 GB M5 Max MacBook Pro ($0 cloud)</text>
-  <text x="744" y="551" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">135 MiB (35.4M, 0.006%) · L0–23 cached</text>
+  <text x="744" y="501" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">5.5 Hours · $0 Cloud</text>
+  <text x="744" y="528" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">Trained on 1× 128 GB M5 Max MacBook Pro</text>
+  <text x="744" y="551" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">Frozen L0–23 cached once on local NVMe</text>
   <rect x="1044" y="450" width="298" height="124" rx="11" fill="#162038" stroke="#A78BFA" stroke-opacity="0.65" stroke-width="1.2"/>
-  <text x="1058" y="472" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#A78BFA">MOE TOP-6 ROUTER STABILITY</text>
-  <text x="1058" y="501" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">0.925 Top-6 Jaccard</text>
-  <text x="1058" y="528" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">High top-6 expert overlap across passes</text>
-  <text x="1058" y="551" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">Smooth refinement · zero expert thrash</text>
+  <text x="1058" y="472" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#A78BFA">MOE ROUTER STABILITY</text>
+  <text x="1058" y="501" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">92.5% Expert Overlap</text>
+  <text x="1058" y="528" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">Top-6 experts stay stable across passes</text>
+  <text x="1058" y="551" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">Smooth latent refinement · zero collapse</text>
   <rect x="730" y="586" width="298" height="124" rx="11" fill="#162038" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.2"/>
-  <text x="744" y="608" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#38BDF8">TENSOR-CORE CUDA-GRAPH EXECUTION</text>
-  <text x="744" y="637" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">wo_a-Free · 7-Site r=24</text>
-  <text x="744" y="664" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">Avoids grouped wo_a LoRA bottlenecks</text>
-  <text x="744" y="687" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">Tensor-Core fused &amp; CUDA-Graph ready</text>
+  <text x="744" y="608" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#38BDF8">FUSED KERNEL COMPATIBILITY</text>
+  <text x="744" y="637" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">Fast 7-Site Adapter</text>
+  <text x="744" y="664" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">Drops slow grouped projection bottleneck</text>
+  <text x="744" y="687" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">Fused Tensor-Core &amp; CUDA-Graph execution</text>
   <rect x="1044" y="586" width="298" height="124" rx="11" fill="#162038" stroke="#FBBF24" stroke-opacity="0.65" stroke-width="1.2"/>
   <text x="1058" y="608" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#FBBF24">PHASE-GATED TOKEN COMPRESSION</text>
-  <text x="1058" y="637" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">-18.5% Tok (-420K Tok)</text>
-  <text x="1058" y="664" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">2.24M → 1.82M tok on Magnus 333 @ 64K</text>
+  <text x="1058" y="637" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">-18.5% Fewer Tokens</text>
+  <text x="1058" y="664" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">2.24M → 1.82M tok on 4-Suite Battery @ 64K</text>
   <text x="1058" y="687" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">FAST_T1 answers offset Pass-2 compute</text>
 
   <!-- Editorial Footer -->
   <line x1="40" y1="742" x2="1360" y2="742" stroke="#243154" stroke-width="1"/>
-  <text x="40" y="764" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748B">Paired control: exact same 35.4M-param (7-site r=24, wo_a-free) checkpoint evaluated at T=1 vs T=2 + &lt;think&gt; Phase-Gate @ 64K</text>
+  <text x="40" y="764" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748B">Paired control: identical fine-tuned adapter evaluated at T=1 (no loop) vs T=2 + &lt;think&gt; Phase-Gate under a uniform 64K ceiling</text>
   <text x="1360" y="764" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#94A3B8">github.com/jasontitus/layerstream</text>
 </svg>

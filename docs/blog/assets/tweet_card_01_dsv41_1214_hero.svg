@@ -57,7 +57,7 @@
   <rect x="32" y="20" width="10" height="10" rx="2.5" fill="#38BDF8"/>
   <text x="50" y="29" font-family="SF Mono, Menlo, monospace" font-size="11.8" font-weight="700" letter-spacing="1.2" fill="#38BDF8">LOOPED DEEPSEEK-V4.1-FLASH-1214 · UNIFORM 64K FP8 + 2.7-BIT MAC STQ</text>
   <rect x="854" y="12" width="314" height="25" rx="12.5" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
-  <text x="1011" y="28.5" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" letter-spacing="0.5" fill="#34D399">135 MiB SIDECAR · 5.5h M5 MAX TRAIN</text>
+  <text x="1011" y="28.5" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" letter-spacing="0.5" fill="#34D399">LOCAL 5.5h M5 MAX TRAIN · MIT</text>
 
   <text x="32" y="62" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="26.0" font-weight="800" fill="#F8FAFC" letter-spacing="-0.4">Looped DeepSeek-V4.1-Flash-1214 Beats Stock &amp; Same-Adapter T=1</text>
   <text x="32" y="88" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.2" fill="#E2E8F0">Higher accuracy with fewer thinking tokens across 383 Native-FP8 tasks @ 64K and 2.7-bit Apple Silicon STQ</text>
@@ -89,8 +89,8 @@
   <text x="661" y="213" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.6" font-weight="700" fill="#34D399">+3.4 pp · -15.7% tok</text>
   <rect x="42" y="250" width="700" height="69" rx="8" fill="#0E1F36" opacity="0.85"/>
   <line x1="48" y1="248" x2="736" y2="248" stroke="#1E2B4A" stroke-width="1"/>
-  <text x="50" y="276" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#38BDF8">Magnus 333</text>
-  <text x="50" y="295" font-family="SF Mono, Menlo, monospace" font-size="10.8" fill="#94A3B8">4 public suites</text>
+  <text x="50" y="276" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#38BDF8">4-Suite Public</text>
+  <text x="50" y="295" font-family="SF Mono, Menlo, monospace" font-size="10.8" fill="#94A3B8">333 public tasks</text>
   <rect x="210" y="256" width="224" height="13.5" rx="3" fill="#18233E" opacity="0.65"/>
   <rect x="210" y="256" width="164.0" height="13.5" rx="3" fill="#475569"/>
   <text x="381.0" y="266.5" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="500" fill="#94A3B8">92.5%</text>
@@ -154,8 +154,8 @@
   <rect x="210" y="571" width="112.0" height="13.5" rx="3" fill="url(#amberGrad)"/>
   <text x="329.0" y="581.5" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="600" fill="#FBBF24">50.0%</text>
   <rect x="210" y="590" width="224" height="15.5" rx="3" fill="#18233E" opacity="0.65"/>
-  <rect x="210" y="590" width="186.6" height="15.5" rx="3" fill="url(#violetGrad)"/>
-  <text x="403.6" y="602.5" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#A78BFA">83.3% (5/6)</text>
+  <rect x="210" y="590" width="186.6" height="15.5" rx="3" fill="url(#cyanGrad)"/>
+  <text x="403.6" y="602.5" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#38BDF8">83.3% (5/6)</text>
   <rect x="586" y="565" width="150" height="28" rx="14" fill="#171332" stroke="#A78BFA" stroke-opacity="0.6" stroke-width="1"/>
   <text x="661" y="583" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.6" font-weight="700" fill="#34D399">+33.3 pp · 5× Stock</text>
   <rect x="770" y="114" width="398" height="119" rx="13" fill="#082624" stroke="#34D399" stroke-opacity="0.75" stroke-width="1.3"/>
@@ -167,7 +167,7 @@
   <text x="788" y="268" font-family="SF Mono, Menlo, monospace" font-size="10.6" font-weight="700" letter-spacing="0.7" fill="#38BDF8">VS. UNMODIFIED STOCK 1214 @ 64K</text>
   <text x="788" y="299" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="23.0" font-weight="800" fill="#F8FAFC" letter-spacing="-0.3">+3 to +6 Tasks vs Stock @ 64K</text>
   <text x="788" y="324" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="500" fill="#E2E8F0">+3 fair (355 vs 352) · +6 strict @ uniform 64K</text>
-  <text x="788" y="346" font-family="SF Mono, Menlo, monospace" font-size="10.8" fill="#94A3B8">-1.1% fewer tokens than Stock · +4 vs Magnus base</text>
+  <text x="788" y="346" font-family="SF Mono, Menlo, monospace" font-size="10.8" fill="#94A3B8">-1.1% fewer tokens than unmodified Stock</text>
   <rect x="770" y="376" width="398" height="119" rx="13" fill="#181334" stroke="#A78BFA" stroke-opacity="0.75" stroke-width="1.3"/>
   <text x="788" y="399" font-family="SF Mono, Menlo, monospace" font-size="10.6" font-weight="700" letter-spacing="0.7" fill="#A78BFA">MULTI-TURN REPOSITORY DEBUGGING</text>
   <text x="788" y="430" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="23.0" font-weight="800" fill="#F8FAFC" letter-spacing="-0.3">19/19 (100%) Repo Bug Fixes</text>
@@ -176,8 +176,8 @@
   <rect x="770" y="507" width="398" height="119" rx="13" fill="#221A0E" stroke="#FBBF24" stroke-opacity="0.75" stroke-width="1.3"/>
   <text x="788" y="530" font-family="SF Mono, Menlo, monospace" font-size="10.6" font-weight="700" letter-spacing="0.7" fill="#FBBF24">LOCAL APPLE SILICON LAYERSTREAM</text>
   <text x="788" y="561" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="23.0" font-weight="800" fill="#F8FAFC" letter-spacing="-0.3">Trained in 5.5h on 1× M5 Max</text>
-  <text x="788" y="586" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="500" fill="#E2E8F0">135 MiB Sidecar (35.4M params, 0.006% · $0 cloud)</text>
-  <text x="788" y="608" font-family="SF Mono, Menlo, monospace" font-size="10.8" fill="#94A3B8">83.3% (5/6) on Mac 2.7-Bit STQ vs 16.7% Stock</text>
+  <text x="788" y="586" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.0" font-weight="500" fill="#E2E8F0">Local Apple Silicon training ($0 cloud cost)</text>
+  <text x="788" y="608" font-family="SF Mono, Menlo, monospace" font-size="10.8" fill="#94A3B8">88.5% (-21.1% tok) on Mac STQ panel26 · 83.3% disc6</text>
 
   <text x="32" y="655" font-family="SF Mono, Menlo, monospace" font-size="11.0" fill="#94A3B8">LayerStream Local Recurrent Training · T=2 + &lt;think&gt; Phase-Gate (FAST_T1 answers) · github.com/jasontitus/layerstream</text>
 </svg>
