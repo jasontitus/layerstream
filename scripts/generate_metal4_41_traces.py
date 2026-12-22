@@ -481,11 +481,11 @@ def score_batch_on_m5_max(
         rem_out = f"{remote_root}/jobs/{batch_tag}_out.jsonl"
         subprocess.run(["scp", "-q", str(in_p), f"{m5_host}:{rem_in}"], check=True, timeout=30)
 
+        # Note: kbench.time_task_v2 already acquires `gpu_lock(f"kbench-{os.getpid()}")` (`/tmp/sushi-gpu.lock.d`),
+        # which is non-reentrant across parent->child processes; do NOT wrap in an outer `with_gpu_lock.sh`!
         rem_cmd = (
             "PY_USE=$(ls -1 ~/experiments/inkling-adaptive-loop/.venv/bin/python ~/experiments/mlx-stq-trainer/.venv/bin/python /opt/homebrew/bin/python3 2>/dev/null | head -n 1); "
-            "LOCK_SH=~/experiments/mlx-stq-trainer/tools/with_gpu_lock.sh; "
-            f"if [ -x \"$LOCK_SH\" ]; then \"$LOCK_SH\" m41-factory -- \"$PY_USE\" {remote_root}/m5_metal41_kbench_scorer.py {remote_root}/kbench {rem_in} {rem_out}; "
-            f"else \"$PY_USE\" {remote_root}/m5_metal41_kbench_scorer.py {remote_root}/kbench {rem_in} {rem_out}; fi; "
+            f"\"$PY_USE\" {remote_root}/m5_metal41_kbench_scorer.py {remote_root}/kbench {rem_in} {rem_out}; "
             f"rm -f {rem_in}"
         )
         subprocess.run(["ssh", "-o", "BatchMode=yes", m5_host, rem_cmd], check=True, timeout=1200)
