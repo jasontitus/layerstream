@@ -357,8 +357,10 @@ def discover_decontaminated_m4_and_m41_work_queue(
         src = str(getattr(t_obj, "source", "") or "")
         notes = str(getattr(t_obj, "notes", "") or "")
         fam = str(getattr(t_obj, "family", "") or "").lower()
-        # Verify baseline source has zero symbol collision with sealed holdouts
+        # Verify baseline source has zero symbol or >0.40 8-gram collision with sealed holdouts BEFORE spending rollouts!
         if any(sym in all_protected_ids for sym in extract_primary_symbols(src)):
+            continue
+        if code_8gram_containment(src, protected_8grams) > 0.40:
             continue
         if tid.endswith("_mtl4") or "Metal 4" in notes or "MetalPerformancePrimitives" in notes:
             native_m4_tasks.append(t_obj)
