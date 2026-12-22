@@ -2,7 +2,7 @@
 
 We wanted to see how much faster local open-weight models could make real compiled code across **C, Safe Rust, C++, Zig, and Python** when paired with compiler diagnostics and automated runtime verification — compared head-to-head against the **unmodified stock models** (`Stock DeepSeek-V4.1-Flash-1214` running in full FP8 on DeepInfra, and `Stock Mistral 5 Nano` locally).
 
-After fine-tuning two local adapters (`Mistral 5 Nano` for `64 GB+` Macs and `DeepSeek-V4.1-Flash` for `128 GB+` Macs) and pairing them with **[`cpu-xray`](https://github.com/jasontitus/cpu-xray)**, here is what we measured in **wall-clock runtime on an idle 64 GB Apple M2 Max**[^1]:
+After fine-tuning two local adapters (`Mistral 5 Nano` `95B-A7B` for `64 GB+` Macs and `DeepSeek-V4.1-Flash-1214` for `128 GB+` Macs) and pairing them with **[`cpu-xray`](https://github.com/jasontitus/cpu-xray)**, here is what we measured in **wall-clock runtime on an idle 64 GB Apple M2 Max**[^1]:
 
 - **5.1x faster Safe Rust parsers in wall-clock time** (where unmodified `Stock Mistral 5 Nano` only managed `1.1x`), **8.2x faster Zig (`101.0 ms → 12.4 ms`)**, and **7.0x–10.0x faster compiled C (`-O2`) scanners and CLI tools** (cutting an end-to-end C log tool from `500.5 ms → 52.6 ms`, a **`9.5x` wall-clock speedup**).
 - **75% of tasks (`9/12`) got faster in wall-clock time** across all five languages — **more than double** the `33%` 1-try hit rate of cloud `Stock DeepSeek-V4.1-Flash-1214`, and **3x more wins** on Safe Rust and C++ (`25% → 75%`). *(Across all 9 verified tasks the wall-clock geometric mean was `11.9x`; a couple of Python/C++ bit-manipulation tasks with naive scalar baselines jumped 85x+, while already-compiled `-O2` / `--release` systems code consistently landed in the `1.9x–10.0x` wall-time range.)*
@@ -47,8 +47,8 @@ sushi launch claude
 
 ---
 
-### Option 2: `128 GB+` Mac Studio (`Sushi` + `DeepSeek-V4.1-Flash` + Our Fine-Tuned Adapter)
-Our highest-scoring setup across all five languages (`75%` wall-time win rate vs. `33%` for 1-try cloud `Stock DeepSeek-V4.1-Flash`; streams locally at `~9 tok/s` on a **128 GB M1 Ultra Mac Studio**, or runs fully resident on `512 GB` M3 Ultra):
+### Option 2: `128 GB+` Mac Studio (`Sushi` + `DeepSeek-V4.1-Flash-1214` + Our Fine-Tuned Adapter)
+Our highest-scoring setup across all five languages (`75%` wall-time win rate vs. `33%` for 1-try cloud `Stock DeepSeek-V4.1-Flash-1214`; streams locally at `~9 tok/s` on a **128 GB M1 Ultra Mac Studio**, or runs fully resident on `512 GB` M3 Ultra):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/jasontitus/cpu-xray/main/install.sh | bash -s -- --with-deepseek

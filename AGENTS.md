@@ -53,3 +53,10 @@ Before launching **any** paid multi-GPU pod (`4x H200`, `4x B200`, `8x H100`, et
    - Inspect `chat_template.jinja` AND `vLLM`'s OpenAI `ChatCompletionRequest` validator offline before launch (e.g., `DeepSeek-V4.1-Flash-1214`'s `chat_template.jinja` maps both `"medium"` and `"high"` to `budget=75`, while `vLLM`'s Python validator rejects string `"medium"` with `HTTP 400`). Match training CoT distribution and `max_tokens` so no synthetic cutoff confounds evaluation.
 8. **Enforce Hard Cost Guards (`stopAt` + `finally:` Teardown + `TP` Divisibility Preflight):**
    - Always verify `wo_a_groups % tp_size == 0` (`TP in {1, 2, 4, 8}`, never `TP=6` when `wo_a_groups=8`) and VRAM fit (`>= 560 GB` across GPUs for `475 GiB` FP8 + `64K` KV cache) offline before pod creation, set a short rolling server-side `stopAt` cap on `POST /v2/pods`, checkpoint every completed benchmark row immediately via `fsync`, and terminate GPU pods immediately in `finally:` while preserving shared persistent volumes.
+
+## Mandatory Benchmark & Publication Reporting Guardrails
+
+1. **Always State Exact Model Version & Checkpoint Identifiers Everywhere:**
+   - Never write unversioned or ambiguous model names (such as bare `DeepSeek`, `DeepSeek-V4.1-Flash`, `"Stock Cloud"`, or `"Raw Frontier Model"`). Always state the exact version tag and parameter/memory tier on **every** mention across prose, headings, tables, footnotes, chart axes/legends, and social cards (e.g., **`DeepSeek-V4.1-Flash-1214`** vs. `1017`, **`Mistral 5 Nano (95B-A7B)`**, **`Inkling-2-Mini (26.4B-A3.4B, ~18.6 GB on 32 GB+ Macs)`**).
+2. **Report Wall-Clock Time With Exact Timing Hardware:**
+   - Report pure wall-clock runtime (`wall_ms` / `gpu_us` and wall-clock speedup ratios) together with the exact hardware where timing or token/s throughput was measured (e.g., `41–55 tok/s on a 64 GB Apple M2 Max`, `~9 tok/s streamed on a 128 GB M1 Ultra`). Use hardware PMU cycle counters strictly as an internal anti-turbo-drift sanity check.
