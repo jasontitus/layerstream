@@ -26,14 +26,91 @@ def prefix_groups(examples, token_limit=4096):
         yield group
 
 
+def _find_think_spans(ids, start, think_start, think_end, loss_mask=None):
+    """Extract all (span_start, think_end_idx) pairs inside ids[start:] (supporting multi-turn X-Ray repair traces)."""
+    spans = []
+    pos = start
+    n_ids = len(ids)
+    while pos < n_ids:
+        # Either the assistant turn started right after a prompt/turn-header `<think>` at `pos - 1`,
+        # or `<think>` appears inside `ids[pos:]`.
+        if pos > 0 and ids[pos - 1] == think_start and (loss_mask is None or loss_mask[pos]):
+            s0 = pos
+        else:
+            try:
+                ts_idx = ids.index(think_start, pos)
+            except ValueError:
+                break
+            s0 = ts_idx + 1
+        try:
+            te_idx = ids.index(think_end, s0)
+        except ValueError:
+            raise ValueError("Unclosed <think> span in supervised assistant turn")
+        if loss_mask is None or (loss_mask[s0] and loss_mask[te_idx]):
+            if te_idx > s0:
+                spans.append((s0, te_idx))
+        pos = te_idx + 1
+    return spans
+
+
 def supervision(ex, path, tokenizer, balance=False):
-    """Keep the native reasoning span even when only some targets contribute to CE."""
+    """Keep native single-turn OR multi-turn X-Ray repair reasoning spans (with exact loss_mask & think_spans)."""
+    ids = ex.input_ids
+    explicit_mask = getattr(ex, "loss_mask", None)
+    explicit_spans = getattr(ex, "think_spans", None)
+    labels = getattr(ex, "labels", None)
+
+    has_multiturn_labels = False
+    if explicit_mask is None and labels is not None:
+        first_sup = next((i for i, x in enumerate(labels) if i and x != -100), None)
+        if first_sup is not None and any(x == -100 for x in labels[first_sup:]):
+            has_multiturn_labels = True
+            explicit_mask = [int(i > 0 and x != -100) for i, x in enumerate(labels)]
+
+    if explicit_mask is not None:
+        mask = [int(x) for x in explicit_mask]
+        start = next((i for i, m in enumerate(mask) if i and m), None)
+        if start is None or len(mask) != len(ids):
+            raise ValueError("Invalid multi-turn DeepSeek loss_mask")
+        r = dict(entry=path, input_ids=ids, loss_start=start, id=ex.example_id, kind="sup", mode="direct", loss_mask=mask)
+        spans = (
+            [(int(a), int(b)) for a, b in explicit_spans]
+            if explicit_spans is not None
+            else _find_think_spans(ids, start, tokenizer.think_start, tokenizer.think_end, loss_mask=mask)
+        )
+        if spans:
+            r.update(
+                mode="think",
+                think_tokens=sum(b - a for a, b in spans),
+                think_end=spans[-1][1],
+                think_spans=spans,
+            )
+        return r
+
     r = dict(row(ex, path), id=ex.example_id, kind="sup", mode="direct")
-    ids, start = ex.input_ids, r["loss_start"]
+    start = r["loss_start"]
+
+    n_ends = ids[start:].count(tokenizer.think_end)
+    if n_ends == 0:
+        if ids[start - 1] == tokenizer.think_start:
+            raise ValueError("Expected one supervised reasoning boundary")
+        return r
+    if n_ends > 1:
+        spans = _find_think_spans(ids, start, tokenizer.think_start, tokenizer.think_end)
+        if not spans or ids[-1] != tokenizer.eos:
+            raise ValueError("Incomplete multi-turn DeepSeek reasoning example")
+        mask = [0] * start + [1] * (len(ids) - start)
+        r.update(
+            mode="think",
+            think_tokens=sum(b - a for a, b in spans),
+            think_end=spans[-1][1],
+            loss_mask=mask,
+            think_spans=spans,
+        )
+        return r
+
     if ids[start - 1] != tokenizer.think_start:
         return r
-    if ids[start:].count(tokenizer.think_end) != 1:
-        raise ValueError("Expected one supervised reasoning boundary")
     end = ids.index(tokenizer.think_end, start)
     n, answer = end - start, len(ids) - end - 1
     if n < 1 or answer < 2 or ids[-1] != tokenizer.eos:
@@ -192,14 +269,16 @@ def _fit(args, log, mode):
     require_tier_a()
     root = args.model
     meta = json.loads((args.adapter / "loop.json").read_text())
+    control = args.depth == 1
     if (
         meta["core"] != [24, 36]
         or meta["coda"] != [36, 37]
-        or meta["control"]
+        or (meta["control"] and not control)
         or meta["lora_rank"] != 16
     ):
-        raise ValueError("Expected the 1017 open-channel loop with two coda LoRAs")
-    if sha(args.adapter / "entry.safetensors") != meta["entry_sha256"]:
+        raise ValueError("Expected a DeepSeek [24, 36] + coda [36, 37] rank-16 loop/control export")
+    has_entry_file = (args.adapter / "entry.safetensors").is_file() and bool(meta.get("entry_sha256"))
+    if has_entry_file and sha(args.adapter / "entry.safetensors") != meta["entry_sha256"]:
         raise ValueError("Damaged source entry")
     for role in ("core", "coda"):
         if (
@@ -270,8 +349,11 @@ def _fit(args, log, mode):
         gate_lr_mult=args.gate_mult,
         **optimizer_settings(args),
         warmstart_loop=str(args.adapter),
-        warmstart_entry=str(args.adapter),
+        warmstart_entry="" if (control or meta.get("control")) else str(args.adapter),
         control=control,
+        span_shares=getattr(args, "span_shares", None),
+        deterministic_ret=bool(getattr(args, "deterministic_ret", False)),
+        lora_round=getattr(args, "lora_round", ""),
         prog_margin_w=0.0 if control else 1.0,
         lam_stop=getattr(args, "lam_stop", 0.0),
         guard_eos=getattr(args, "lam_stop", 0.0) > 0,
@@ -423,7 +505,13 @@ def persistent_stems(folder, budget=1, disk_limit=2 * 2**30):
             if (root / "receipt").read_text() != root.name + " " + sha(path):
                 raise ValueError("Corrupt DeepSeek first pass cache")
             data = mx.load(str(path))
-            rec = {"teacher_h": None, "teacher_pre": None}
+            rec = {
+                "s0_h": None,
+                "s0_pre": None,
+                "sel_p0": None,
+                "teacher_h": None,
+                "teacher_pre": None,
+            }
             rec.update({k: loop._mx_to_host(x) for k, x in data.items()})
             super().put(key, rec)
             self.disk_hits += 1

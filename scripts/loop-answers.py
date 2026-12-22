@@ -64,7 +64,7 @@ def run(args):
         cmd += ["--memory-budget-gb", "28"]
         if args.depth >= 3:
             cmd += ["--loop-exit-cos", "1"]
-    if args.depth == 1:
+    if args.depth == 1 and args.adapter is None:
         cmd += ["--no-loop"]
     else:
         cmd += [
@@ -159,6 +159,8 @@ if __name__ == "__main__":
     p.add_argument("--depth", type=int, choices=range(1, 9), required=True)
     p.add_argument("--omega", type=float, default=0)
     args = p.parse_args()
-    if (args.depth > 1) != (args.adapter is not None):
-        p.error("Use an adapter for depths above one only")
+    if args.depth > 1 and args.adapter is None:
+        p.error("Depths above one require --adapter")
+    if args.depth == 1 and args.adapter is not None and args.omega != 0:
+        p.error("LoopCD omega requires --depth > 1")
     run(args)

@@ -13,9 +13,18 @@ This runbook documents the verified `<$8` / `<18 min` protocol for evaluating `D
 
 ---
 
-## 2. Post-Mortem: The 4 Pitfalls That Burned ~$15 on `$21.16/hr` Pods (Do NOT Repeat)
+## 2. Post-Mortem: The 7 Pitfalls That Burned Pod Dollars (NEVER Repeat Any of These)
 
-1. **`GlobalVolume` (`FUSE.GEESEFS`) + `vLLM` Multi-Rank `mmap` Stall:**
+1. **Running Unadapted Public `Stock T=1` Baselines on `$21.16/hr` Custom Multi-GPU Pods:**
+   - Dedicated `4x H200` / `4x B200` pods exist **exclusively** for custom sidecars (`Looped` / `Matched Same-Ckpt LoRA`) or custom kernels that public APIs cannot host. Running unmodified `Stock T=1` across multiple benchmark suites (or rebooting `vLLM` with `DSV41_LOOP_ZERO=1`) burns `$5–$12+` for baselines that run for pennies (`$0.05–$0.30`) on DeepInfra / Together / DeepSeek API.
+   - **Fix:** Never run public unadapted baselines on dedicated RunPod GPU clusters; use serverless APIs or verified baseline caches.
+2. **Quoting Optimistic Generation-Only Cost Instead of Full-Lifecycle Wall Time (Cold Image Pull + Weight Repack + JIT + Reboots):**
+   - RunPod bills the full `$21.16/hr` starting when the host is assigned — **including** `~12–15 min` (`~$5.00`) to pull/extract a ~14 GB `vllm` Docker image on a cold host, `~12 min` (`~$4.25`) to repack `48` MXFP4/FP8 shards over NFS (vs. `2m35s` on local NVMe), and `~2–3 min` (`~$1.00`) for FlashInfer/TileLang JIT + CUDA-graph capture on **every** `vLLM` boot.
+   - **Fix:** Always calculate and disclose `TotalCost = PodRate * (t_image_pull + N_boots * t_boot + t_gen)` upfront, minimize `N_boots -> 1` via `DSV41_LOOP_DYNAMIC_DEPTH=1` `vllm_xargs`, persist JIT caches (`FLASHINFER_WORKSPACE_BASE`, `TILELANG_CACHE_DIR`, `TRITON_CACHE_DIR`), and get user confirmation before exceeding `$10` or `1.5x` an estimate.
+3. **Discovering Client `HTTP 400` / CLI Flag / `rsync chown` Bugs After Booting a `$21.16/hr` Pod:**
+   - Three preventable restarts cost `~$20`: (a) `rsync -a` includes `-o -g` (`chown`), which exits `code 23` on root-squashed VAST NFS (`/workspace`); (b) sending `"tools": [...]` without `--enable-auto-tool-choice --tool-call-parser deepseek_v41` triggers `HTTP 400`; (c) sending `reasoning_effort="medium"` triggers `HTTP 400` in `vLLM`'s Python validator even though `1214`'s `chat_template.jinja` maps `"medium"` and `"high"` identically to `budget=75`.
+   - **Fix:** Dry-run every request schema against `vLLM`'s OpenAI parser, verify all CLI flags, and use `rsync -rlptDz --no-owner --no-group` (or a single `.tar.zst` archive stream) **offline or on a `$0.24/hr` CPU pod (`<$0.05`)** before Minute 1 of GPU billing.
+4. **`GlobalVolume` (`FUSE.GEESEFS`) + `vLLM` Multi-Rank `mmap` Stall:**
    - `vLLM`'s default `safetensors` loader uses `safe_open` (`mmap`) across all `TP` worker processes simultaneously and disables auto-prefetch on `FUSE.GEESEFS` (`weight_utils.py:1168`). Four `TP` processes faulting 4 KB slices across `94.56 GiB` Engram shards (`model-00047` & `model-00048`) degrade S3-FUSE to `~10 MB/s` random range-GETs.
    - **Fix:** When placing outside `US-CA-2`, request **`disk: 530` GB pod-local NVMe** and pull `deepseek-ai/DeepSeek-V4.1-Flash-1214` directly onto `/tmp/dsv41_local` using **`HF_TOKEN` + `HF_HUB_ENABLE_HF_TRANSFER=1`**. From `/tmp/dsv41_local` NVMe, all `48/48` shards load into `4x H200` in **`2m35s`**.
 2. **Omitting `HF_TOKEN` on `hf_transfer` (`490 MiB/s` vs `2.5–3.5 GB/s`):**
@@ -34,7 +43,9 @@ This runbook documents the verified `<$8` / `<18 min` protocol for evaluating `D
 
 Any `LayerStream` RunPod evaluation driver (`layerstream eval --engine runpod_vllm` or `scripts/run_runpod_vllm_xray_eval.py`) should implement the six phases below as a fail-closed state machine:
 
-### Phase 0 — Offline Preflight & Prepaid Budget Gate (`$0.00` Cloud Cost)
+### Phase 0 — Mandatory Independent Adversarial Pre-Spend Review, Offline Preflight, & Full-Lifecycle Budget Gate (`$0.00` Cloud Cost)
+0. **Independent Adversarial Pre-Spend Review (ALWAYS Required Before Provisioning GPUs):**
+   - Spawn a `research` subagent (`Role: "Adversarial Pre-Spend Cloud Auditor"`) to audit the exact driver script, every OpenAI request branch, every `vllm serve` CLI flag, every `rsync`/copy command, and the full-lifecycle dollar estimate (`t_cold_image_pull + N_boots * t_boot + t_gen`). Block launch if *any* public `Stock T=1` query is routed to RunPod instead of DeepInfra (`~/experiments/pi-review-bot/.env`) or if *any* payload/flag path has not been verified against the target `vLLM` source / `$0.24/hr` CPU pod.
 1. **Adapter & `TP` Contract Check:** Run `preflight_verify_adapter_for_dsv41_loop(adapter_dir, tp_size)` locally:
    - Verify `loop.json`, `entry_sha256`, `adapter_sha256`, zero unhooked routed-expert LoRA targets (`expert_adapter_layers == []`), and `wo_a_groups % tp_size == 0` (`TP in {1, 2, 4, 8}`, **reject `TP=6`**).
 2. **Template & Token-Distribution Check:** Inspect the target model's `chat_template.jinja` offline so `reasoning_effort` and `max_tokens` match training (`TurnEncoder`) without unexpected HTTP `400`s or OOD `<think>` length blowups.

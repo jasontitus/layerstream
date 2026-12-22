@@ -1,0 +1,192 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="780" viewBox="0 0 1400 780">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080D1A"/>
+      <stop offset="55%" stop-color="#0D1528"/>
+      <stop offset="100%" stop-color="#090F1E"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="18%" cy="0%" r="58%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="rightGlow" cx="88%" cy="18%" r="50%">
+      <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="greenLeftGrad" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="coralGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#FB7185"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.8 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.8 5 L 0 8.5 z" fill="#A78BFA"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.8 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.8 5 L 0 8.5 z" fill="#FBBF24"/>
+    </marker>
+  </defs>
+  <rect width="1400" height="780" fill="url(#bgGrad)"/>
+  <rect width="1400" height="780" fill="url(#topGlow)"/>
+  <rect width="1400" height="780" fill="url(#rightGlow)"/>
+
+  <!-- Editorial Header -->
+  <rect x="40" y="27" width="10" height="10" rx="2.5" fill="#38BDF8"/>
+  <text x="58" y="36" font-family="SF Mono, Menlo, monospace" font-size="12.5" font-weight="700" letter-spacing="1.4" fill="#38BDF8">PAIRED SAME-ADAPTER ABLATION &amp; ARCHITECTURE · DEEPSEEK-V4.1-FLASH-1214</text>
+  <text x="40" y="71" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="28.0" font-weight="700" fill="#F8FAFC" letter-spacing="-0.4">Recurrence Does the Work: Paired Same-Adapter Lift &amp; Single-Mac Training</text>
+  <text x="40" y="97" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#94A3B8">Disabling recurrence on the exact same 135 MiB sidecar drops Magnus 333 to 300/333; Pass 2 + Phase-Gating hits 311/333 in 18.5% fewer tokens</text>
+  <line x1="40" y1="112" x2="1360" y2="112" stroke="#243154" stroke-width="1"/>
+
+  <rect x="40" y="126" width="648" height="602" rx="14" fill="#11182C" stroke="#243154" stroke-width="1.1"/>
+  <text x="62" y="152" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="0.9" fill="#38BDF8">1. WHY &quot;IT&apos;S JUST THE LORA&quot; FAILS · LOOPED T=2+PG VS. T=1 (SAME ADAPTER)</text>
+  <text x="62" y="174" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17.5" font-weight="700" fill="#F8FAFC">Enabling Pass 2 Simultaneously Lifts Accuracy &amp; Cuts Tokens</text>
+  <line x1="58" y1="186" x2="670" y2="186" stroke="#243154" stroke-width="1"/>
+  <text x="62" y="206" font-family="SF Mono, Menlo, monospace" font-size="10.5" font-weight="700" fill="#64748B">BENCHMARK SUITE</text>
+  <text x="428" y="206" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="10.5" font-weight="700" fill="#34D399">← FEWER TOKENS (% SAVED)</text>
+  <text x="446" y="206" font-family="SF Mono, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38BDF8">RELATIVE ACCURACY LIFT →</text>
+  <line x1="434" y1="216" x2="434" y2="546" stroke="#243154" stroke-width="1.4"/>
+  <line x1="440" y1="216" x2="440" y2="546" stroke="#243154" stroke-width="1.4"/>
+  <text x="62" y="239" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.8" font-weight="700" fill="#F8FAFC">Agentic19 (n=19)</text>
+  <text x="62" y="257" font-family="SF Mono, Menlo, monospace" font-size="10.6" fill="#94A3B8">15/19 → 19/19</text>
+  <rect x="341.1" y="227" width="92.9" height="18" rx="4" fill="url(#greenLeftGrad)"/>
+  <text x="334.1" y="240" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34D399">-33.8%</text>
+  <text x="428.0" y="259" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#64748B">245.5K→162.6K tok</text>
+  <rect x="440" y="227" width="43.6" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="490.6" y="240" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#38BDF8">+26.7% (+21.1 pp)</text>
+  <line x1="58" y1="272" x2="670" y2="272" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="62" y="295" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.8" font-weight="700" fill="#F8FAFC">LCB53 Coding (53)</text>
+  <text x="62" y="313" font-family="SF Mono, Menlo, monospace" font-size="10.6" fill="#94A3B8">47/53 → 49/53</text>
+  <rect x="358.6" y="283" width="75.3" height="18" rx="4" fill="url(#greenLeftGrad)"/>
+  <text x="351.6" y="296" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34D399">-27.4%</text>
+  <text x="428.0" y="315" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#64748B">604.7K→439.2K tok</text>
+  <rect x="440" y="283" width="15.4" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="462.4" y="296" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#38BDF8">+4.3% (+3.8 pp)</text>
+  <line x1="58" y1="328" x2="670" y2="328" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="62" y="351" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.8" font-weight="700" fill="#F8FAFC">GPQA Diamond (198)</text>
+  <text x="62" y="369" font-family="SF Mono, Menlo, monospace" font-size="10.6" fill="#94A3B8">177 → 183/198</text>
+  <rect x="384.8" y="339" width="49.2" height="18" rx="4" fill="url(#greenLeftGrad)"/>
+  <text x="377.8" y="352" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34D399">-17.9%</text>
+  <text x="428.0" y="371" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#64748B">1.03M→844.1K tok</text>
+  <rect x="440" y="339" width="14.3" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="461.3" y="352" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#38BDF8">+3.4% (+3.0 pp)</text>
+  <line x1="58" y1="384" x2="670" y2="384" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="62" y="407" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.8" font-weight="700" fill="#F8FAFC">panel26 + blind24</text>
+  <text x="62" y="425" font-family="SF Mono, Menlo, monospace" font-size="10.6" fill="#94A3B8">42/50 → 44/50</text>
+  <rect x="415.3" y="395" width="18.7" height="18" rx="4" fill="url(#greenLeftGrad)"/>
+  <text x="408.3" y="408" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34D399">-6.8%</text>
+  <text x="428.0" y="427" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#64748B">339.3K→316.3K tok</text>
+  <rect x="440" y="395" width="16.0" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="463.0" y="408" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#38BDF8">+4.8% (+4.0 pp)</text>
+  <rect x="52" y="441" width="624" height="52" rx="8" fill="#0E1F36" stroke="#0EA5E9" stroke-opacity="0.4" stroke-width="1"/>
+  <text x="62" y="463" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.8" font-weight="700" fill="#38BDF8">Magnus 333 Total</text>
+  <text x="62" y="481" font-family="SF Mono, Menlo, monospace" font-size="10.6" fill="#94A3B8">300 → 311/333</text>
+  <rect x="383.1" y="451" width="50.9" height="18" rx="4" fill="url(#greenLeftGrad)"/>
+  <text x="376.1" y="464" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34D399">-18.5%</text>
+  <text x="428.0" y="483" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#64748B">2.24M→1.82M tok</text>
+  <rect x="440" y="451" width="14.7" height="18" rx="4" fill="url(#cyanGrad)"/>
+  <text x="461.7" y="464" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#38BDF8">+3.7% (+3.3 pp)</text>
+  <text x="446" y="483" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#34D399">+11 tasks (-33% errors)</text>
+  <line x1="58" y1="496" x2="670" y2="496" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="62" y="519" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.8" font-weight="700" fill="#F8FAFC">Mac 2.7-Bit STQ</text>
+  <text x="62" y="537" font-family="SF Mono, Menlo, monospace" font-size="10.6" fill="#94A3B8">3/6 → 5/6 (disc6)</text>
+  <rect x="349.9" y="507" width="84.2" height="18" rx="4" fill="url(#greenLeftGrad)"/>
+  <text x="342.9" y="520" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" fill="#34D399">-30.6%</text>
+  <text x="428.0" y="539" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#64748B">60.8K→42.1K tok</text>
+  <rect x="440" y="507" width="94.0" height="18" rx="4" fill="url(#violetGrad)"/>
+  <text x="541.0" y="520" font-family="SF Mono, Menlo, monospace" font-size="11.0" font-weight="700" fill="#A78BFA">+66.7% (+33.3 pp)</text>
+  <rect x="58" y="560" width="612" height="152" rx="11" fill="#162038" stroke="#243154" stroke-width="1.1"/>
+  <text x="74" y="582" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" letter-spacing="0.8" fill="#FBBF24">MECHANISM · WHY T=1 WITH RECURRENT LORAS DEGRADES REPRESENTATIONS (MAGNUS 333)</text>
+  <rect x="72" y="594" width="170" height="82" rx="9" fill="#11182C" stroke="#94A3B8" stroke-width="1.3"/>
+  <text x="157.0" y="616" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" fill="#94A3B8">1. Stock Base (T=1)</text>
+  <text x="157.0" y="641" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#E2E8F0">308 / 333 (92.5%)</text>
+  <text x="157.0" y="662" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="9.8" fill="#94A3B8">1.85M tok · Unadapted</text>
+  <rect x="274" y="594" width="180" height="82" rx="9" fill="#241A10" stroke="#FBBF24" stroke-width="1.3"/>
+  <text x="364.0" y="616" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" fill="#FBBF24">2. Half-Rotated (T=1)</text>
+  <text x="364.0" y="641" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#FBBF24">300 / 333 (90.1%)</text>
+  <text x="364.0" y="662" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="9.8" fill="#94A3B8">2.24M tok (+21% churn)</text>
+  <rect x="486" y="594" width="170" height="82" rx="9" fill="#09252A" stroke="#34D399" stroke-width="1.3"/>
+  <text x="571.0" y="616" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" fill="#34D399">3. Pass 2 + LoopCD</text>
+  <text x="571.0" y="641" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#34D399">311 / 333 (93.4%)</text>
+  <text x="571.0" y="662" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="9.8" fill="#94A3B8">1.82M tok (-18.5% tok!)</text>
+  <line x1="244" y1="635" x2="270" y2="635" stroke="#FBBF24" stroke-width="2.2" marker-end="url(#arrowAmber)"/>
+  <line x1="456" y1="635" x2="482" y2="635" stroke="#34D399" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+  <text x="74" y="697" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.8" fill="#E2E8F0">Recurrently trained LoRAs leave states <tspan fill="#FBBF24" font-weight="700">half-rotated after 1 pass</tspan>; Pass 2 + LoopCD completes the refinement.</text>
+  <rect x="712" y="126" width="648" height="602" rx="14" fill="#11182C" stroke="#243154" stroke-width="1.1"/>
+  <text x="734" y="152" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="0.9" fill="#A78BFA">2. SPEED &amp; LOCAL TRAINING · &lt;THINK&gt; PHASE-GATING + SINGLE-MAC LAYERSTREAM</text>
+  <text x="734" y="174" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="17.5" font-weight="700" fill="#F8FAFC">Loop Only Inside &lt;think&gt;, Emit Answers at T=1, Train on One Mac</text>
+  <line x1="730" y1="186" x2="1342" y2="186" stroke="#243154" stroke-width="1"/>
+  <rect x="730" y="198" width="612" height="238" rx="11" fill="#162038" stroke="#243154" stroke-width="1.1"/>
+  <text x="746" y="220" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" letter-spacing="0.8" fill="#38BDF8">ARCHITECTURE FLOW · PHASE-GATED RECURRENT DEPTH (40-LAYER DEEPSEEK-V4.1-1214)</text>
+  <rect x="744" y="266" width="128" height="120" rx="10" fill="#11182C" stroke="#94A3B8" stroke-width="1.4"/>
+  <text x="808.0" y="292" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="700" fill="#94A3B8">PRELUDE</text>
+  <text x="808.0" y="318" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.5" font-weight="700" fill="#F8FAFC">Frozen L0–23</text>
+  <text x="808.0" y="341" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">24 MoE layers</text>
+  <text x="808.0" y="360" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#34D399">Pre-cached once</text>
+  <rect x="904" y="236" width="250" height="86" rx="10" fill="#1B1438" stroke="#A78BFA" stroke-width="1.5"/>
+  <text x="1029.0" y="257" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" font-weight="700" fill="#A78BFA">INSIDE &lt;think&gt; · RECURRENT × T</text>
+  <text x="1029.0" y="281" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">WorkspaceEntry + L24–35 × T</text>
+  <text x="1029.0" y="303" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#E2E8F0">T=2 / T=3 passes + LoopCD refinement</text>
+  <rect x="904" y="340" width="250" height="78" rx="10" fill="#082824" stroke="#34D399" stroke-width="1.5"/>
+  <text x="1029.0" y="361" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" font-weight="700" fill="#34D399">AFTER &lt;/think&gt; · PHASE GATE</text>
+  <text x="1029.0" y="384" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">FAST_T1 Single-Pass Mode</text>
+  <text x="1029.0" y="404" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#E2E8F0">1× base cost during code/final answer</text>
+  <rect x="1186" y="262" width="142" height="128" rx="10" fill="#0B2338" stroke="#38BDF8" stroke-width="1.5"/>
+  <text x="1257.0" y="286" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" font-weight="700" fill="#38BDF8">EXIT &amp; HALT</text>
+  <text x="1257.0" y="312" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15.0" font-weight="700" fill="#F8FAFC">Coda L36–39</text>
+  <text x="1257.0" y="334" text-anchor="middle" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.5" font-weight="700" fill="#38BDF8">+ L35 Halt Head</text>
+  <text x="1257.0" y="358" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="9.8" fill="#94A3B8">Adaptive early exit</text>
+  <text x="1257.0" y="375" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="9.8" fill="#94A3B8">to LM Head logits</text>
+  <path d="M 872,312 C 888,312 888,279 901,279" fill="none" stroke="#A78BFA" stroke-width="2.2" marker-end="url(#arrowViolet)"/>
+  <path d="M 872,340 C 888,340 888,379 901,379" fill="none" stroke="#34D399" stroke-width="2.2" marker-end="url(#arrowGreen)"/>
+  <path d="M 1154,279 C 1170,279 1170,310 1183,310" fill="none" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <path d="M 1154,379 C 1170,379 1170,346 1183,346" fill="none" stroke="#38BDF8" stroke-width="2.2" marker-end="url(#arrowCyan)"/>
+  <rect x="730" y="450" width="298" height="124" rx="11" fill="#162038" stroke="#34D399" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="744" y="472" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#34D399">SINGLE-MAC LAYERSTREAM TRAINING</text>
+  <text x="744" y="501" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">180 Steps · 5.5h · $0</text>
+  <text x="744" y="528" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">1× 128 GB M5 Max MacBook Pro ($0 cloud)</text>
+  <text x="744" y="551" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">135 MiB (35.4M, 0.006%) · L0–23 cached</text>
+  <rect x="1044" y="450" width="298" height="124" rx="11" fill="#162038" stroke="#A78BFA" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="1058" y="472" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#A78BFA">MOE TOP-6 ROUTER STABILITY</text>
+  <text x="1058" y="501" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">0.925 Top-6 Jaccard</text>
+  <text x="1058" y="528" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">High top-6 expert overlap across passes</text>
+  <text x="1058" y="551" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">Smooth refinement · zero expert thrash</text>
+  <rect x="730" y="586" width="298" height="124" rx="11" fill="#162038" stroke="#38BDF8" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="744" y="608" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#38BDF8">TENSOR-CORE CUDA-GRAPH EXECUTION</text>
+  <text x="744" y="637" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">wo_a-Free · 7-Site r=24</text>
+  <text x="744" y="664" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">Avoids grouped wo_a LoRA bottlenecks</text>
+  <text x="744" y="687" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">Tensor-Core fused &amp; CUDA-Graph ready</text>
+  <rect x="1044" y="586" width="298" height="124" rx="11" fill="#162038" stroke="#FBBF24" stroke-opacity="0.65" stroke-width="1.2"/>
+  <text x="1058" y="608" font-family="SF Mono, Menlo, monospace" font-size="10.2" font-weight="700" letter-spacing="0.5" fill="#FBBF24">PHASE-GATED TOKEN COMPRESSION</text>
+  <text x="1058" y="637" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="19.5" font-weight="700" fill="#F8FAFC">-18.5% Tok (-420K Tok)</text>
+  <text x="1058" y="664" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.6" fill="#E2E8F0">2.24M → 1.82M tok on Magnus 333 @ 64K</text>
+  <text x="1058" y="687" font-family="SF Mono, Menlo, monospace" font-size="10.0" fill="#94A3B8">FAST_T1 answers offset Pass-2 compute</text>
+
+  <!-- Editorial Footer -->
+  <line x1="40" y1="742" x2="1360" y2="742" stroke="#243154" stroke-width="1"/>
+  <text x="40" y="764" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748B">Paired control: exact same 35.4M-param (7-site r=24, wo_a-free) checkpoint evaluated at T=1 vs T=2 + &lt;think&gt; Phase-Gate @ 64K</text>
+  <text x="1360" y="764" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#94A3B8">github.com/jasontitus/layerstream</text>
+</svg>

@@ -1,0 +1,59 @@
+{
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "adapter": "/Users/jasontitus/experiments/layerstream/local_loop_1214/make_loop_win_v2/step3_phasegate_halthead/bundles/step5_s180_7site_r24_coda4_halt",
+  "blind_lcb24_fp8_64k": {
+    "our_looped_t2_pg": "20/24 (155,294 tok)",
+    "our_looped_t3_pg_halt050": "20/24 (145,596 tok)",
+    "matched_t1_same_adapter": "19/24 (167,249 tok \u2014 +1 pure recurrence win, -13.0% tokens)",
+    "unlooped_stock_t1": "20/24 (172,674 tok \u2014 tied score, -15.7% tokens)"
+  },
+  "magnus_4suite_333_fp8_64k": {
+    "our_looped_t2_pg": {
+      "passed": 311,
+      "total": 333,
+      "pct": 93.39,
+      "total_tokens": 1823880
+    },
+    "matched_t1_same_adapter_fair": {
+      "passed": 300,
+      "total": 333,
+      "pct": 90.09,
+      "total_tokens": 2238568
+    },
+    "matched_t1_same_adapter_strict": {
+      "passed": 297,
+      "total": 333,
+      "pct": 89.19,
+      "total_tokens": 2238568
+    },
+    "unlooped_stock_1214_fair_64k": {
+      "passed": 308,
+      "total": 333,
+      "pct": 92.49,
+      "total_tokens": 1852138
+    },
+    "unlooped_stock_1214_strict_64k": {
+      "passed": 305,
+      "total": 333,
+      "pct": 91.59,
+      "total_tokens": 1852138
+    },
+    "magnus_published_unlooped_base": {
+      "passed": 307,
+      "total": 333,
+      "pct": 92.19
+    },
+    "magnus_published_looped_v2": {
+      "passed": 314,
+      "total": 333,
+      "pct": 94.29
+    },
+    "pure_recurrence_lift_vs_t1_same_adapter": "+11 tasks (+14 strict), -18.5% tokens",
+    "net_lift_vs_unlooped_1214": "+3 tasks (+6 strict, +4 vs Magnus base)"
+  },
+  "all_6_fp8_suites_383": {
+    "our_looped_t2_pg": "355/383 (92.69%)",
+    "matched_t1_same_adapter": "342/383 fair / 339/383 strict (+13 / +16 tasks pure recurrence win)",
+    "unlooped_stock_1214": "352/383 fair / 349/383 strict (+3 / +6 tasks net win)"
+  }
+}

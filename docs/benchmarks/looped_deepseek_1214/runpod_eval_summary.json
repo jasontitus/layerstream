@@ -1,0 +1,185 @@
+{
+  "started_at": "2026-12-22T04:25:48Z",
+  "adapter_dir": "/Users/jasontitus/experiments/layerstream/local_loop_1214/make_loop_win_v2/step3_phasegate_halthead/bundles/step5_s180_7site_r24_coda4_halt",
+  "completed_at": "2026-12-22T06:12:44Z",
+  "engine": "runpod_vllm_fp8 (vllm/vllm-openai:nightly-5abeebdb5b181f4c625f00d58ae0cabb58c179d0, TP=4)",
+  "selected_dev_winner": "loop_t3_pg_halt050",
+  "legitimate_loop_win": false,
+  "dev_panel26": {
+    "stock_t1": "24/26",
+    "matched_same_ckpt_t1": "23/26",
+    "loop_t3_pg_halt050": "24/26",
+    "loop_t2_pg": "24/26"
+  },
+  "blind_lcb24": {
+    "stock_t1": "20/24",
+    "matched_same_ckpt_t1": "19/24",
+    "loop_t3_pg_halt050": "20/24",
+    "loop_t2_pg": "20/24"
+  },
+  "magnus_4suite_333": {
+    "lcb53_64k": {
+      "loop_t2_pg": {
+        "arm": "loop_t2_pg",
+        "suite": "lcb53_64k",
+        "passed": 49,
+        "total": 53,
+        "hard45": "41/45",
+        "hard20_disjoint": "17/20",
+        "cap_hits": 0,
+        "total_tokens": 439231,
+        "wall_seconds": 0.0
+      },
+      "matched_same_ckpt_t1": {
+        "arm": "matched_t1",
+        "suite": "lcb53_64k",
+        "passed": 47,
+        "total": 53,
+        "hard45": "39/45",
+        "hard20_disjoint": "17/20",
+        "cap_hits": 2,
+        "total_tokens": 604679,
+        "wall_seconds": 681.01
+      }
+    },
+    "olympiad_math_63": {
+      "loop_t2_pg": {
+        "arm": "loop_t2_pg",
+        "suite": "olympiad_math_63",
+        "passed": 60,
+        "total": 63,
+        "aime_2025": "29/30",
+        "hmmt_feb_2026": "31/33",
+        "total_tokens": 378002,
+        "wall_seconds": 0.0
+      },
+      "matched_same_ckpt_t1": {
+        "arm": "matched_t1",
+        "suite": "olympiad_math_63",
+        "passed": 58,
+        "total": 63,
+        "aime_2025": "30/30",
+        "hmmt_feb_2026": "28/33",
+        "total_tokens": 360051,
+        "wall_seconds": 291.42
+      }
+    },
+    "agentic19": {
+      "loop_t2_pg": {
+        "arm": "loop_t2_pg",
+        "benchmark": "agentic16_multistep_repo_debug",
+        "n": 19,
+        "pass": 19,
+        "pass_at_1": 1.0,
+        "pass_pct": 100.0,
+        "public_pass": 19,
+        "finished_cleanly": 14,
+        "mean_turns": 6.37,
+        "tool_call_validity_rate": 1.3306,
+        "total_tokens": 162567,
+        "mean_tokens": 8556.2,
+        "median_tokens": 4657,
+        "batch_wall_s": 361.3,
+        "effective_batch_tok_per_s": 450.0,
+        "single_turn_equiv_tok_per_s": 64.6
+      },
+      "matched_same_ckpt_t1": {
+        "arm": "matched_t1",
+        "benchmark": "agentic16_multistep_repo_debug",
+        "n": 19,
+        "pass": 15,
+        "pass_at_1": 0.7895,
+        "pass_pct": 78.9,
+        "public_pass": 15,
+        "finished_cleanly": 13,
+        "mean_turns": 5.21,
+        "tool_call_validity_rate": 1.3838,
+        "total_tokens": 245529,
+        "mean_tokens": 12922.6,
+        "median_tokens": 15587,
+        "batch_wall_s": 338.3,
+        "effective_batch_tok_per_s": 725.7,
+        "single_turn_equiv_tok_per_s": 87.9
+      }
+    },
+    "gpqa_diamond_198": {
+      "loop_t2_pg": {
+        "arm": "loop_t2_pg",
+        "suite": "gpqa_diamond_198",
+        "passed": 183,
+        "total": 198,
+        "total_tokens": 844080,
+        "wall_seconds": 762.39
+      },
+      "matched_same_ckpt_t1": {
+        "arm": "matched_t1",
+        "suite": "gpqa_diamond_198",
+        "passed": 177,
+        "total": 198,
+        "total_tokens": 1028309,
+        "wall_seconds": 781.06
+      }
+    },
+    "reference_0xmagnus_v2_halt050": {
+      "combined_333": "314/333 (vs 307/333 unlooped)",
+      "gpqa_diamond": "185/198 (vs 181/198)",
+      "lcb53_64k": "50/53 (vs 47/53)",
+      "olympiad_math_63": "61/63 (vs 61/63)",
+      "agentic19": "18/19 (vs 18/19)"
+    }
+  },
+  "dev_panel26_16k_budget": {
+    "stock_t1": "20/26",
+    "loop_t3_pg_halt050": "21/26",
+    "loop_t2_pg": "22/26"
+  },
+  "magnus_4suite_333_totals": {
+    "our_looped_t2_pg": {
+      "passed": 311,
+      "total": 333,
+      "pct": 93.39,
+      "total_tokens": 1823880
+    },
+    "matched_t1_same_adapter_fair": {
+      "passed": 300,
+      "total": 333,
+      "pct": 90.09,
+      "total_tokens": 2238568
+    },
+    "matched_t1_same_adapter_strict": {
+      "passed": 297,
+      "total": 333,
+      "pct": 89.19,
+      "total_tokens": 2238568
+    },
+    "unlooped_stock_1214_fair_64k": {
+      "passed": 308,
+      "total": 333,
+      "pct": 92.49,
+      "total_tokens": 1852138
+    },
+    "unlooped_stock_1214_strict_64k": {
+      "passed": 305,
+      "total": 333,
+      "pct": 91.59,
+      "total_tokens": 1852138
+    },
+    "magnus_published_unlooped_base": {
+      "passed": 307,
+      "total": 333,
+      "pct": 92.19
+    },
+    "magnus_published_looped_v2": {
+      "passed": 314,
+      "total": 333,
+      "pct": 94.29
+    },
+    "pure_recurrence_lift_vs_t1_same_adapter": "+11 tasks (+14 strict), -18.5% tokens",
+    "net_lift_vs_unlooped_1214": "+3 tasks (+6 strict, +4 vs Magnus base)"
+  },
+  "all_6_fp8_suites_383_totals": {
+    "our_looped_t2_pg": "355/383 (92.69%)",
+    "matched_t1_same_adapter": "342/383 fair / 339/383 strict (+13 / +16 tasks pure recurrence win)",
+    "unlooped_stock_1214": "352/383 fair / 349/383 strict (+3 / +6 tasks net win)"
+  }
+}

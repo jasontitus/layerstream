@@ -74,3 +74,13 @@ Using boundary-20 (`b20`) pre-caching + `H128-QMM` on `DeepSeek-V4.1-Flash-1214-
    On looped runs (`T >= 2`), `deepseek_loops.py` passes `router_out` into `loop_sft.val_nll_multi` (backed by `p0_route_<L>` `int16` entries persisted inside `PersistentStems` `first.safetensors`) and logs `router` (`jaccard_vs_p0`, `load_entropy_norm`, `top_k_expert_share`, `weight_entropy_norm`) plus `router_warnings` on every validation event to catch expert-routing shift or mode collapse above `L20`.
 3. **Adversarial Non-Benchmark Shape Canaries (`mlx-stq-trainer/tools/xray_canary_gate.py`):**
    Pair Palindromic ABBA timing with prime, sub-SIMD, unaligned-row-stride (`(5, 131)`), above-benchmark (`4099`), high-dynamic-range (`950.0` `fp16`-overflow), and 256-byte-aligned head/tail OOB guard-band canaries so speedups cannot game fixed benchmark grid dimensions.
+
+---
+
+## 4. Published General Reasoning & Coding Recurrent Release (`Looped-DeepSeek-V4.1-Flash-1214`)
+
+Trained in `180` full-horizon steps (`5.5 hours` on 128 GB M5 Max, `524` `1×`-unique leak-free B20 traces, `0/524` 13-gram overlap across `383` eval items) with `7-site r=24` (`wo_a`-free) LoRAs across `L24–35` core + `L36–39` coda, differentiable train-time `LoopCD` (`ω=0.30`), `<think>`-only Phase-Gating (`FAST_T1` post-`</think>`), and a `10.5 KB` `L35` halting head (`0.925` pass-to-pass MoE top-6 expert Jaccard):
+
+- **Weights & Hopper/Blackwell/SM121 `vllm_loop_next` Plugin:** [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214)
+- **Blog Write-Up & Charts:** [`docs/blog/03-looped-deepseek-v41-1214.md`](blog/03-looped-deepseek-v41-1214.md) (`355/383` [`92.69%`] Looped `T=2+PG` vs `342/383` [`89.30%`, `-15.7%` tok] Unlooped `T=1` w/ Same Adapter vs `352/383` [`91.91%` fair / `349` strict, `-1.0%` tok] Stock `1214` @ uniform `64K`, including `19/19` [`100%`] on `Agentic19` and `23/26` [`88.5%`, `-21.1%` tok] on local M5 Max `STQ-2.7bpw` `panel26`).
+- **Benchmark JSON Receipts:** [`docs/benchmarks/looped_deepseek_1214/`](benchmarks/looped_deepseek_1214/).

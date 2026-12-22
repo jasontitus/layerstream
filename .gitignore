@@ -24,5 +24,6 @@ artifacts/
 # Local training examples and immutable dataset snapshots
 /datasets/
 /.layerstream-native/
+local_loop_1214/
 src/layerstream/ane/_build/
 src/layerstream/cpu_accel/_build/

@@ -34,7 +34,10 @@ def trial_args(spec, request):
     mode = request["mode"]
     if mode not in ("fit", "both", "eval"):
         raise ValueError("Unknown action")
-    if depth == 1 and mode != "eval":
+    control = bool(request.get("control", False))
+    if control and (family != "deepseek" or depth != 1):
+        raise ValueError("Control LoRA mode requires DeepSeek at depth 1")
+    if depth == 1 and mode != "eval" and not control:
         raise ValueError("Stock has no loop to train")
     omega = request.get("omega", 0)
     if (
@@ -167,7 +170,7 @@ class Study:
         if len(set(depths)) != len(depths):
             raise ValueError("Choose each depth once")
         if request.get("checkpoint"):
-            if request["mode"] != "eval" or 1 in depths:
+            if request["mode"] != "eval" or (1 in depths and not request.get("control", False)):
                 raise ValueError("Choose evaluation and a loop depth to use a fitted checkpoint")
             entry = dict(self.history()).get(request["checkpoint"])
             if not entry or "fit" not in entry:
@@ -203,13 +206,14 @@ class Study:
             depth = request["depth"]
             family = request["family"]
             mode = request["mode"]
+            control = bool(request.get("control", False))
             title = (
                 "Stock"
-                if depth == 1
+                if (depth == 1 and not control and not request.get("checkpoint"))
                 else (
                     model.get("title", "Released adapter")
                     if mode == "eval"
-                    else " + ".join(request["data"])
+                    else (" + ".join(request["data"]) + (" (T=1 control)" if control else ""))
                 )
             )
             if request.get("omega"):
@@ -281,7 +285,7 @@ class Study:
                         ]
                         + (
                             ["--adapter", adapter, "--omega", str(request.get("omega", 0))]
-                            if depth > 1
+                            if (depth > 1 or control or bool(request.get("checkpoint")))
                             else []
                         ),
                     )

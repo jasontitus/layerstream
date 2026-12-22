@@ -1,0 +1,232 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="880" viewBox="0 0 1400 880">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#080D1A"/>
+      <stop offset="55%" stop-color="#0D1528"/>
+      <stop offset="100%" stop-color="#090F1E"/>
+    </linearGradient>
+    <radialGradient id="topGlow" cx="18%" cy="0%" r="58%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="rightGlow" cx="88%" cy="18%" r="50%">
+      <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.10"/>
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cyanGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0284C7"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <linearGradient id="amberGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#B45309"/>
+      <stop offset="100%" stop-color="#F59E0B"/>
+    </linearGradient>
+    <linearGradient id="greenGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="greenLeftGrad" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0%" stop-color="#059669"/>
+      <stop offset="100%" stop-color="#34D399"/>
+    </linearGradient>
+    <linearGradient id="violetGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#6D28D9"/>
+      <stop offset="100%" stop-color="#A78BFA"/>
+    </linearGradient>
+    <linearGradient id="coralGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#BE123C"/>
+      <stop offset="100%" stop-color="#FB7185"/>
+    </linearGradient>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.8 5 L 0 8.5 z" fill="#38BDF8"/>
+    </marker>
+    <marker id="arrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.8 5 L 0 8.5 z" fill="#A78BFA"/>
+    </marker>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.8 5 L 0 8.5 z" fill="#34D399"/>
+    </marker>
+    <marker id="arrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerUnits="userSpaceOnUse" markerWidth="11" markerHeight="11" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.8 5 L 0 8.5 z" fill="#FBBF24"/>
+    </marker>
+  </defs>
+  <rect width="1400" height="880" fill="url(#bgGrad)"/>
+  <rect width="1400" height="880" fill="url(#topGlow)"/>
+  <rect width="1400" height="880" fill="url(#rightGlow)"/>
+
+  <!-- Editorial Header -->
+  <rect x="40" y="27" width="10" height="10" rx="2.5" fill="#38BDF8"/>
+  <text x="58" y="36" font-family="SF Mono, Menlo, monospace" font-size="12.5" font-weight="700" letter-spacing="1.4" fill="#38BDF8">LOOPED DEEPSEEK-V4.1-FLASH-1214 · UNIFORM 64K EVALUATION &amp; SAME-ADAPTER CONTROL</text>
+  <text x="40" y="71" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="28.0" font-weight="700" fill="#F8FAFC" letter-spacing="-0.4">Looped DeepSeek-V4.1-Flash-1214 Beats Both Stock &amp; Unlooped Same-Adapter T=1</text>
+  <text x="40" y="97" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="15" font-weight="400" fill="#94A3B8">135 MiB (35.4M-param, 0.006%) sidecar trained locally in 5.5h on an M5 Max Mac · Tested across 383 Native-FP8 tasks @ 64K + 2.7-Bit Mac STQ</text>
+  <line x1="40" y1="112" x2="1360" y2="112" stroke="#243154" stroke-width="1"/>
+
+  <rect x="40" y="124" width="14" height="11" rx="2.5" fill="#475569" stroke="#94A3B8" stroke-width="1"/>
+  <text x="60" y="133" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.2" font-weight="500" fill="#E2E8F0">Stock 1214 (T=1 · Base)</text>
+  <rect x="248" y="124" width="14" height="11" rx="2.5" fill="url(#amberGrad)"/>
+  <text x="268" y="133" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.2" font-weight="600" fill="#FBBF24">Unlooped T=1 w/ Same Adapter (Control)</text>
+  <rect x="556" y="124" width="14" height="11" rx="2.5" fill="url(#cyanGrad)"/>
+  <text x="576" y="133" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="13.2" font-weight="700" fill="#38BDF8">Looped T=2 + Phase-Gate (Sidecar)</text>
+  <text x="1360" y="133" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.2" fill="#64748B">Greedy Paired Eval · % Accuracy + Total Tokens</text>
+  <rect x="40" y="146" width="1320" height="562" rx="13" fill="#11182C" stroke="#243154" stroke-width="1.1"/>
+  <text x="58" y="168" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.0" fill="#38BDF8">CLOUD NATIVE-FP8 EVALUATION @ UNIFORM 64K · ZOOMED AXIS (72% – 100%)</text>
+  <text x="880" y="168" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.0" fill="#34D399">PAIRED LIFT (% / pp) &amp; TOKEN COUNT DELTA</text>
+  <line x1="56" y1="176" x2="1344" y2="176" stroke="#243154" stroke-width="1"/>
+  <line x1="376.0" y1="180" x2="376.0" y2="686" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="376.0" y="701" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" fill="#64748B">72%</text>
+  <line x1="425.5" y1="180" x2="425.5" y2="686" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="425.5" y="701" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" fill="#64748B">79%</text>
+  <line x1="475.0" y1="180" x2="475.0" y2="686" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="475.0" y="701" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" fill="#64748B">86%</text>
+  <line x1="524.5" y1="180" x2="524.5" y2="686" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="524.5" y="701" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" fill="#64748B">93%</text>
+  <line x1="574.0" y1="180" x2="574.0" y2="686" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="574.0" y="701" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.5" fill="#64748B">100%</text>
+  <rect x="50" y="182" width="1300" height="67" rx="8" fill="#0E1F36" opacity="0.85"/>
+  <text x="58" y="202" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#38BDF8">All 6 Cloud FP8 Suites Combined</text>
+  <text x="58" y="219" font-family="SF Mono, Menlo, monospace" font-size="10.4" fill="#94A3B8">n=383 @ 64K · Complete FP8 Matrix</text>
+  <text x="58" y="234" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#64748B">Aggregate headline across all 6 cloud suites</text>
+  <rect x="376" y="187" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="187" width="140.7" height="14.5" rx="3.5" fill="#475569"/>
+  <text x="524.7" y="198.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="500" fill="#94A3B8">91.9%  (352/383, 2.20M tok)</text>
+  <rect x="376" y="206" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="206" width="122.3" height="14.5" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="506.3" y="217.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="600" fill="#FBBF24">89.3%  (342/383, 2.58M tok)</text>
+  <rect x="376" y="225" width="198" height="16.0" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="225" width="146.4" height="16.0" rx="3.5" fill="url(#cyanGrad)" stroke="#E0F2FE" stroke-width="1.0"/>
+  <text x="530.4" y="237.5" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="700" fill="#38BDF8">92.7%  (355/383, 2.17M tok)</text>
+  <rect x="880" y="190" width="462" height="50" rx="9" fill="#0A2233" stroke="#0EA5E9" stroke-opacity="0.6" stroke-width="1.1"/>
+  <text x="894" y="210" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#34D399">+3.4 pp (+3.8% rel) &amp; -15.7% tok vs T=1-Adapter</text>
+  <text x="894" y="228" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="500" fill="#E2E8F0">+0.8 pp (+1.6 pp strict) &amp; -1.1% tok vs Stock</text>
+  <rect x="50" y="254" width="1300" height="67" rx="8" fill="#0E1F36" opacity="0.85"/>
+  <line x1="56" y1="252" x2="1344" y2="252" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="58" y="274" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#38BDF8">Public 4-Suite Battery (Magnus 333)</text>
+  <text x="58" y="291" font-family="SF Mono, Menlo, monospace" font-size="10.4" fill="#94A3B8">n=333 @ 64K · GPQA+LCB53+Oly63+Ag19</text>
+  <text x="58" y="306" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#64748B">Public suites (Magnus base Stock: 307/333)</text>
+  <rect x="376" y="259" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="259" width="145.0" height="14.5" rx="3.5" fill="#475569"/>
+  <text x="529.0" y="270.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="500" fill="#94A3B8">92.5%  (308/333, 1.85M tok; Magnus 307/333)</text>
+  <rect x="376" y="278" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="278" width="128.0" height="14.5" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="512.0" y="289.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="600" fill="#FBBF24">90.1%  (300/333, 2.24M tok)</text>
+  <rect x="376" y="297" width="198" height="16.0" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="297" width="151.3" height="16.0" rx="3.5" fill="url(#cyanGrad)" stroke="#E0F2FE" stroke-width="1.0"/>
+  <text x="535.3" y="309.5" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="700" fill="#38BDF8">93.4%  (311/333, 1.82M tok)</text>
+  <rect x="880" y="262" width="462" height="50" rx="9" fill="#0A2233" stroke="#0EA5E9" stroke-opacity="0.6" stroke-width="1.1"/>
+  <text x="894" y="282" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#34D399">+3.3 pp (+11 tasks, -33% err) &amp; -18.5% tok vs T=1-Adapter</text>
+  <text x="894" y="300" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="500" fill="#E2E8F0">+3 tasks (-1.5% tok) vs Stock · +4 vs Magnus base</text>
+  <line x1="56" y1="324" x2="1344" y2="324" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="58" y="346" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">Agentic19 Multi-Turn Repo Fixes</text>
+  <text x="58" y="363" font-family="SF Mono, Menlo, monospace" font-size="10.4" fill="#94A3B8">n=19 · Multi-turn repo bug-fixing</text>
+  <text x="58" y="378" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#64748B">100% pass rate w/ one-third fewer tokens</text>
+  <rect x="376" y="331" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="331" width="48.8" height="14.5" rx="3.5" fill="#475569"/>
+  <text x="432.8" y="342.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="500" fill="#94A3B8">78.9%  (15/19, 195.3K tok)</text>
+  <rect x="376" y="350" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="350" width="48.8" height="14.5" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="432.8" y="361.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="600" fill="#FBBF24">78.9%  (15/19, 245.5K tok)</text>
+  <rect x="376" y="369" width="198" height="16.0" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="369" width="198.0" height="16.0" rx="3.5" fill="url(#cyanGrad)" stroke="#E0F2FE" stroke-width="1.0"/>
+  <text x="582.0" y="381.5" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="700" fill="#38BDF8">100.0% (19/19, 162.6K tok)</text>
+  <rect x="880" y="334" width="462" height="50" rx="9" fill="#0A2233" stroke="#0EA5E9" stroke-opacity="0.6" stroke-width="1.1"/>
+  <text x="894" y="354" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#34D399">+21.1 pp (+26.7% rel) · -33.8% tok vs T=1-Adp</text>
+  <text x="894" y="372" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="500" fill="#E2E8F0">+21.1 pp (+4/19 tasks) &amp; -16.8% tok vs Stock</text>
+  <line x1="56" y1="396" x2="1344" y2="396" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="58" y="418" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">GPQA Diamond Graduate Science</text>
+  <text x="58" y="435" font-family="SF Mono, Menlo, monospace" font-size="10.4" fill="#94A3B8">n=198 @ 64K · PhD science reasoning</text>
+  <text x="58" y="450" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#64748B">Stock 1214 scores 181/198 (91.4%) @ 32K</text>
+  <rect x="376" y="403" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="403" width="140.7" height="14.5" rx="3.5" fill="#475569"/>
+  <text x="524.7" y="414.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="500" fill="#94A3B8">91.9%  (182/198, 820.0K tok; 181/198 @ 32K)</text>
+  <rect x="376" y="422" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="422" width="123.0" height="14.5" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="507.0" y="433.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="600" fill="#FBBF24">89.4%  (177/198, 1,028.3K tok)</text>
+  <rect x="376" y="441" width="198" height="16.0" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="441" width="144.3" height="16.0" rx="3.5" fill="url(#cyanGrad)" stroke="#E0F2FE" stroke-width="1.0"/>
+  <text x="528.3" y="453.5" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="700" fill="#38BDF8">92.4%  (183/198, 844.1K tok)</text>
+  <rect x="880" y="406" width="462" height="50" rx="9" fill="#0A2233" stroke="#0EA5E9" stroke-opacity="0.6" stroke-width="1.1"/>
+  <text x="894" y="426" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#34D399">+3.0 pp (+6 tasks) &amp; -17.9% tok vs T=1-Adp</text>
+  <text x="894" y="444" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="500" fill="#E2E8F0">+0.5 pp (+1.0 pp vs 32K) vs Stock</text>
+  <line x1="56" y1="468" x2="1344" y2="468" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="58" y="490" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">LiveCodeBench 53 Hard Coding</text>
+  <text x="58" y="507" font-family="SF Mono, Menlo, monospace" font-size="10.4" fill="#94A3B8">n=53 @ 64K · Competitive code</text>
+  <text x="58" y="522" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#64748B">Eliminates +37% T=1-Adapter token bloat</text>
+  <rect x="376" y="475" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="475" width="145.0" height="14.5" rx="3.5" fill="#475569"/>
+  <text x="529.0" y="486.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="500" fill="#94A3B8">92.5%  (49/53, 441.5K tok; Magnus 47/53)</text>
+  <rect x="376" y="494" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="494" width="118.1" height="14.5" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="502.1" y="505.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="600" fill="#FBBF24">88.7%  (47/53, 604.7K tok)</text>
+  <rect x="376" y="513" width="198" height="16.0" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="513" width="145.0" height="16.0" rx="3.5" fill="url(#cyanGrad)" stroke="#E0F2FE" stroke-width="1.0"/>
+  <text x="529.0" y="525.5" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="700" fill="#38BDF8">92.5%  (49/53, 439.2K tok)</text>
+  <rect x="880" y="478" width="462" height="50" rx="9" fill="#0A2233" stroke="#0EA5E9" stroke-opacity="0.6" stroke-width="1.1"/>
+  <text x="894" y="498" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#34D399">+3.8 pp (+2 tasks) &amp; -27.4% tok vs T=1-Adp</text>
+  <text x="894" y="516" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="500" fill="#E2E8F0">Tied (-0.5% tok) vs 64K Stock · +2 vs Magnus</text>
+  <line x1="56" y1="540" x2="1344" y2="540" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="58" y="562" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">Dev panel26 + Unseen blind_lcb24</text>
+  <text x="58" y="579" font-family="SF Mono, Menlo, monospace" font-size="10.4" fill="#94A3B8">n=50 @ 64K · Dev 24/26 + OOD 20/24</text>
+  <text x="58" y="594" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#64748B">Evaluated w/ adaptive L35 T=3 + Halt gate</text>
+  <rect x="376" y="547" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="547" width="113.1" height="14.5" rx="3.5" fill="#475569"/>
+  <text x="497.1" y="558.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="500" fill="#94A3B8">88.0%  (44/50, 345.2K tok)</text>
+  <rect x="376" y="566" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="566" width="84.9" height="14.5" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="468.9" y="577.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="600" fill="#FBBF24">84.0%  (42/50, 339.3K tok)</text>
+  <rect x="376" y="585" width="198" height="16.0" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="585" width="113.1" height="16.0" rx="3.5" fill="url(#cyanGrad)" stroke="#E0F2FE" stroke-width="1.0"/>
+  <text x="497.1" y="597.5" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="700" fill="#38BDF8">88.0%  (44/50, 316.3K tok w/ T=3+Halt)</text>
+  <rect x="880" y="550" width="462" height="50" rx="9" fill="#0A2233" stroke="#0EA5E9" stroke-opacity="0.6" stroke-width="1.1"/>
+  <text x="894" y="570" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#34D399">+4.0 pp (+2 tasks) &amp; -6.8% tok vs T=1-Adp</text>
+  <text x="894" y="588" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="500" fill="#E2E8F0">-8.4% tok vs 64K Stock · +7.7 pp &amp; -20.6% tok @ 16K</text>
+  <line x1="56" y1="612" x2="1344" y2="612" stroke="#1E2B4A" stroke-width="1"/>
+  <text x="58" y="634" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">Olympiad Math 63 (Trade-Off Row)</text>
+  <text x="58" y="651" font-family="SF Mono, Menlo, monospace" font-size="10.4" fill="#94A3B8">n=63 @ 64K · AIME 25 + HMMT Feb 26</text>
+  <text x="58" y="666" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#64748B">Higher strict finish (60 vs 58–59), -1 fair</text>
+  <rect x="376" y="619" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="619" width="186.7" height="14.5" rx="3.5" fill="#475569"/>
+  <text x="570.7" y="630.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="500" fill="#94A3B8">98.4% fair (62/63; 59/63 strict, 395.3K tok)</text>
+  <rect x="376" y="638" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="638" width="175.4" height="14.5" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="559.4" y="649.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="600" fill="#FBBF24">96.8% fair (61/63; 58/63 strict, 360.1K tok)</text>
+  <rect x="376" y="657" width="198" height="16.0" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="657" width="164.1" height="16.0" rx="3.5" fill="url(#coralGrad)"/>
+  <text x="548.1" y="669.5" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="700" fill="#FB7185">95.2%  (60/63 fair &amp; strict, 378.0K tok)</text>
+  <rect x="880" y="622" width="462" height="50" rx="9" fill="#261321" stroke="#FB7185" stroke-opacity="0.6" stroke-width="1.1"/>
+  <text x="894" y="642" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#FB7185">-1.6 pp fair (+3.2 pp strict) vs T=1-Adp</text>
+  <text x="894" y="660" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="500" fill="#E2E8F0">-4.4% tok vs Stock (-3.2 pp fair / +1.6 pp strict)</text>
+  <rect x="40" y="716" width="1320" height="116" rx="13" fill="#11182C" stroke="#A78BFA" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="58" y="737" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.0" fill="#A78BFA">LOCAL APPLE SILICON EXTREME QUANTIZATION · FULL AXIS (0% – 100%)</text>
+  <text x="880" y="737" font-family="SF Mono, Menlo, monospace" font-size="11.5" font-weight="700" letter-spacing="1.0" fill="#A78BFA">LOW-BIT RECOVERY &amp; REASONING TOKEN SAVINGS</text>
+  <line x1="56" y1="744" x2="1344" y2="744" stroke="#243154" stroke-width="1"/>
+  <line x1="376.0" y1="748" x2="376.0" y2="813" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="376.0" y="826" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.2" fill="#64748B">0%</text>
+  <line x1="425.5" y1="748" x2="425.5" y2="813" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="425.5" y="826" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.2" fill="#64748B">25%</text>
+  <line x1="475.0" y1="748" x2="475.0" y2="813" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="475.0" y="826" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.2" fill="#64748B">50%</text>
+  <line x1="524.5" y1="748" x2="524.5" y2="813" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="524.5" y="826" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.2" fill="#64748B">75%</text>
+  <line x1="574.0" y1="748" x2="574.0" y2="813" stroke="#1E2B4A" stroke-width="1" stroke-dasharray="3,4"/>
+  <text x="574.0" y="826" text-anchor="middle" font-family="SF Mono, Menlo, monospace" font-size="10.2" fill="#64748B">100%</text>
+  <text x="58" y="768" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F8FAFC">Local Mac 2.7-Bit STQ (disc6)</text>
+  <text x="58" y="785" font-family="SF Mono, Menlo, monospace" font-size="10.4" fill="#94A3B8">n=6 · Sushi 1.11.2 · Hardest Tasks</text>
+  <text x="58" y="800" font-family="SF Pro Display, -apple-system, Helvetica Neue, Arial, sans-serif" font-size="11.0" fill="#64748B">128 GB M5 Max MacBook Pro local eval</text>
+  <rect x="376" y="752" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="752" width="33.1" height="14.5" rx="3.5" fill="#475569"/>
+  <text x="417.1" y="763.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="500" fill="#94A3B8">16.7%  (1/6, 65.7K rtok)</text>
+  <rect x="376" y="771" width="198" height="14.5" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="771" width="99.0" height="14.5" rx="3.5" fill="url(#amberGrad)"/>
+  <text x="483.0" y="782.0" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="600" fill="#FBBF24">50.0%  (3/6, 60.8K rtok)</text>
+  <rect x="376" y="790" width="198" height="16.0" rx="3.5" fill="#18233E" opacity="0.65"/>
+  <rect x="376" y="790" width="164.9" height="16.0" rx="3.5" fill="url(#violetGrad)" stroke="#EDE9FE" stroke-width="1.0"/>
+  <text x="548.9" y="802.5" font-family="SF Mono, Menlo, monospace" font-size="10.7" font-weight="700" fill="#A78BFA">83.3%  (5/6, 42.1K rtok)</text>
+  <rect x="880" y="755" width="462" height="50" rx="9" fill="#171332" stroke="#A78BFA" stroke-opacity="0.65" stroke-width="1.1"/>
+  <text x="894" y="775" font-family="SF Mono, Menlo, monospace" font-size="11.2" font-weight="700" fill="#34D399">+33.3 pp (+66.7% rel) &amp; -30.6% tok vs T=1-Adp</text>
+  <text x="894" y="793" font-family="SF Mono, Menlo, monospace" font-size="10.8" font-weight="500" fill="#E2E8F0">+66.7 pp (5x) &amp; -35.8% tok vs Stock</text>
+
+  <!-- Editorial Footer -->
+  <line x1="40" y1="842" x2="1360" y2="842" stroke="#243154" stroke-width="1"/>
+  <text x="40" y="864" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#64748B">All Cloud FP8 suites evaluated at uniform 64K max_tokens · Same-Adapter T=1 loads identical 135 MiB LoRA sidecar with recurrence disabled</text>
+  <text x="1360" y="864" text-anchor="end" font-family="SF Mono, Menlo, monospace" font-size="11.5" fill="#94A3B8">github.com/jasontitus/layerstream</text>
+</svg>

@@ -1,0 +1,20 @@
+{
+  "model": "DeepSeek-V4.1-Flash-1214",
+  "adapter": "/Users/jasontitus/experiments/layerstream/local_loop_1214/make_loop_win_v2/step3_phasegate_halthead/bundles/step5_s180_7site_r24_coda4_halt",
+  "cloud_fp8_64k": {
+    "our_looped_t2_pg": "24/26",
+    "our_looped_t3_pg_halt050": "24/26 (170,683 tok)",
+    "matched_t1_same_adapter": "23/26 (+1 pure recurrence win)",
+    "unlooped_stock_t1": "24/26 (tie at 64K)"
+  },
+  "cloud_fp8_16k": {
+    "our_looped_t2_pg": "22/26 (+2 win over unlooped)",
+    "our_looped_t3_pg_halt050": "21/26 (+1 win over unlooped)",
+    "unlooped_stock_t1": "20/26"
+  },
+  "local_sushi_stq_2_7bpw_disc6_uncapped": {
+    "our_looped_t2_pg": "5/6 (42,145 rtok \u2014 +2 over matched T=1, +4 over unlooped)",
+    "matched_t1_same_adapter": "3/6 (60,770 rtok)",
+    "unlooped_stock_t1": "1/6 (65,669 rtok)"
+  }
+}

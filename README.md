@@ -86,6 +86,18 @@ LayerStream trains and evaluates hardware-grounded code and GPU shader optimizat
 - **Schema-Validated Optimization Trace IR (`xray.ir.v1`) & Multi-Engine Harvester:** [`src/layerstream/xray_ir.py`](src/layerstream/xray_ir.py) and [`scripts/harvest_xray_ir_vault.py`](scripts/harvest_xray_ir_vault.py) — converts execution-verified `cpu-xray`/`metal-xray` wins, `kbench` ground-truth teachers, and incremental upstream optimization commits (`Sushi`, `TensorFold`, `Strata`, `mlx-serve`, `MLX`, `llama.cpp`, `PyTorch`) into decontaminated `xray.ir.v1` training traces.
 - **RunPod Multi-GPU `vLLM` Evaluation Runbook & Driver:** [`docs/runpod_vllm_eval_runbook.md`](docs/runpod_vllm_eval_runbook.md) and [`scripts/run_runpod_vllm_xray_eval.py`](scripts/run_runpod_vllm_xray_eval.py).
 
+## Looped DeepSeek-V4.1-Flash-1214 (`<think>` Phase-Gated Recurrent Sidecar · Uniform `64K` + Same-Adapter `T=1` Benchmark)
+
+Trained locally in **`5.5 hours` (`180` steps, `82.3 GB` peak RAM, `$0` cloud training cost)** on a single 128 GB M5 Max MacBook Pro using boundary-20 (`b20`) cached stems + differentiable `loop_cd_vjp` (`ω=0.30`) + MoE router-drift telemetry (`0.925` top-6 expert Jaccard), our **`135 MiB` (`35.4M`-param, `0.0064%` of `552B`)** `wo_a`-free 7-site `r=24` (`L24–35` core + `L36–39` coda + `L35` halting head) sidecar beats **both** unmodified Stock `1214` (`T=1`) **and** Unlooped `T=1` running the exact same adapter across **`383` Cloud Native-FP8 tasks under a uniform `64K` (`65,536`-token) window** and **local `2.7-bit STQ` on Apple Silicon**:
+
+- **Beats Unlooped `T=1` w/ the Exact Same Adapter (`DSV41_LOOP_CONTROL_T1=1`):** **`355/383` (`92.69%`) vs `342/383` (`89.30%`)** — **`+3.39 pp` (`+3.8%` relative lift / `-31.7%` error reduction, `+13` to `+16` tasks) in `-15.7%` fewer tokens** (`2.17M` vs `2.58M`; **`311/333` vs `300/333` [`+3.30 pp`, `-18.5%` tokens]** on the 4-suite public battery).
+- **Beats Unmodified Stock `1214` (`T=1`) @ Uniform `64K`:** **`355/383` (`92.69%`) vs `352/383` (`91.91%` fair / `349/383` strict)** (`+3` to `+6` net tasks, **`-1.0%` fewer tokens**), including **`19/19` (`100.0%`) on `Agentic19` multi-turn repo debugging** (`+21.05 pp` / `+26.7%` lift, `-16.8%` tokens vs Stock and `-33.8%` tokens vs `T=1`-Adapter) and **`183/198` (`92.42%`) on `GPQA Diamond`**.
+- **Local `2.7-Bit STQ` (`Sushi 1.11.2` on 128 GB M5 Max):** **`5/6` (`83.3%`)** vs `3/6` `T=1`-Adapter (`+33.3 pp`, `-30.6%` tok) vs `1/6` Stock (`5×` pass rate, `-35.8%` tok) on `disc6` Hard, and **`23/26` (`88.5%`)** vs `20/26` `T=1`-Adapter (`+11.5 pp`, `-21.1%` tok) vs `19/26` Stock (`+15.4 pp`, `-22.6%` tok) on `panel26`.
+- **Links & Reproducible Artifacts:**
+  - **Blog Post:** [Looped DeepSeek-V4.1-Flash-1214: Beating Both Stock and Unlooped Same-Adapter T=1 Under a Uniform 64K Window](https://blog.tiltastech.com/projects/looped-deepseek-v41-1214-recurrent-depth/) ([source](docs/blog/03-looped-deepseek-v41-1214.md) · [launch tweets](docs/blog/04-looped-deepseek-v41-1214-tweets.md))
+  - **Hugging Face Weights & Hopper/Blackwell `vllm_loop_next` Plugin (MIT):** [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214)
+  - **Raw `64K` JSON Summaries & Chart Generator:** [`docs/benchmarks/looped_deepseek_1214/`](docs/benchmarks/looped_deepseek_1214/) · [`scripts/generate_dsv41_1214_loop_charts.py`](scripts/generate_dsv41_1214_loop_charts.py) · [`scripts/run_runpod_looped_eval_1214.py`](scripts/run_runpod_looped_eval_1214.py)
+
 ## Core CLI Reference
 
 ```bash
