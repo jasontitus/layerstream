@@ -285,8 +285,8 @@ def call_chat_completion(
     messages: list[dict[str, str]],
     temperature: float,
     reasoning_effort: str | None = "medium",
-    max_tokens: int = 32768,
-    timeout_s: int = 300,
+    max_tokens: int = 18432,
+    timeout_s: int = 150,
 ) -> tuple[str, str]:
     """Return `(reasoning_content, content)` from an OpenAI-compatible `/v1/chat/completions` endpoint."""
     url = api_base.rstrip("/") + "/chat/completions"
@@ -303,7 +303,7 @@ def call_chat_completion(
         headers["Authorization"] = f"Bearer {api_key}"
 
     last_err = ""
-    for attempt in range(3):
+    for attempt in range(2):
         try:
             req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
@@ -502,7 +502,7 @@ def score_batch_on_m5_max(
             f"else \"$PY_USE\" {remote_root}/m5_metal41_kbench_scorer.py {remote_root}/kbench {rem_in} {rem_out}; fi; "
             f"rm -f {rem_in}"
         )
-        subprocess.run(["ssh", "-o", "BatchMode=yes", m5_host, rem_cmd], check=True, timeout=600)
+        subprocess.run(["ssh", "-o", "BatchMode=yes", m5_host, rem_cmd], check=True, timeout=1200)
         subprocess.run(["scp", "-q", f"{m5_host}:{rem_out}", str(out_p)], check=True, timeout=30)
         subprocess.run(["ssh", "-o", "BatchMode=yes", m5_host, f"rm -f {rem_out}"], check=False, timeout=15)
 
@@ -621,7 +621,7 @@ def main() -> int:
     ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
     ap.add_argument("--k-rollouts", type=int, default=12, help="Parallel rollouts per task (default k=12 temperature + reasoning_effort ladder)")
     ap.add_argument("--max-tasks", type=int, default=80)
-    ap.add_argument("--wave-size", type=int, default=4, help="Tasks per concurrent generation + M5 Max locked scoring wave")
+    ap.add_argument("--wave-size", type=int, default=2, help="Tasks per concurrent generation + M5 Max locked scoring wave")
     ap.add_argument("--min-speedup", type=float, default=1.20)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--hf-stage-dir", type=Path, default=None, help="Optional staged HF dataset dir for periodic live uploads")
