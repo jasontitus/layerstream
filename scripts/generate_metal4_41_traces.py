@@ -521,7 +521,7 @@ def ensure_m5_remote_scorer(m5_host: str) -> str:
     # Sync ONLY task definitions + kbench.py (<2 MB, exclude huge teacher* dirs) so M5 Max has all 640+ tasks!
     subprocess.run(
         [
-            "rsync", "-az",
+            "rsync", "-azL",
             "--exclude", "teacher*",
             "--exclude", "__pycache__",
             "--exclude", ".git",
@@ -643,7 +643,8 @@ def _sync_to_hf_dataset_locked(
             if r["id"] not in existing_ids:
                 existing_ids.add(r["id"])
                 line = _scrub_public_line(json.dumps(r, ensure_ascii=False)) + "\n"
-                mf.write(line)
+                if r.get("domain") in ("metal4_mpp_msl", "metal4_1_nax_msl"):
+                    mf.write(line)
                 ef.write(line)
                 added += 1
 
@@ -778,7 +779,9 @@ def main() -> int:
     pending = [w for w in work_queue if w["work_id"] not in completed_ids]
     remote_root = ensure_m5_remote_scorer(args.m5_host)
     is_local_sushi = _is_local_or_private_lan_url(args.api_base)
-    send_effort = ("deepinfra" in args.api_base) or is_local_sushi
+    # Note: local Sushi 1.11.2 models (especially Mistral 5) reject non-whitelisted `reasoning_effort="medium"` with HTTP 400,
+    # whereas `reasoning_budget_tokens` works universally across all Sushi models in-stream!
+    send_effort = ("deepinfra" in args.api_base) and not is_local_sushi
     gen_model_label = args.generator_tag.strip() or args.model
 
     print(
@@ -837,24 +840,24 @@ def main() -> int:
         t_wave0 = time.time()
 
         # 1. Parallel Turn-1 SDK-grounded rollouts (wave_size * k_rollouts concurrent requests)
-        gen_jobs: list[tuple[dict[str, Any], int, str | None, float, str, str]] = []
+        gen_jobs: list[tuple[dict[str, Any], int, str | None, int | None, float, str, str]] = []
         for item in wave:
             distilled_p, grounded_p = build_distilled_and_grounded_prompts(item)
             for s_idx, (r_eff, temp) in enumerate(rollout_schedule):
-                gen_jobs.append((item, s_idx, (r_eff if send_effort else None), temp, distilled_p, grounded_p))
+                rbud = (
+                    (min(1792, args.sushi_reasoning_budget) if r_eff == "low" else args.sushi_reasoning_budget)
+                    if (is_local_sushi and args.sushi_reasoning_budget > 0)
+                    else None
+                )
+                gen_jobs.append((item, s_idx, (r_eff if send_effort else None), rbud, temp, distilled_p, grounded_p))
 
         rollouts_by_wid: dict[str, list[dict[str, Any]]] = {w["work_id"]: [] for w in wave}
         score_batch: list[dict[str, Any]] = []
 
-        def _gen_or_cached(req_id: str, messages: list[dict[str, str]], r_eff: str | None, temp: float) -> tuple[str, str, bool]:
+        def _gen_or_cached(req_id: str, messages: list[dict[str, str]], r_eff: str | None, rbud: int | None, temp: float) -> tuple[str, str, bool]:
             if req_id in rollout_cache and rollout_cache[req_id][1].strip():
                 rc0, ans0 = rollout_cache[req_id]
                 return rc0, ans0, True
-            rbudget = (
-                (min(1792, args.sushi_reasoning_budget) if r_eff == "low" else args.sushi_reasoning_budget)
-                if (is_local_sushi and args.sushi_reasoning_budget > 0)
-                else None
-            )
             rc0, ans0 = call_chat_completion(
                 api_base=args.api_base,
                 api_key=api_key,
@@ -862,7 +865,7 @@ def main() -> int:
                 messages=messages,
                 temperature=temp,
                 reasoning_effort=r_eff,
-                reasoning_budget_tokens=rbudget,
+                reasoning_budget_tokens=rbud,
                 max_tokens=args.max_tokens,
                 timeout_s=args.request_timeout,
                 gpu_lock_gen_host=args.gpu_lock_gen_host,
@@ -876,9 +879,10 @@ def main() -> int:
                     f"{item['work_id']}__t1_s{s_idx}",
                     [{"role": "system", "content": sys_msg}, {"role": "user", "content": grounded_p}],
                     r_eff,
+                    rbud,
                     temp,
                 ): (item, s_idx, distilled_p, grounded_p)
-                for (item, s_idx, r_eff, temp, distilled_p, grounded_p) in gen_jobs
+                for (item, s_idx, r_eff, rbud, temp, distilled_p, grounded_p) in gen_jobs
             }
             with rollout_cache_p.open("a", encoding="utf-8") as cache_wf:
                 for fut in concurrent.futures.as_completed(futs):
@@ -1019,8 +1023,10 @@ def main() -> int:
                 w_sps = [float(x) for x in (sc.get("workload_speedups") or [sc.get("speedup", 0.0)])]
                 sp_med = float(sc.get("speedup") or 0.0)
                 sp_min = min(w_sps) if w_sps else sp_med
-                if sc.get("status") == "correct" and ok_feature and sp_med >= args.min_speedup and sp_min >= 0.94:
-                    valid_cands.append((sp_med, sp_min, code_str, disp_dict, r, sc))
+                # Prefer target Metal 4.0 / 4.1 MPP winners (tier=1), but never discard a verified >=min_speedup Metal 3.1 / simdgroup_matrix winner (tier=0 -> saved to elite_sft + xray_ir_v1_vault)!
+                if sc.get("status") == "correct" and sp_med >= args.min_speedup and sp_min >= 0.94:
+                    feat_tier = 1 if ok_feature else 0
+                    valid_cands.append((feat_tier, sp_med, sp_min, code_str, disp_dict, r, sc))
                 else:
                     rejected_cands.append((sp_med, code_str, disp_dict, r, sc))
 
@@ -1041,8 +1047,8 @@ def main() -> int:
                 print(f"  [no-champion] {wid} ({item['target_std']}): {statuses}", flush=True)
                 continue
 
-            valid_cands.sort(key=lambda x: x[0], reverse=True)
-            best_sp, best_min_sp, champ_code, champ_disp, champ_r, champ_sc = valid_cands[0]
+            valid_cands.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            _, best_sp, best_min_sp, champ_code, champ_disp, champ_r, champ_sc = valid_cands[0]
             det_std, domain, arch = classify_metal_shader_standard(champ_code, portable_apple9_verified=(not want_41))
 
             # Build optional 2-turn trajectory from either Turn-1 -> Turn-2 repair OR slower correct candidate -> fastest champion!
@@ -1063,8 +1069,8 @@ def main() -> int:
                         speedup_x=float(d_sc.get("speedup") or 0.0) if d_sc.get("status") == "correct" else None,
                     )
                 )
-            elif len(valid_cands) >= 2 and best_sp >= valid_cands[-1][0] * 1.15:
-                slow_sp, _, slow_code, slow_disp, _, _ = valid_cands[-1]
+            elif len(valid_cands) >= 2 and best_sp >= valid_cands[-1][1] * 1.15:
+                _, slow_sp, _, slow_code, slow_disp, _, _ = valid_cands[-1]
                 traj.append(
                     TrajectoryAttemptIR(
                         attempt_idx=1,
