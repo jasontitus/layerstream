@@ -143,6 +143,7 @@ Reads a JSONL of `{req_id, task_id, target_std, response_text}` and writes `{req
 """
 from __future__ import annotations
 
+import concurrent.futures
 import glob
 import importlib
 import json
@@ -150,6 +151,7 @@ import os
 from pathlib import Path
 import plistlib
 import sys
+import tempfile
 
 os.environ["DEVELOPER_DIR"] = "/Applications/Xcode.app/Contents/Developer"
 _plists = sorted(
@@ -204,11 +206,22 @@ def _patched_metal_std(src: str) -> str:
 kb._metal_std = _patched_metal_std
 
 tasks_map = getattr(kb, "TASKS", {})
+raw_items = [json.loads(ln) for ln in IN_JSONL.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+# Pre-compile all candidate shaders concurrently across M5 Max CPU cores into kb.CACHE before serialized GPU ABBA timing!
+def _precompile_one(it: dict) -> None:
+    try:
+        src, _, _ = kb.extract_answer(it["response_text"])
+        with tempfile.TemporaryDirectory() as td:
+            kb.compile_metal(src, Path(td), "pre")
+    except Exception:
+        pass
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pre_pool:
+    list(pre_pool.map(_precompile_one, raw_items))
+
 results = []
-for ln in IN_JSONL.read_text(encoding="utf-8").splitlines():
-    if not ln.strip():
-        continue
-    item = json.loads(ln)
+for item in raw_items:
     req_id = item["req_id"]
     tid = item["task_id"]
     resp_txt = item["response_text"]
