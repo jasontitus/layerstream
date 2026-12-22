@@ -307,7 +307,8 @@ def call_chat_completion(
     messages: list[dict[str, str]],
     temperature: float,
     reasoning_effort: str | None = None,
-    max_tokens: int = 8192,
+    reasoning_budget_tokens: int | None = None,
+    max_tokens: int = 10240,
     timeout_s: int = 480,
     gpu_lock_gen_host: str = "",
 ) -> tuple[str, str]:
@@ -325,6 +326,8 @@ def call_chat_completion(
     }
     if reasoning_effort:
         payload["reasoning_effort"] = reasoning_effort
+    if reasoning_budget_tokens and reasoning_budget_tokens > 0:
+        payload["reasoning_budget_tokens"] = int(reasoning_budget_tokens)
 
     if gpu_lock_gen_host:
         local_port = urllib.parse.urlparse(api_base).port or 50543
@@ -705,7 +708,8 @@ def main() -> int:
     ap.add_argument("--min-speedup", type=float, default=1.20)
     ap.add_argument("--max-gen-workers", type=int, default=1, help="Max concurrent generation HTTP requests (1 for local single-stream Sushi KV-prefix reuse)")
     ap.add_argument("--request-timeout", type=int, default=600, help="Per-rollout HTTP timeout in seconds")
-    ap.add_argument("--max-tokens", type=int, default=8192, help="Max completion tokens per rollout")
+    ap.add_argument("--max-tokens", type=int, default=10240, help="Max completion tokens per rollout")
+    ap.add_argument("--sushi-reasoning-budget", type=int, default=2560, help="Max `<think>` reasoning_budget_tokens sent to local Sushi 1.11.2 so novel Metal 4.1 prompts never hit [length] truncation")
     ap.add_argument("--reverse-queue", action="store_true", help="Work back-to-front (N-1 -> 0)")
     ap.add_argument("--middle-out", action="store_true", help="Work middle-out (N//2 alternating outward) so a 3rd local machine never collides with front or back workers")
     ap.add_argument("--gpu-lock-gen-host", default="", help="Acquire `/tmp/sushi-gpu.lock.d` on this SSH host during each local rollout so generation yields cleanly to kbench ABBA GPU timing")
@@ -773,7 +777,8 @@ def main() -> int:
     completed_ids = _read_all_completed()
     pending = [w for w in work_queue if w["work_id"] not in completed_ids]
     remote_root = ensure_m5_remote_scorer(args.m5_host)
-    send_effort = "deepinfra" in args.api_base
+    is_local_sushi = _is_local_or_private_lan_url(args.api_base)
+    send_effort = ("deepinfra" in args.api_base) or is_local_sushi
     gen_model_label = args.generator_tag.strip() or args.model
 
     print(
@@ -845,6 +850,11 @@ def main() -> int:
             if req_id in rollout_cache and rollout_cache[req_id][1].strip():
                 rc0, ans0 = rollout_cache[req_id]
                 return rc0, ans0, True
+            rbudget = (
+                (min(1792, args.sushi_reasoning_budget) if r_eff == "low" else args.sushi_reasoning_budget)
+                if (is_local_sushi and args.sushi_reasoning_budget > 0)
+                else None
+            )
             rc0, ans0 = call_chat_completion(
                 api_base=args.api_base,
                 api_key=api_key,
@@ -852,6 +862,7 @@ def main() -> int:
                 messages=messages,
                 temperature=temp,
                 reasoning_effort=r_eff,
+                reasoning_budget_tokens=rbudget,
                 max_tokens=args.max_tokens,
                 timeout_s=args.request_timeout,
                 gpu_lock_gen_host=args.gpu_lock_gen_host,
@@ -958,6 +969,7 @@ def main() -> int:
                         ],
                         temperature=r_temp,
                         reasoning_effort=r_eff2,
+                        reasoning_budget_tokens=(args.sushi_reasoning_budget if (is_local_sushi and args.sushi_reasoning_budget > 0) else None),
                         max_tokens=args.max_tokens,
                         timeout_s=args.request_timeout,
                         gpu_lock_gen_host=args.gpu_lock_gen_host,
