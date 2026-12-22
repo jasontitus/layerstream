@@ -284,17 +284,20 @@ def call_chat_completion(
     model: str,
     messages: list[dict[str, str]],
     temperature: float,
-    max_tokens: int = 12288,
-    timeout_s: int = 240,
+    reasoning_effort: str | None = "medium",
+    max_tokens: int = 32768,
+    timeout_s: int = 300,
 ) -> tuple[str, str]:
     """Return `(reasoning_content, content)` from an OpenAI-compatible `/v1/chat/completions` endpoint."""
     url = api_base.rstrip("/") + "/chat/completions"
-    payload = {
+    payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "temperature": temperature,
         "max_tokens": max_tokens,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     headers = {"Content-Type": "application/json", "User-Agent": "layerstream-metal41-factory/1.0"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
@@ -392,19 +395,21 @@ def discover_decontaminated_m4_and_m41_work_queue(
     front_names = {"matmul_prefill_f16", "qmatmul_q8_0", "scaled_mm_fp8_f16_mtl4", "gather_mm_sorted_f16_mtl4"}
     work_items.sort(key=lambda w: (0 if w["task_id"] in front_names else 1, w["work_id"]))
 
-    # Also add explicit Metal 4.1 dual-target jobs on up to 10 native `*_mtl4` / `matmul_prefill` tasks so models learn BOTH 4.0 and 4.1 on identical tasks!
+    # Also add dual-target jobs on up to 10 native `*_mtl4` / `matmul_prefill` tasks so models learn BOTH 4.0 and 4.1 on identical tasks!
     for t_obj in native_m4_tasks[: min(10, max_tasks)]:
         tid = str(t_obj.name)
-        wid_41 = f"{tid}__metal4_1"
-        if not any(w["work_id"] == wid_41 for w in work_items):
-            work_items.append({
-                "work_id": wid_41,
-                "task_id": tid,
-                "target_std": "metal4.1",
-                "family": str(getattr(t_obj, "family", "matmul")),
-                "base_prompt": str(build_prompt(t_obj, with_profile=False)),
-                "baseline_code": str(getattr(t_obj, "source", "") or ""),
-            })
+        for dual_std in ("metal4.0", "metal4.1"):
+            wid_dual = f"{tid}__{dual_std.replace('.', '_')}"
+            if not any(w["work_id"] == wid_dual for w in work_items):
+                work_items.append({
+                    "work_id": wid_dual,
+                    "task_id": tid,
+                    "target_std": dual_std,
+                    "family": str(getattr(t_obj, "family", "matmul")),
+                    "base_prompt": str(build_prompt(t_obj, with_profile=False)),
+                    "baseline_code": str(getattr(t_obj, "source", "") or ""),
+                })
+    work_items.sort(key=lambda w: (0 if w["task_id"] in front_names else 1, w["work_id"]))
 
     return work_items, all_protected_ids, protected_8grams
 
@@ -614,9 +619,9 @@ def main() -> int:
     ap.add_argument("--m5-host", default="192.168.71.52")
     ap.add_argument("--api-base", default="https://api.deepinfra.com/v1/openai")
     ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
-    ap.add_argument("--k-rollouts", type=int, default=4)
+    ap.add_argument("--k-rollouts", type=int, default=12, help="Parallel rollouts per task (default k=12 temperature + reasoning_effort ladder)")
     ap.add_argument("--max-tasks", type=int, default=80)
-    ap.add_argument("--wave-size", type=int, default=6, help="Tasks per concurrent generation + M5 Max locked scoring wave")
+    ap.add_argument("--wave-size", type=int, default=4, help="Tasks per concurrent generation + M5 Max locked scoring wave")
     ap.add_argument("--min-speedup", type=float, default=1.20)
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--hf-stage-dir", type=Path, default=None, help="Optional staged HF dataset dir for periodic live uploads")
@@ -663,7 +668,23 @@ def main() -> int:
         flush=True,
     )
 
-    temps = [0.15, 0.35, 0.55, 0.75, 0.25, 0.65][: max(1, args.k_rollouts)]
+    rollout_ladder = [
+        ("low", 0.10),
+        ("low", 0.25),
+        ("low", 0.45),
+        ("low", 0.65),
+        ("medium", 0.15),
+        ("medium", 0.25),
+        ("medium", 0.35),
+        ("medium", 0.45),
+        ("medium", 0.55),
+        ("medium", 0.65),
+        ("medium", 0.75),
+        ("medium", 0.85),
+    ]
+    while len(rollout_ladder) < max(1, args.k_rollouts):
+        rollout_ladder.extend(rollout_ladder)
+    rollout_schedule = rollout_ladder[: max(1, args.k_rollouts)]
     sys_msg = (
         "You are a principal Apple Silicon GPU kernel engineer specializing in Metal 4.0 and Metal 4.1 "
         "(`MetalPerformancePrimitives` `mpp::tensor_ops::matmul2d` and M5 NAX `cooperative_tensor`). "
@@ -684,17 +705,17 @@ def main() -> int:
         t_wave0 = time.time()
 
         # 1. Parallel Turn-1 SDK-grounded rollouts (wave_size * k_rollouts concurrent requests)
-        gen_jobs: list[tuple[dict[str, Any], int, float, str, str]] = []
+        gen_jobs: list[tuple[dict[str, Any], int, str, float, str, str]] = []
         for item in wave:
             distilled_p, grounded_p = build_distilled_and_grounded_prompts(item)
-            for s_idx, temp in enumerate(temps):
-                gen_jobs.append((item, s_idx, temp, distilled_p, grounded_p))
+            for s_idx, (r_eff, temp) in enumerate(rollout_schedule):
+                gen_jobs.append((item, s_idx, r_eff, temp, distilled_p, grounded_p))
 
         rollouts_by_wid: dict[str, list[dict[str, Any]]] = {w["work_id"]: [] for w in wave}
         score_batch: list[dict[str, Any]] = []
 
-        def _gen_or_cached(req_id: str, messages: list[dict[str, str]], temp: float) -> tuple[str, str, bool]:
-            if req_id in rollout_cache:
+        def _gen_or_cached(req_id: str, messages: list[dict[str, str]], r_eff: str, temp: float) -> tuple[str, str, bool]:
+            if req_id in rollout_cache and rollout_cache[req_id][1].strip():
                 rc0, ans0 = rollout_cache[req_id]
                 return rc0, ans0, True
             rc0, ans0 = call_chat_completion(
@@ -703,18 +724,20 @@ def main() -> int:
                 model=args.model,
                 messages=messages,
                 temperature=temp,
+                reasoning_effort=r_eff,
             )
             return rc0, ans0, False
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(gen_jobs))) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(gen_jobs))) as pool:
             futs = {
                 pool.submit(
                     _gen_or_cached,
                     f"{item['work_id']}__t1_s{s_idx}",
                     [{"role": "system", "content": sys_msg}, {"role": "user", "content": grounded_p}],
+                    r_eff,
                     temp,
                 ): (item, s_idx, distilled_p, grounded_p)
-                for (item, s_idx, temp, distilled_p, grounded_p) in gen_jobs
+                for (item, s_idx, r_eff, temp, distilled_p, grounded_p) in gen_jobs
             }
             with rollout_cache_p.open("a", encoding="utf-8") as cache_wf:
                 for fut in concurrent.futures.as_completed(futs):
@@ -723,7 +746,7 @@ def main() -> int:
                     req_id = f"{wid}__t1_s{s_idx}"
                     try:
                         rc_txt, ans_txt, was_cached = fut.result()
-                        if not was_cached:
+                        if not was_cached and (ans_txt or "").strip():
                             rollout_cache[req_id] = (rc_txt, ans_txt)
                             cache_wf.write(json.dumps({"req_id": req_id, "reasoning": rc_txt, "answer": ans_txt}) + "\n")
                             cache_wf.flush()
@@ -783,13 +806,13 @@ def main() -> int:
                     "Fix the root cause while preserving exact `1x1` and prime/odd ragged tail correctness, "
                     "and output one complete ```metal``` block and one ```json``` dispatch block."
                 )
-                for r_idx, r_temp in enumerate((0.2, 0.45)):
-                    repair_jobs.append((item, draft_r, draft_sc, fb_txt, r_idx, r_temp))
+                for r_idx, (r_eff2, r_temp) in enumerate((("low", 0.2), ("medium", 0.35), ("medium", 0.55))):
+                    repair_jobs.append((item, draft_r, draft_sc, fb_txt, r_idx, r_eff2, r_temp))
 
         if repair_jobs:
             t2_score_batch = []
             t2_meta: dict[str, tuple[dict, dict, dict, str, str, str, tuple[str, dict] | None]] = {}
-            with concurrent.futures.ThreadPoolExecutor(max_workers=min(12, len(repair_jobs))) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(repair_jobs))) as pool:
                 futs2 = {
                     pool.submit(
                         call_chat_completion,
@@ -803,8 +826,9 @@ def main() -> int:
                             {"role": "user", "content": fb_txt},
                         ],
                         temperature=r_temp,
+                        reasoning_effort=r_eff2,
                     ): (item, draft_r, draft_sc, fb_txt, r_idx)
-                    for (item, draft_r, draft_sc, fb_txt, r_idx, r_temp) in repair_jobs
+                    for (item, draft_r, draft_sc, fb_txt, r_idx, r_eff2, r_temp) in repair_jobs
                 }
                 for fut in concurrent.futures.as_completed(futs2):
                     item, draft_r, draft_sc, fb_txt, r_idx = futs2[fut]
