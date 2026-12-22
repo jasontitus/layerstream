@@ -1,0 +1,443 @@
+{
+  "completed_at": "2026-12-19T23:34:12-0800",
+  "tournament_selection": {
+    "selected_at": "2026-12-18T17:16:37-0800",
+    "winner_arm": "arm_b_concise_repair_antistall",
+    "winner_hypothesis": "Concise (5.2k median tok) + 81.4% Turn-2/3 X-Ray tool-feedback repairs, unsuppressed </think> (lr=3.5e-5, kl=0.05 ret-only)",
+    "dev_probe_scores": {
+      "stock_1214_t1": {
+        "arm": "stock_1214_t1",
+        "total_dev_tasks": 4,
+        "total_passed": 0,
+        "metal_dev_passed": 0,
+        "metal_dev_correct": 1,
+        "cpu_dev_passed": 0,
+        "total_length_spins": 2,
+        "eliminated_early": false,
+        "metal_tasks": {
+          "cast_f32_to_f16": {
+            "passed": false,
+            "correct": true,
+            "status": "parse_error",
+            "speedup": 0.0,
+            "finish_reason": "length",
+            "completion_tokens": 12288
+          },
+          "exl3_gateup_tsum_planes_n32": {
+            "passed": false,
+            "correct": false,
+            "status": "parse_error",
+            "speedup": 0.0,
+            "finish_reason": "length",
+            "completion_tokens": 12288
+          }
+        },
+        "cpu_tasks": {
+          "cpux_r4_crc16_bitwise": {
+            "suite": "c11",
+            "passed": false,
+            "winning_turn": null,
+            "speedup": null,
+            "hit_length_spin": false
+          },
+          "cpux_rs_r4_crc32c_bitwise": {
+            "suite": "rust",
+            "passed": false,
+            "winning_turn": null,
+            "speedup": null,
+            "hit_length_spin": false
+          }
+        }
+      },
+      "arm_b_concise_repair_antistall": {
+        "arm": "arm_b_concise_repair_antistall",
+        "total_dev_tasks": 4,
+        "total_passed": 0,
+        "metal_dev_passed": 0,
+        "metal_dev_correct": 1,
+        "cpu_dev_passed": 0,
+        "total_length_spins": 3,
+        "eliminated_early": false,
+        "metal_tasks": {
+          "cast_f32_to_f16": {
+            "passed": false,
+            "correct": true,
+            "status": "parse_error",
+            "speedup": 0.0,
+            "finish_reason": "length",
+            "completion_tokens": 8192
+          },
+          "exl3_gateup_tsum_planes_n32": {
+            "passed": false,
+            "correct": false,
+            "status": "parse_error",
+            "speedup": 0.0,
+            "finish_reason": "length",
+            "completion_tokens": 8192
+          }
+        },
+        "cpu_tasks": {
+          "cpux_r4_crc16_bitwise": {
+            "suite": "c11",
+            "passed": false,
+            "winning_turn": null,
+            "speedup": null,
+            "hit_length_spin": false
+          },
+          "cpux_rs_r4_crc32c_bitwise": {
+            "suite": "rust",
+            "passed": false,
+            "winning_turn": null,
+            "speedup": null,
+            "hit_length_spin": false
+          }
+        }
+      },
+      "arm_c_highdose_surgical": {
+        "arm": "arm_c_highdose_surgical",
+        "total_dev_tasks": 4,
+        "total_passed": 0,
+        "metal_dev_passed": 0,
+        "metal_dev_correct": 1,
+        "cpu_dev_passed": 0,
+        "total_length_spins": 3,
+        "eliminated_early": false,
+        "metal_tasks": {
+          "cast_f32_to_f16": {
+            "passed": false,
+            "correct": true,
+            "status": "correct",
+            "speedup": 1.0248,
+            "finish_reason": "stop",
+            "completion_tokens": 1376
+          },
+          "exl3_gateup_tsum_planes_n32": {
+            "passed": false,
+            "correct": false,
+            "status": "parse_error",
+            "speedup": 0.0,
+            "finish_reason": "length",
+            "completion_tokens": 8192
+          }
+        },
+        "cpu_tasks": {
+          "cpux_r4_crc16_bitwise": {
+            "suite": "c11",
+            "passed": false,
+            "winning_turn": null,
+            "speedup": null,
+            "hit_length_spin": false
+          },
+          "cpux_rs_r4_crc32c_bitwise": {
+            "suite": "rust",
+            "passed": false,
+            "winning_turn": null,
+            "speedup": null,
+            "hit_length_spin": false
+          }
+        }
+      },
+      "arm_a_balanced": {
+        "arm": "arm_a_balanced",
+        "total_dev_tasks": 4,
+        "total_passed": 0,
+        "metal_dev_passed": 0,
+        "metal_dev_correct": 0,
+        "cpu_dev_passed": 0,
+        "total_length_spins": 0,
+        "eliminated_early": true,
+        "eliminated_reason": "Pruned pre-generation: val_probe_6 NLL regressed +0.04170 vs step-000240 (3.51773 vs arm_b 2.98409)",
+        "metal_tasks": {},
+        "cpu_tasks": {}
+      }
+    },
+    "stock_1214_t1_full_8task": {
+      "arm": "stock_1214_t1",
+      "total_dev_tasks": 8,
+      "total_passed": 0,
+      "metal_dev_passed": 0,
+      "metal_dev_correct": 1,
+      "cpu_dev_passed": 0,
+      "total_length_spins": 7,
+      "eliminated_early": false,
+      "metal_tasks": {
+        "cast_f32_to_f16": {
+          "passed": false,
+          "correct": true,
+          "status": "parse_error",
+          "speedup": 0.0,
+          "finish_reason": "length",
+          "completion_tokens": 12288
+        },
+        "exl3_gateup_tsum_planes_n32": {
+          "passed": false,
+          "correct": false,
+          "status": "parse_error",
+          "speedup": 0.0,
+          "finish_reason": "length",
+          "completion_tokens": 12288
+        },
+        "exlr8_proj_had_f32": {
+          "passed": false,
+          "correct": false,
+          "status": "parse_error",
+          "speedup": 0.0,
+          "finish_reason": "length",
+          "completion_tokens": 12288
+        },
+        "gdn_d3_fused_kmaj_f32": {
+          "passed": false,
+          "correct": false,
+          "status": "parse_error",
+          "speedup": 0.0,
+          "finish_reason": "length",
+          "completion_tokens": 12288
+        }
+      },
+      "cpu_tasks": {
+        "cpux_r4_crc16_bitwise": {
+          "suite": "c11",
+          "passed": false,
+          "winning_turn": null,
+          "speedup": null,
+          "hit_length_spin": false
+        },
+        "cpux_rs_r4_crc32c_bitwise": {
+          "suite": "rust",
+          "passed": false,
+          "winning_turn": null,
+          "speedup": null,
+          "hit_length_spin": false
+        },
+        "cpux_cpp_r1_branchless_clamp_l1": {
+          "suite": "cpp20",
+          "passed": false,
+          "winning_turn": null,
+          "speedup": null,
+          "hit_length_spin": false
+        },
+        "cpux_zig_r5_deinterleave4": {
+          "suite": "zig",
+          "passed": false,
+          "winning_turn": null,
+          "speedup": null,
+          "hit_length_spin": false
+        }
+      }
+    },
+    "flips_vs_stock": {
+      "arm_b_concise_repair_antistall": {
+        "wins_vs_stock": [],
+        "regressions_vs_stock": [],
+        "length_spins_cured": []
+      },
+      "arm_c_highdose_surgical": {
+        "wins_vs_stock": [],
+        "regressions_vs_stock": [],
+        "length_spins_cured": [
+          "metal:cast_f32_to_f16"
+        ]
+      }
+    },
+    "training_metrics": {
+      "warmstart_step240_val_nll": 3.47603,
+      "arms": {
+        "arm_a_balanced": {
+          "name": "arm_a_balanced",
+          "hypothesis": "Baseline 12-lang balanced uniform-CE mix (lr=2.0e-5, kl=0.10 ret-only, uniform CE)",
+          "steps": 8,
+          "wall_min": 40.67,
+          "median_step_s": 303.64,
+          "final_ce": 0.18718,
+          "val_xray_16_nll": 3.51773,
+          "val_nll_delta_vs_step240": 0.0417,
+          "ckpt_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/runs/arm_a_balanced/ckpt/step-000008",
+          "export_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/exports/arm_a_balanced"
+        },
+        "arm_b_concise_repair_antistall": {
+          "name": "arm_b_concise_repair_antistall",
+          "hypothesis": "Concise (5.2k median tok) + 81.4% Turn-2/3 X-Ray tool-feedback repairs, unsuppressed </think> (lr=3.5e-5, kl=0.05 ret-only)",
+          "steps": 8,
+          "wall_min": 46.9,
+          "median_step_s": 326.15,
+          "final_ce": 0.33728,
+          "val_xray_16_nll": 2.98409,
+          "val_nll_delta_vs_step240": -0.49194,
+          "ckpt_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/runs/arm_b_concise_repair_antistall/ckpt/step-000008",
+          "export_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/exports/arm_b_concise_repair_antistall"
+        },
+        "arm_c_highdose_surgical": {
+          "name": "arm_c_highdose_surgical",
+          "hypothesis": "Concise + 81.4% X-Ray repairs + 32x </think> (128822) termination boost + 3x final code/JSON CE focus (lr=5.0e-5, kl=0.04 ret-only)",
+          "steps": 8,
+          "wall_min": 32.77,
+          "median_step_s": 220.88,
+          "final_ce": 6.58669,
+          "val_xray_16_nll": 3.03839,
+          "val_nll_delta_vs_step240": -0.43764,
+          "ckpt_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/runs/arm_c_highdose_surgical/ckpt/step-000008",
+          "export_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/exports/arm_c_highdose_surgical"
+        }
+      }
+    }
+  },
+  "best_step": 48,
+  "best_export_dir": "/Users/jasontitus/xray-1214-t1/exports/step-000048",
+  "exports": {
+    "winner_recipe": "arm_b_concise_repair_antistall",
+    "winner_hypothesis": "Concise (5.2k median tok) + 81.4% Turn-2/3 X-Ray tool-feedback repairs, unsuppressed </think> (lr=3.5e-5, kl=0.05 ret-only)",
+    "exported_steps": [
+      8,
+      16,
+      32,
+      48
+    ],
+    "control_verified_true": true,
+    "val_probe_12_nll_by_step": {
+      "8": 2.98409,
+      "16": 1.99781,
+      "32": 0.97706,
+      "48": 0.69483
+    },
+    "best_step_full_val_32_nll": 0.4662,
+    "best_step": 48,
+    "best_export_dir": "/Users/jasontitus/xray-1214-t1/exports/step-000048"
+  },
+  "panel11_general_retention": {
+    "stock_t1": {
+      "passed": 8,
+      "total": 11,
+      "incomplete": 1,
+      "tokens": 32045,
+      "reasoning_tokens": 28055,
+      "generation_s": 3332.42,
+      "mean_tok_per_s": 9.62
+    },
+    "xray_t1_adapter": {
+      "passed": 9,
+      "total": 11,
+      "incomplete": 0,
+      "tokens": 27351,
+      "reasoning_tokens": 23880,
+      "generation_s": 3181.32,
+      "mean_tok_per_s": 8.6
+    },
+    "net_pass_delta": 1,
+    "gains": [
+      "v2_antistall_35"
+    ],
+    "losses": []
+  },
+  "cpu_xray_holdout_12": {
+    "protocol_version": "v2_rbudget3584",
+    "deepinfra_stock_1214_t1": {
+      "backend": "deepinfra",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "timing_host": "local M2 Max (idle, zero training co-residency)",
+      "total_tasks": 12,
+      "turn1_passed": 4,
+      "turn1_pass_rate": 0.3333,
+      "turn2_passed": 6,
+      "turn2_pass_rate": 0.5,
+      "geomean_speedup_verified": 31.2509,
+      "per_suite": {
+        "c11": {
+          "turn1_passed": 3,
+          "turn2_passed": 3,
+          "total": 4,
+          "speedups": [
+            10.186,
+            4.5332,
+            11.8039
+          ]
+        },
+        "rust_cpp20": {
+          "turn1_passed": 1,
+          "turn2_passed": 1,
+          "total": 4,
+          "speedups": [
+            160.2616
+          ]
+        },
+        "zig_python": {
+          "turn1_passed": 0,
+          "turn2_passed": 2,
+          "total": 4,
+          "speedups": [
+            15.0085,
+            710.5154
+          ]
+        }
+      }
+    },
+    "xray_1214_step000048_t1": {
+      "total_tasks": 12,
+      "turn1_passed": 7,
+      "turn1_pass_rate": 0.5833,
+      "turn2_passed": 9,
+      "turn2_pass_rate": 0.75,
+      "geomean_speedup_verified": 13.152,
+      "per_suite": {
+        "c11": {
+          "turn1_passed": 2,
+          "turn2_passed": 3,
+          "total": 4,
+          "speedups": [
+            7.7382,
+            2.2742,
+            5.7717
+          ]
+        },
+        "rust_cpp20": {
+          "turn1_passed": 3,
+          "turn2_passed": 3,
+          "total": 4,
+          "speedups": [
+            1.9045,
+            1.2519,
+            133.8906
+          ]
+        },
+        "zig_python": {
+          "turn1_passed": 2,
+          "turn2_passed": 3,
+          "total": 4,
+          "speedups": [
+            436.8861,
+            9.0384,
+            91.9645
+          ]
+        }
+      }
+    }
+  },
+  "metal_val_m3_36_3turn": {
+    "deepinfra_stock_1214_t1": {
+      "backend": "deepinfra",
+      "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+      "scoring_host": "192.168.70.210 (Apple9 M4 Pro, zero co-residency)",
+      "total_tasks": 36,
+      "turn1_verified_fast_strict_1p109x": 2,
+      "turn1_verified_fast_rate_strict": 0.0556,
+      "turn3_verified_fast_strict_1p109x": 4,
+      "turn3_verified_fast_rate_strict": 0.1111,
+      "turn1_verified_fast_std_1p05x": 2,
+      "turn3_verified_fast_std_1p05x": 4,
+      "turn1_correct_tasks": 3,
+      "turn3_correct_tasks": 6,
+      "turn1_geomean_speedup_correct": 1.7906,
+      "turn3_geomean_speedup_correct": 2.2727
+    },
+    "xray_1214_step000048_t1": {
+      "total_tasks": 36,
+      "turn1_verified_fast_strict_1p109x": 11,
+      "turn1_verified_fast_rate_strict": 0.3056,
+      "turn3_verified_fast_strict_1p109x": 18,
+      "turn3_verified_fast_rate_strict": 0.5,
+      "turn1_correct_tasks": 15,
+      "turn3_correct_tasks": 22,
+      "turn1_geomean_speedup_correct": 2.056,
+      "turn3_geomean_speedup_correct": 2.2223
+    }
+  }
+}

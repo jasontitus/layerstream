@@ -1,0 +1,132 @@
+{
+  "env": {
+    "LAYERSTREAM_NEON_CODEC": "1",
+    "LAYERSTREAM_PREFETCH_CACHE": "1",
+    "LAYERSTREAM_CPU_OPTIM": "1",
+    "LAYERSTREAM_FAST_ROUTING": "1",
+    "MLX_METAL_GPU_ARCH": null
+  },
+  "memory_before": {
+    "total_gb": 64.0,
+    "available_gb": 53.722,
+    "swap_used_gb": 3.053,
+    "raw_swap": "total = 4096.00M  used = 3126.12M  free = 969.88M  (encrypted)"
+  },
+  "memory_after": {
+    "total_gb": 64.0,
+    "available_gb": 42.287,
+    "swap_used_gb": 3.037,
+    "raw_swap": "total = 4096.00M  used = 3110.12M  free = 985.88M  (encrypted)"
+  },
+  "swap_delta_gb": -0.016,
+  "resumed_steps_61_to_63": [
+    {
+      "ts": 1797719818.207,
+      "event": "train_step",
+      "step": 61,
+      "total_steps": 210,
+      "sampled_depth": 1,
+      "microbatches": 3,
+      "sup_epochs": 0,
+      "step_sec": 218.129,
+      "row_ids": [
+        "c3c53a22f7f5e77570d6191e121f78431ef5422e6f4adeed915bbb59fbf876a7",
+        "a153719752d3639d539a455cccba417195222aceecc1c543ed2b9ecf25b1154f",
+        "e9a629fdc550ed2683639b16a029e2d33a3de960f8ff1bd12ed11071c5b11e14",
+        "b6072c550a516931c965fcacc82cc4a0bb41275a772d2e984e4f338fcdd0032e"
+      ],
+      "input_tokens": 48765,
+      "expected_input_tokens": 47857.16,
+      "tok_per_sec": 192.5,
+      "stem_cache": {
+        "max_gb": 1.5,
+        "used_gb": 0.837,
+        "entries": 4,
+        "hits": 0,
+        "misses": 4,
+        "hit_rate": 0.0,
+        "evictions": 0
+      },
+      "loss": 0.048118,
+      "grad_norm": 0.011383,
+      "lr": 0.00013341485376920924,
+      "lora_lr": 0.00013341485376920924,
+      "supervised_tokens": 41998,
+      "span_loss_rows": 4,
+      "active_memory_gb": 3.257,
+      "peak_memory_gb": 24.975
+    },
+    {
+      "ts": 1797720070.898,
+      "event": "train_step",
+      "step": 62,
+      "total_steps": 210,
+      "sampled_depth": 1,
+      "microbatches": 3,
+      "sup_epochs": 0,
+      "step_sec": 252.689,
+      "row_ids": [
+        "c0aafe8b45fe1f4e5ad908056e6b677223c7ea1e47036dff069272460002b91e",
+        "638c081bc2bb83dd9ea1cc3550ba18caa7fa08d3d3691614f664dbe8cec28924",
+        "8089d46615e953d078746f9216621f215f626413d7b755a3784054aa58d575b2",
+        "f895a16b567842bbc09be9dd0a9ee73433d0e22c8f6d554c5f4f0b4b1f6cd5c9"
+      ],
+      "input_tokens": 57169,
+      "expected_input_tokens": 47857.16,
+      "tok_per_sec": 179.7,
+      "stem_cache": {
+        "max_gb": 1.5,
+        "used_gb": 1.446,
+        "entries": 6,
+        "hits": 0,
+        "misses": 8,
+        "hit_rate": 0.0,
+        "evictions": 2
+      },
+      "loss": 0.042838,
+      "grad_norm": 0.004664,
+      "lr": 0.00013268677509902847,
+      "lora_lr": 0.00013268677509902847,
+      "supervised_tokens": 45397,
+      "span_loss_rows": 4,
+      "active_memory_gb": 3.384,
+      "peak_memory_gb": 32.892
+    },
+    {
+      "ts": 1797720340.733,
+      "event": "train_step",
+      "step": 63,
+      "total_steps": 210,
+      "sampled_depth": 1,
+      "microbatches": 4,
+      "sup_epochs": 0,
+      "step_sec": 269.832,
+      "row_ids": [
+        "fd005d779a612ce1dd9895d6c024235cdec7cb0bf9ed415712e61c47b7dc9d67",
+        "1c42c18e5a00969d63c854c9a9f6f683a86027b6177d81271d4ddb95bb13ce8c",
+        "398b03945529c578857ce9b76982477dc82fb580d83078c3f33b62cb4df91a78",
+        "001ad80072a4a50c0c87801babe19ad6bf381d0004e359edbf95a872bcaf9317"
+      ],
+      "input_tokens": 61310,
+      "expected_input_tokens": 47857.16,
+      "tok_per_sec": 197.7,
+      "stem_cache": {
+        "max_gb": 1.5,
+        "used_gb": 1.402,
+        "entries": 5,
+        "hits": 0,
+        "misses": 12,
+        "hit_rate": 0.0,
+        "evictions": 7
+      },
+      "loss": 0.041064,
+      "grad_norm": 0.007411,
+      "lr": 0.00013194539908718418,
+      "lora_lr": 0.00013194539908718418,
+      "supervised_tokens": 53353,
+      "span_loss_rows": 4,
+      "active_memory_gb": 3.323,
+      "peak_memory_gb": 32.892
+    }
+  ]
+}

@@ -1,0 +1,1274 @@
+{
+  "billing_phase3_phase4": {
+    "grand_total_usd": 129.49,
+    "n_pods": 22,
+    "phase1_2_usd": 38.87,
+    "phase3_4_usd": 90.62,
+    "pods": [
+      {
+        "billed_minutes": 10.85,
+        "estimated_cost_usd": 0.25,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p3-tracks-ab (attempt 1)",
+        "phase": "P3",
+        "pod_id": "jiycz2udkvhbru",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 19.25,
+        "estimated_cost_usd": 0.67,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-tracks-ab (attempt 2)",
+        "phase": "P3",
+        "pod_id": "sp5tk505mb8d6y",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 250.0,
+        "estimated_cost_usd": 8.71,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-tracks-ab (main)",
+        "phase": "P3",
+        "pod_id": "hqczzp95aazk9r",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 5.1,
+        "estimated_cost_usd": 0.18,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-track-b (attempt 1)",
+        "phase": "P3",
+        "pod_id": "8hejuhzkmohyup",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 5.2,
+        "estimated_cost_usd": 0.12,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p3-track-b (attempt 2)",
+        "phase": "P3",
+        "pod_id": "zhutpzue0ygq2x",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 68.28,
+        "estimated_cost_usd": 1.58,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p3-track-b (main)",
+        "phase": "P3",
+        "pod_id": "f2xpf9nl9b590f",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 6.17,
+        "estimated_cost_usd": 0.23,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p3-rft-rest (attempt 1)",
+        "phase": "P3",
+        "pod_id": "shl08nkn385phe",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 402.23,
+        "estimated_cost_usd": 14.01,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-rft-rest (960 Metal-3 rollouts)",
+        "phase": "P3",
+        "pod_id": "difqere7xme0ly",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 18.17,
+        "estimated_cost_usd": 0.63,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-rft-metal4 (attempt 1)",
+        "phase": "P3",
+        "pod_id": "lyilcfmqx4pig5",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 168.92,
+        "estimated_cost_usd": 5.88,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-rft-metal4 (224 Metal-4 rollouts)",
+        "phase": "P3",
+        "pod_id": "7cke0j1u8qzzme",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 143.85,
+        "estimated_cost_usd": 5.01,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-rft-3p",
+        "phase": "P3",
+        "pod_id": "zscogpd250smzq",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 172.23,
+        "estimated_cost_usd": 6.0,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-rft-4p",
+        "phase": "P3",
+        "pod_id": "ej31abah7oslme",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 237.8,
+        "estimated_cost_usd": 8.28,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-rft-6p",
+        "phase": "P3",
+        "pod_id": "emqex5n527vwzo",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 10.3,
+        "estimated_cost_usd": 0.36,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-grpo-3p (attempt 1)",
+        "phase": "P3",
+        "pod_id": "jz5xiz67dozb6x",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 33.2,
+        "estimated_cost_usd": 0.77,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p3-grpo-3p-v2 (attempt 2)",
+        "phase": "P3",
+        "pod_id": "438esu5k7cgu8h",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 229.05,
+        "estimated_cost_usd": 5.31,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p3-grpo-3p-v3 (main)",
+        "phase": "P3",
+        "pod_id": "1az5kpof7n1gn8",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 210.7,
+        "estimated_cost_usd": 7.34,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-grpo-4p",
+        "phase": "P3",
+        "pod_id": "tmjiond66khc13",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 244.0,
+        "estimated_cost_usd": 8.5,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p3-grpo-6p-v2",
+        "phase": "P3",
+        "pod_id": "60m5i31vb1hx0x",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 135.8,
+        "estimated_cost_usd": 3.15,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p4-klrft-3p",
+        "phase": "P4",
+        "pod_id": "igetgv3pg8fwzw",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 148.6,
+        "estimated_cost_usd": 5.18,
+        "gpu": "NVIDIA_A100_80GB_PCIe",
+        "job": "loop-p4-klrft-6p-resgate",
+        "phase": "P4",
+        "pod_id": "gr4lluhujo20h3",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 108.28,
+        "estimated_cost_usd": 3.95,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p4-base-off-assisted",
+        "phase": "P4",
+        "pod_id": "z8cda5avgnhuuh",
+        "status": "GONE"
+      },
+      {
+        "billed_minutes": 194.82,
+        "estimated_cost_usd": 4.51,
+        "gpu": "NVIDIA_A100-SXM4-80GB",
+        "job": "loop-p4-eval (MSL-v2 + k=4 + WiSE-FT)",
+        "phase": "P4",
+        "pod_id": "fjtygyz3um7l8k",
+        "status": "GONE"
+      }
+    ]
+  },
+  "calibrated_margin_m2_max_ac": 1.1463,
+  "date": "2026-12-01",
+  "loop_harmonic_step0_val_loss": {
+    "1p": 1.2382,
+    "3p_converged": 0.3861,
+    "4p_snapback": 1.3103,
+    "6p_naive_initial_kl": 0.357,
+    "6p_period3_harmonic": 0.4552,
+    "6p_resgate_initial_kl": 0.0025
+  },
+  "rollout_pools": {
+    "metal3_1472_pool": {
+      "harness_versions": [
+        2
+      ],
+      "hosts": [
+        "Jason-M2-MacBook",
+        "opentestimony-mini"
+      ],
+      "margin": 1.15,
+      "mean_bounded_utility": -0.2011,
+      "mean_generation_wall_s": 23.092,
+      "median_speedup_on_correct": 2.6079,
+      "min_workload_floor": 0.95,
+      "n_infra_errors": 9,
+      "n_scored_rows": 1472,
+      "n_valid_tasks": 367,
+      "pass_at_1_correct": 86,
+      "pass_at_1_verified_fast": 60,
+      "pass_at_1_verified_fast_rate": 0.1635,
+      "status_counts": {
+        "compile_error": 324,
+        "correct": 335,
+        "harness_error": 9,
+        "incorrect": 179,
+        "parse_error": 623,
+        "suspicious_speed": 2
+      },
+      "task_compile_ok": 241,
+      "task_correct_at_k": 179,
+      "task_verified_fast_at_k": 133
+    },
+    "metal4_224_m5_max_pool": {
+      "harness_versions": [
+        2
+      ],
+      "hosts": [
+        "Jason-M5-MacBook"
+      ],
+      "margin": 1.15,
+      "mean_bounded_utility": -0.6863,
+      "mean_generation_wall_s": 41.522,
+      "median_speedup_on_correct": 4.8543,
+      "min_workload_floor": 0.95,
+      "n_infra_errors": 0,
+      "n_scored_rows": 224,
+      "n_valid_tasks": 56,
+      "pass_at_1_correct": 1,
+      "pass_at_1_verified_fast": 0,
+      "pass_at_1_verified_fast_rate": 0.0,
+      "status_counts": {
+        "compile_error": 22,
+        "correct": 10,
+        "incorrect": 21,
+        "parse_error": 171
+      },
+      "task_compile_ok": 23,
+      "task_correct_at_k": 10,
+      "task_verified_fast_at_k": 9
+    }
+  },
+  "single_turn_arms_m2_max_ac": [
+    {
+      "category": "stock_loopcd",
+      "compile_ok": 24,
+      "correct": 16,
+      "label": "inkling2-mini-3p-loopcd",
+      "loopcd": "adaptive:w=0.5:a=0.0",
+      "mean_bounded_utility": -0.2615,
+      "median_speedup_on_correct": 4.2044,
+      "n_tasks": 40,
+      "parse_ok": 35,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 11,
+        "correct": 16,
+        "incorrect": 8,
+        "parse_error": 5
+      },
+      "verified_fast_105": 16,
+      "verified_fast_calibrated": 16,
+      "verified_fast_rate_calibrated": 0.4
+    },
+    {
+      "category": "track_a_loopcd_sweep",
+      "compile_ok": 23,
+      "correct": 15,
+      "label": "mini-cd-w07-a005",
+      "loopcd": "adaptive:w=0.7:a=0.05",
+      "mean_bounded_utility": -0.2988,
+      "median_speedup_on_correct": 5.7068,
+      "n_tasks": 40,
+      "parse_ok": 37,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 14,
+        "correct": 15,
+        "incorrect": 8,
+        "parse_error": 3
+      },
+      "verified_fast_105": 14,
+      "verified_fast_calibrated": 14,
+      "verified_fast_rate_calibrated": 0.35
+    },
+    {
+      "category": "p2_rft_50",
+      "compile_ok": 22,
+      "correct": 14,
+      "label": "mini-rft-3p-skip0",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.3386,
+      "median_speedup_on_correct": 3.9358,
+      "n_tasks": 40,
+      "parse_ok": 36,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 14,
+        "correct": 14,
+        "incorrect": 8,
+        "parse_error": 4
+      },
+      "verified_fast_105": 14,
+      "verified_fast_calibrated": 14,
+      "verified_fast_rate_calibrated": 0.35
+    },
+    {
+      "category": "track_a_loopcd_sweep",
+      "compile_ok": 19,
+      "correct": 14,
+      "label": "mini-cd-w05-a005",
+      "loopcd": "adaptive:w=0.5:a=0.05",
+      "mean_bounded_utility": -0.3527,
+      "median_speedup_on_correct": 3.5867,
+      "n_tasks": 40,
+      "parse_ok": 37,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 18,
+        "correct": 14,
+        "incorrect": 5,
+        "parse_error": 3
+      },
+      "verified_fast_105": 14,
+      "verified_fast_calibrated": 14,
+      "verified_fast_rate_calibrated": 0.35
+    },
+    {
+      "category": "track_a_loopcd_sweep",
+      "compile_ok": 21,
+      "correct": 14,
+      "label": "mini-cd-w03-a00",
+      "loopcd": "adaptive:w=0.3:a=0.0",
+      "mean_bounded_utility": -0.3793,
+      "median_speedup_on_correct": 3.4965,
+      "n_tasks": 40,
+      "parse_ok": 34,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 13,
+        "correct": 14,
+        "incorrect": 7,
+        "parse_error": 6
+      },
+      "verified_fast_105": 14,
+      "verified_fast_calibrated": 13,
+      "verified_fast_rate_calibrated": 0.325
+    },
+    {
+      "category": "track_a_loopcd_sweep",
+      "compile_ok": 25,
+      "correct": 15,
+      "label": "mini-cd-w07-a00",
+      "loopcd": "adaptive:w=0.7:a=0.0",
+      "mean_bounded_utility": -0.3165,
+      "median_speedup_on_correct": 3.9495,
+      "n_tasks": 40,
+      "parse_ok": 36,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 11,
+        "correct": 15,
+        "incorrect": 10,
+        "parse_error": 4
+      },
+      "verified_fast_105": 13,
+      "verified_fast_calibrated": 13,
+      "verified_fast_rate_calibrated": 0.325
+    },
+    {
+      "category": "external_baseline",
+      "compile_ok": 27,
+      "correct": 15,
+      "label": "dsv41-flash-1017",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.3479,
+      "median_speedup_on_correct": 4.2828,
+      "n_tasks": 40,
+      "parse_ok": 39,
+      "passes": 1,
+      "status_counts": {
+        "compile_error": 12,
+        "correct": 15,
+        "incorrect": 12,
+        "parse_error": 1
+      },
+      "verified_fast_105": 13,
+      "verified_fast_calibrated": 13,
+      "verified_fast_rate_calibrated": 0.325
+    },
+    {
+      "category": "p2_rft_50",
+      "compile_ok": 19,
+      "correct": 13,
+      "label": "mini-rft-3p-skip0-loopcd",
+      "loopcd": "adaptive:w=0.5:a=0.0",
+      "mean_bounded_utility": -0.4015,
+      "median_speedup_on_correct": 3.6119,
+      "n_tasks": 40,
+      "parse_ok": 36,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 17,
+        "correct": 13,
+        "incorrect": 6,
+        "parse_error": 4
+      },
+      "verified_fast_105": 13,
+      "verified_fast_calibrated": 13,
+      "verified_fast_rate_calibrated": 0.325
+    },
+    {
+      "category": "p3_kl_grpo",
+      "compile_ok": 18,
+      "correct": 13,
+      "label": "mini-grpo-fp-3p-skip0",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.4107,
+      "median_speedup_on_correct": 3.2643,
+      "n_tasks": 40,
+      "parse_ok": 29,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 11,
+        "correct": 13,
+        "incorrect": 5,
+        "parse_error": 11
+      },
+      "verified_fast_105": 12,
+      "verified_fast_calibrated": 12,
+      "verified_fast_rate_calibrated": 0.3
+    },
+    {
+      "category": "p3_kl_grpo",
+      "compile_ok": 22,
+      "correct": 13,
+      "label": "mini-grpo-fp-3p-skip0-loopcd",
+      "loopcd": "adaptive:w=0.5:a=0.0",
+      "mean_bounded_utility": -0.2095,
+      "median_speedup_on_correct": 3.9654,
+      "n_tasks": 30,
+      "parse_ok": 28,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 6,
+        "correct": 13,
+        "incorrect": 9,
+        "parse_error": 2
+      },
+      "verified_fast_105": 12,
+      "verified_fast_calibrated": 12,
+      "verified_fast_rate_calibrated": 0.4
+    },
+    {
+      "category": "p3_rft_fullpool",
+      "compile_ok": 16,
+      "correct": 12,
+      "label": "mini-rft-fp-3p-skip0",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.4497,
+      "median_speedup_on_correct": 4.3499,
+      "n_tasks": 40,
+      "parse_ok": 33,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 17,
+        "correct": 12,
+        "incorrect": 4,
+        "parse_error": 7
+      },
+      "verified_fast_105": 12,
+      "verified_fast_calibrated": 12,
+      "verified_fast_rate_calibrated": 0.3
+    },
+    {
+      "category": "p4_kl_rft_r4",
+      "compile_ok": 22,
+      "correct": 14,
+      "label": "mini-klrft-3p-r4-loopcd",
+      "loopcd": "adaptive:w=0.5:a=0.0",
+      "mean_bounded_utility": -0.3831,
+      "median_speedup_on_correct": 3.9803,
+      "n_tasks": 40,
+      "parse_ok": 35,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 13,
+        "correct": 14,
+        "incorrect": 8,
+        "parse_error": 5
+      },
+      "verified_fast_105": 12,
+      "verified_fast_calibrated": 12,
+      "verified_fast_rate_calibrated": 0.3
+    },
+    {
+      "category": "p4_kl_rft_r4",
+      "compile_ok": 12,
+      "correct": 11,
+      "label": "mini-klrft-3p-r4",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.4946,
+      "median_speedup_on_correct": 7.3743,
+      "n_tasks": 40,
+      "parse_ok": 31,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 19,
+        "correct": 11,
+        "incorrect": 1,
+        "parse_error": 9
+      },
+      "verified_fast_105": 10,
+      "verified_fast_calibrated": 10,
+      "verified_fast_rate_calibrated": 0.25
+    },
+    {
+      "category": "p4_wiseft",
+      "compile_ok": 19,
+      "correct": 12,
+      "label": "mini-wiseft-rft50-lam035-loopcd",
+      "loopcd": "adaptive:w=0.5:a=0.0",
+      "mean_bounded_utility": -0.4595,
+      "median_speedup_on_correct": 3.8154,
+      "n_tasks": 40,
+      "parse_ok": 35,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 16,
+        "correct": 12,
+        "incorrect": 7,
+        "parse_error": 5
+      },
+      "verified_fast_105": 11,
+      "verified_fast_calibrated": 11,
+      "verified_fast_rate_calibrated": 0.275
+    },
+    {
+      "category": "p4_wiseft",
+      "compile_ok": 15,
+      "correct": 10,
+      "label": "mini-wiseft-rft50-lam050",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.5361,
+      "median_speedup_on_correct": 7.3524,
+      "n_tasks": 40,
+      "parse_ok": 33,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 18,
+        "correct": 10,
+        "incorrect": 5,
+        "parse_error": 7
+      },
+      "verified_fast_105": 9,
+      "verified_fast_calibrated": 9,
+      "verified_fast_rate_calibrated": 0.225
+    },
+    {
+      "category": "track_a_loopcd_sweep",
+      "compile_ok": 23,
+      "correct": 11,
+      "label": "mini-cd-w05-a01",
+      "loopcd": "adaptive:w=0.5:a=0.10",
+      "mean_bounded_utility": -0.4907,
+      "median_speedup_on_correct": 3.8615,
+      "n_tasks": 40,
+      "parse_ok": 36,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 13,
+        "correct": 11,
+        "incorrect": 12,
+        "parse_error": 4
+      },
+      "verified_fast_105": 11,
+      "verified_fast_calibrated": 11,
+      "verified_fast_rate_calibrated": 0.275
+    },
+    {
+      "category": "stock_off",
+      "compile_ok": 11,
+      "correct": 8,
+      "label": "inkling2-mini-3p",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.6065,
+      "median_speedup_on_correct": 11.6741,
+      "n_tasks": 40,
+      "parse_ok": 28,
+      "passes": 3,
+      "status_counts": {
+        "compile_error": 17,
+        "correct": 8,
+        "incorrect": 3,
+        "parse_error": 12
+      },
+      "verified_fast_105": 8,
+      "verified_fast_calibrated": 8,
+      "verified_fast_rate_calibrated": 0.2
+    },
+    {
+      "category": "p3_rft_varloop",
+      "compile_ok": 9,
+      "correct": 8,
+      "label": "mini-rft-fp-4p-skip0",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.6651,
+      "median_speedup_on_correct": 2.2961,
+      "n_tasks": 40,
+      "parse_ok": 24,
+      "passes": 4,
+      "status_counts": {
+        "compile_error": 15,
+        "correct": 8,
+        "incorrect": 1,
+        "parse_error": 16
+      },
+      "verified_fast_105": 7,
+      "verified_fast_calibrated": 7,
+      "verified_fast_rate_calibrated": 0.175
+    },
+    {
+      "category": "p4_resgate_varloop",
+      "compile_ok": 4,
+      "correct": 3,
+      "label": "mini-klrft-6p-resgate",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.7768,
+      "median_speedup_on_correct": 1.487,
+      "n_tasks": 20,
+      "parse_ok": 10,
+      "passes": 6,
+      "status_counts": {
+        "compile_error": 6,
+        "correct": 3,
+        "incorrect": 1,
+        "parse_error": 10
+      },
+      "verified_fast_105": 2,
+      "verified_fast_calibrated": 2,
+      "verified_fast_rate_calibrated": 0.1
+    },
+    {
+      "category": "p3_rft_varloop",
+      "compile_ok": 7,
+      "correct": 1,
+      "label": "mini-rft-fp-6p-skip0-dev20",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.9102,
+      "median_speedup_on_correct": 2.7452,
+      "n_tasks": 20,
+      "parse_ok": 19,
+      "passes": 6,
+      "status_counts": {
+        "compile_error": 12,
+        "correct": 1,
+        "incorrect": 6,
+        "parse_error": 1
+      },
+      "verified_fast_105": 1,
+      "verified_fast_calibrated": 1,
+      "verified_fast_rate_calibrated": 0.05
+    },
+    {
+      "category": "p3_grpo_varloop",
+      "compile_ok": 2,
+      "correct": 1,
+      "label": "mini-grpo-fp-6p-skip0-p1",
+      "loopcd": "off",
+      "mean_bounded_utility": -0.8392,
+      "median_speedup_on_correct": 1.9386,
+      "n_tasks": 10,
+      "parse_ok": 6,
+      "passes": 6,
+      "status_counts": {
+        "compile_error": 4,
+        "correct": 1,
+        "incorrect": 1,
+        "parse_error": 4
+      },
+      "verified_fast_105": 1,
+      "verified_fast_calibrated": 1,
+      "verified_fast_rate_calibrated": 0.1
+    }
+  ],
+  "symmetric_compiler_assisted_dev40": [
+    {
+      "k4_compiler_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.1634,
+        "mean_generation_wall_s": 38.483,
+        "median_speedup_on_correct": 4.2044,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 18,
+        "pass_at_1_verified_fast": 18,
+        "pass_at_1_verified_fast_rate": 0.45,
+        "status_counts": {
+          "compile_error": 1,
+          "correct": 18,
+          "incorrect": 18,
+          "parse_error": 3
+        },
+        "task_compile_ok": 36,
+        "task_correct_at_k": 18,
+        "task_verified_fast_at_k": 18
+      },
+      "k4_plus_rep2_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.1634,
+        "mean_generation_wall_s": 38.483,
+        "median_speedup_on_correct": 4.2044,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 18,
+        "pass_at_1_verified_fast": 18,
+        "pass_at_1_verified_fast_rate": 0.45,
+        "status_counts": {
+          "compile_error": 1,
+          "correct": 18,
+          "incorrect": 18,
+          "parse_error": 3
+        },
+        "task_compile_ok": 36,
+        "task_correct_at_k": 18,
+        "task_verified_fast_at_k": 18
+      },
+      "msl_repair_v1_v2_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.0806,
+        "mean_generation_wall_s": 33.824,
+        "median_speedup_on_correct": 3.8627,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 20,
+        "pass_at_1_verified_fast": 20,
+        "pass_at_1_verified_fast_rate": 0.5,
+        "status_counts": {
+          "compile_error": 3,
+          "correct": 20,
+          "incorrect": 12,
+          "parse_error": 5
+        },
+        "task_compile_ok": 32,
+        "task_correct_at_k": 20,
+        "task_verified_fast_at_k": 20
+      },
+      "msl_repair_v2": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.1145,
+        "mean_generation_wall_s": 33.645,
+        "median_speedup_on_correct": 3.8627,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 19,
+        "pass_at_1_verified_fast": 19,
+        "pass_at_1_verified_fast_rate": 0.475,
+        "status_counts": {
+          "compile_error": 4,
+          "correct": 19,
+          "incorrect": 12,
+          "parse_error": 5
+        },
+        "task_compile_ok": 31,
+        "task_correct_at_k": 19,
+        "task_verified_fast_at_k": 19
+      },
+      "n_k4_rows": 64,
+      "n_k4_tasks": 16,
+      "n_rep2_rows": 11,
+      "n_tasks": 40,
+      "name": "Inkling-2-Mini 3p + LoopCD (w=0.5, a=0.0)",
+      "oracle_union": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": 0.0341,
+        "mean_generation_wall_s": 48.522,
+        "median_speedup_on_correct": 4.2044,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 115,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 16,
+        "pass_at_1_verified_fast": 16,
+        "pass_at_1_verified_fast_rate": 0.4,
+        "status_counts": {
+          "compile_error": 33,
+          "correct": 24,
+          "incorrect": 29,
+          "parse_error": 29
+        },
+        "task_compile_ok": 36,
+        "task_correct_at_k": 22,
+        "task_verified_fast_at_k": 22
+      },
+      "pass1": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.2615,
+        "mean_generation_wall_s": 37.776,
+        "median_speedup_on_correct": 4.2044,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 16,
+        "pass_at_1_verified_fast": 16,
+        "pass_at_1_verified_fast_rate": 0.4,
+        "status_counts": {
+          "compile_error": 11,
+          "correct": 16,
+          "incorrect": 8,
+          "parse_error": 5
+        },
+        "task_compile_ok": 24,
+        "task_correct_at_k": 16,
+        "task_verified_fast_at_k": 16
+      },
+      "rep2_plus_k4_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.1145,
+        "mean_generation_wall_s": 34.89,
+        "median_speedup_on_correct": 3.8627,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 19,
+        "pass_at_1_verified_fast": 19,
+        "pass_at_1_verified_fast_rate": 0.475,
+        "status_counts": {
+          "compile_error": 1,
+          "correct": 19,
+          "incorrect": 17,
+          "parse_error": 3
+        },
+        "task_compile_ok": 36,
+        "task_correct_at_k": 19,
+        "task_verified_fast_at_k": 19
+      }
+    },
+    {
+      "k4_compiler_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.0766,
+        "mean_generation_wall_s": 24.867,
+        "median_speedup_on_correct": 6.6926,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 21,
+        "pass_at_1_verified_fast": 18,
+        "pass_at_1_verified_fast_rate": 0.45,
+        "status_counts": {
+          "compile_error": 2,
+          "correct": 21,
+          "incorrect": 17
+        },
+        "task_compile_ok": 38,
+        "task_correct_at_k": 21,
+        "task_verified_fast_at_k": 18
+      },
+      "k4_plus_rep2_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.0766,
+        "mean_generation_wall_s": 24.857,
+        "median_speedup_on_correct": 6.6926,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 21,
+        "pass_at_1_verified_fast": 18,
+        "pass_at_1_verified_fast_rate": 0.45,
+        "status_counts": {
+          "compile_error": 1,
+          "correct": 21,
+          "incorrect": 18
+        },
+        "task_compile_ok": 39,
+        "task_correct_at_k": 21,
+        "task_verified_fast_at_k": 18
+      },
+      "msl_repair_v2": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.2479,
+        "mean_generation_wall_s": 27.821,
+        "median_speedup_on_correct": 8.2596,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 17,
+        "pass_at_1_verified_fast": 15,
+        "pass_at_1_verified_fast_rate": 0.375,
+        "status_counts": {
+          "compile_error": 5,
+          "correct": 17,
+          "incorrect": 17,
+          "parse_error": 1
+        },
+        "task_compile_ok": 34,
+        "task_correct_at_k": 17,
+        "task_verified_fast_at_k": 15
+      },
+      "n_k4_rows": 52,
+      "n_k4_tasks": 13,
+      "n_rep2_rows": 12,
+      "n_tasks": 40,
+      "name": "DeepSeek-V4.1-Flash-1017 (DeepInfra)",
+      "oracle_union": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": 0.1075,
+        "mean_generation_wall_s": 22.656,
+        "median_speedup_on_correct": 4.2828,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 104,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 15,
+        "pass_at_1_verified_fast": 13,
+        "pass_at_1_verified_fast_rate": 0.325,
+        "status_counts": {
+          "compile_error": 43,
+          "correct": 33,
+          "incorrect": 26,
+          "parse_error": 2
+        },
+        "task_compile_ok": 39,
+        "task_correct_at_k": 25,
+        "task_verified_fast_at_k": 22
+      },
+      "pass1": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.3479,
+        "mean_generation_wall_s": 32.238,
+        "median_speedup_on_correct": 4.2828,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 15,
+        "pass_at_1_verified_fast": 13,
+        "pass_at_1_verified_fast_rate": 0.325,
+        "status_counts": {
+          "compile_error": 12,
+          "correct": 15,
+          "incorrect": 12,
+          "parse_error": 1
+        },
+        "task_compile_ok": 27,
+        "task_correct_at_k": 15,
+        "task_verified_fast_at_k": 13
+      },
+      "rep2_plus_k4_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.2016,
+        "mean_generation_wall_s": 23.651,
+        "median_speedup_on_correct": 8.2596,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 18,
+        "pass_at_1_verified_fast": 16,
+        "pass_at_1_verified_fast_rate": 0.4,
+        "status_counts": {
+          "compile_error": 1,
+          "correct": 18,
+          "incorrect": 21
+        },
+        "task_compile_ok": 39,
+        "task_correct_at_k": 18,
+        "task_verified_fast_at_k": 16
+      }
+    },
+    {
+      "k4_compiler_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": 0.1045,
+        "mean_generation_wall_s": 36.261,
+        "median_speedup_on_correct": 4.1802,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 24,
+        "pass_at_1_verified_fast": 24,
+        "pass_at_1_verified_fast_rate": 0.6,
+        "status_counts": {
+          "compile_error": 5,
+          "correct": 24,
+          "incorrect": 7,
+          "parse_error": 4
+        },
+        "task_compile_ok": 31,
+        "task_correct_at_k": 24,
+        "task_verified_fast_at_k": 24
+      },
+      "k4_plus_rep2_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": 0.1467,
+        "mean_generation_wall_s": 34.867,
+        "median_speedup_on_correct": 4.0336,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 25,
+        "pass_at_1_verified_fast": 25,
+        "pass_at_1_verified_fast_rate": 0.625,
+        "status_counts": {
+          "compile_error": 3,
+          "correct": 25,
+          "incorrect": 8,
+          "parse_error": 4
+        },
+        "task_compile_ok": 33,
+        "task_correct_at_k": 25,
+        "task_verified_fast_at_k": 25
+      },
+      "msl_repair_v2": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.3326,
+        "mean_generation_wall_s": 39.198,
+        "median_speedup_on_correct": 11.6741,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 14,
+        "pass_at_1_verified_fast": 13,
+        "pass_at_1_verified_fast_rate": 0.325,
+        "status_counts": {
+          "compile_error": 9,
+          "correct": 14,
+          "incorrect": 5,
+          "parse_error": 12
+        },
+        "task_compile_ok": 19,
+        "task_correct_at_k": 14,
+        "task_verified_fast_at_k": 13
+      },
+      "n_k4_rows": 116,
+      "n_k4_tasks": 29,
+      "n_rep2_rows": 17,
+      "n_tasks": 40,
+      "name": "Baseline Inkling-2-Mini 3p (LoopCD OFF)",
+      "oracle_union": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": 0.1996,
+        "mean_generation_wall_s": 35.153,
+        "median_speedup_on_correct": 4.1802,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 173,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 8,
+        "pass_at_1_verified_fast": 8,
+        "pass_at_1_verified_fast_rate": 0.2,
+        "status_counts": {
+          "compile_error": 82,
+          "correct": 40,
+          "incorrect": 13,
+          "parse_error": 38
+        },
+        "task_compile_ok": 33,
+        "task_correct_at_k": 26,
+        "task_verified_fast_at_k": 26
+      },
+      "pass1": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": -0.6065,
+        "mean_generation_wall_s": 44.331,
+        "median_speedup_on_correct": 11.6741,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 8,
+        "pass_at_1_verified_fast": 8,
+        "pass_at_1_verified_fast_rate": 0.2,
+        "status_counts": {
+          "compile_error": 17,
+          "correct": 8,
+          "incorrect": 3,
+          "parse_error": 12
+        },
+        "task_compile_ok": 11,
+        "task_correct_at_k": 8,
+        "task_verified_fast_at_k": 8
+      },
+      "rep2_plus_k4_gate": {
+        "harness_versions": [
+          2
+        ],
+        "hosts": [
+          "Jason-M2-MacBook"
+        ],
+        "margin": 1.1463,
+        "mean_bounded_utility": 0.0998,
+        "mean_generation_wall_s": 33.114,
+        "median_speedup_on_correct": 4.1802,
+        "min_workload_floor": 0.95,
+        "n_infra_errors": 0,
+        "n_scored_rows": 40,
+        "n_valid_tasks": 40,
+        "pass_at_1_correct": 24,
+        "pass_at_1_verified_fast": 23,
+        "pass_at_1_verified_fast_rate": 0.575,
+        "status_counts": {
+          "compile_error": 3,
+          "correct": 24,
+          "incorrect": 9,
+          "parse_error": 4
+        },
+        "task_compile_ok": 33,
+        "task_correct_at_k": 24,
+        "task_verified_fast_at_k": 23
+      }
+    }
+  ]
+}

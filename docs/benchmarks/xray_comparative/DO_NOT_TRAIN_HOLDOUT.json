@@ -1,0 +1,12 @@
+{
+  "benchmark_holdout_do_not_train": true,
+  "policy": "SEALED_EVALUATION_BENCHMARK_OUTPUTS_NEVER_INGEST_INTO_SFT_RFT_DPO_OR_PRECACHE",
+  "protected_suites": [
+    "kbench_dev40",
+    "val_m3_36",
+    "cpu_xray_holdout_12",
+    "panel11",
+    "c1_to_m3_headless_ab"
+  ],
+  "note": "To harvest execution-verified k=4 training traces, run the same harness strictly on train_m3_398.jsonl and train-split cpu-xray tasks."
+}

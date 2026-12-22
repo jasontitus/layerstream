@@ -1,0 +1,251 @@
+{
+  "schema_version": "xray_comparative_v1",
+  "model_family": "deepseek_v4_1_flash_1214",
+  "display_name": "DeepSeek-V4.1-Flash-1214 (STQ 2.7bpw, Non-Looped T=1)",
+  "inference_depth_T": 1,
+  "huggingface_adapter_repo": "https://huggingface.co/sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi",
+  "huggingface_adapter_commit": "4c983673fa4e650230c89c6826cd3263b500791e",
+  "base_pack": "~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw",
+  "warmstart_checkpoint": "loop-1214/train_v1_open_channel/ckpt/step-000240 (general 1214 T=1 23/26 winner)",
+  "finetune_method": {
+    "framework": "LayerStream b20 + mlx-stq-trainer (--control, T=1)",
+    "adapted_layers": "core L24-35 + coda L36-37 (rank-16 LoRAs, ~31.5M trainable params, frozen L0-23 & L38-39)",
+    "winning_tournament_arm": "arm_b_concise_repair_antistall",
+    "winning_step": 48,
+    "corpus": "901 on-policy 12-language 1214 X-Ray traces (791 metal-xray + 110 cpu-xray; 81.4% multi-turn X-Ray tool-feedback repair emphasis) + 15% general retention with strided KL=0.05 on retention rows"
+  },
+  "benchmarks": {
+    "metal_val_m3_36": {
+      "suite": "runs/week-loop/splits/val_m3_36.jsonl",
+      "total_tasks": 36,
+      "turns": 3,
+      "scoring_hardware": "Apple9 M4 Pro (192.168.70.210, zero GPU co-residency, Palindromic ABBA)",
+      "strict_fast_threshold_x": 1.1093,
+      "stock": {
+        "backend": "deepinfra",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "scoring_host": "192.168.70.210 (Apple9 M4 Pro, zero co-residency)",
+        "total_tasks": 36,
+        "turn1_verified_fast_strict_1p109x": 2,
+        "turn1_verified_fast_rate_strict": 0.0556,
+        "turn3_verified_fast_strict_1p109x": 4,
+        "turn3_verified_fast_rate_strict": 0.1111,
+        "turn1_verified_fast_std_1p05x": 2,
+        "turn3_verified_fast_std_1p05x": 4,
+        "turn1_correct_tasks": 3,
+        "turn3_correct_tasks": 6,
+        "turn1_geomean_speedup_correct": 1.7906,
+        "turn3_geomean_speedup_correct": 2.2727
+      },
+      "finetuned": {
+        "total_tasks": 36,
+        "turn1_verified_fast_strict_1p109x": 11,
+        "turn1_verified_fast_rate_strict": 0.3056,
+        "turn3_verified_fast_strict_1p109x": 18,
+        "turn3_verified_fast_rate_strict": 0.5,
+        "turn1_correct_tasks": 15,
+        "turn3_correct_tasks": 22,
+        "turn1_geomean_speedup_correct": 2.056,
+        "turn3_geomean_speedup_correct": 2.2223,
+        "turn2_cumulative_verified_fast_strict_1p109x": 17,
+        "turn2_cumulative_verified_fast_rate_strict": 0.4722
+      },
+      "delta": {
+        "turn1_verified_fast_pp": 25.0,
+        "turn3_verified_fast_pp": 38.89,
+        "turn3_verified_fast_multiplier": 4.5,
+        "turn3_correct_pp": 44.44,
+        "turn3_correct_multiplier": 3.6667
+      }
+    },
+    "cpu_xray_holdout_12": {
+      "suite": "val_holdout_{c11,rust_cpp20,zig_python}.jsonl",
+      "total_tasks": 12,
+      "turns": 2,
+      "protocol_version": "v2_rbudget3584",
+      "scoring_hardware": "Idle Apple M2 Max (zero training co-residency, Palindromic ABBA PMU cycle timing)",
+      "stock": {
+        "backend": "deepinfra",
+        "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+        "timing_host": "local M2 Max (idle, zero training co-residency)",
+        "total_tasks": 12,
+        "turn1_passed": 4,
+        "turn1_pass_rate": 0.3333,
+        "turn2_passed": 6,
+        "turn2_pass_rate": 0.5,
+        "geomean_speedup_verified": 31.2509,
+        "per_suite": {
+          "c11": {
+            "turn1_passed": 3,
+            "turn2_passed": 3,
+            "total": 4,
+            "speedups": [
+              10.186,
+              4.5332,
+              11.8039
+            ]
+          },
+          "rust_cpp20": {
+            "turn1_passed": 1,
+            "turn2_passed": 1,
+            "total": 4,
+            "speedups": [
+              160.2616
+            ]
+          },
+          "zig_python": {
+            "turn1_passed": 0,
+            "turn2_passed": 2,
+            "total": 4,
+            "speedups": [
+              15.0085,
+              710.5154
+            ]
+          }
+        }
+      },
+      "finetuned": {
+        "total_tasks": 12,
+        "turn1_passed": 7,
+        "turn1_pass_rate": 0.5833,
+        "turn2_passed": 9,
+        "turn2_pass_rate": 0.75,
+        "geomean_speedup_verified": 13.152,
+        "per_suite": {
+          "c11": {
+            "turn1_passed": 2,
+            "turn2_passed": 3,
+            "total": 4,
+            "speedups": [
+              7.7382,
+              2.2742,
+              5.7717
+            ]
+          },
+          "rust_cpp20": {
+            "turn1_passed": 3,
+            "turn2_passed": 3,
+            "total": 4,
+            "speedups": [
+              1.9045,
+              1.2519,
+              133.8906
+            ]
+          },
+          "zig_python": {
+            "turn1_passed": 2,
+            "turn2_passed": 3,
+            "total": 4,
+            "speedups": [
+              436.8861,
+              9.0384,
+              91.9645
+            ]
+          }
+        }
+      },
+      "delta": {
+        "turn1_pass_rate_pp": 25.0,
+        "turn2_pass_rate_pp": 25.0,
+        "per_suite_turn2": {
+          "c11": "3/4 -> 3/4",
+          "rust_cpp20": "1/4 -> 3/4 (+2)",
+          "zig_python": "2/4 -> 3/4 (+1)"
+        }
+      }
+    },
+    "panel11_general_coding_retention": {
+      "suite": "eval_gen_vs_baseline_1214.py (panel11)",
+      "total_tasks": 11,
+      "stock": {
+        "passed": 8,
+        "total": 11,
+        "incomplete": 1,
+        "tokens": 32045,
+        "reasoning_tokens": 28055,
+        "generation_s": 3332.42,
+        "mean_tok_per_s": 9.62
+      },
+      "finetuned": {
+        "passed": 9,
+        "total": 11,
+        "incomplete": 0,
+        "tokens": 27351,
+        "reasoning_tokens": 23880,
+        "generation_s": 3181.32,
+        "mean_tok_per_s": 8.6
+      },
+      "delta": {
+        "net_pass_delta": 1,
+        "pass_rate_pp": 9.09,
+        "incomplete_delta": -1,
+        "token_reduction_pct": -14.65,
+        "gains": [
+          "v2_antistall_35"
+        ],
+        "losses": []
+      }
+    },
+    "kbench_dev40_local_and_runpod_fp8": {
+      "suite": "kbench dev40 (40 Apple Metal GPU kernels, scored uncontended on M2 Max --margin 1.1463)",
+      "total_tasks": 40,
+      "cloud_stock_uncapped_32k": {
+        "pass1_pct": 45.0,
+        "repair_pct": 47.5,
+        "k4_plus_rep_pct": 62.5,
+        "stalls_at_32k": 17,
+        "median_speedup_x": 13.67
+      },
+      "local_sushi_stq_2p7bpw_rbudget2048": {
+        "stage1_step048": {
+          "pass1_pct": 52.5,
+          "repair_pct": 70.0,
+          "k4_plus_rep_pct": 72.5,
+          "stalls": 0,
+          "avg_lazy_k4_calls": 1.4,
+          "median_speedup_x": 5.58
+        },
+        "stage2_step068": {
+          "pass1_pct": 50.0,
+          "repair_pct": 65.0,
+          "k4_plus_rep_pct": 70.0,
+          "stalls": 0,
+          "avg_lazy_k4_calls": 1.25,
+          "median_speedup_x": 7.25
+        },
+        "stage3_elite_step072_pass1": {
+          "pass1_pct": 40.0,
+          "stalls": 0,
+          "median_speedup_x": 8.16
+        }
+      },
+      "runpod_4xh200_native_fp8_vllm_tp4_matched_16k_high": {
+        "vllm_image": "vllm/vllm-openai:nightly-5abeebdb5b181f4c625f00d58ae0cabb58c179d0",
+        "plugin": "0xMagnus/Looped-DeepSeek-V4.1-Flash-1214 runtime/vllm_loop_next (DSV41_LOOP_CONTROL_T1=1)",
+        "matched_stock_zero_lora": {
+          "env": "DSV41_LOOP_ZERO=1",
+          "pass1_pct": 15.0,
+          "repair_pct": 15.0,
+          "k4_plus_rep_pct": 27.5,
+          "stalls_at_16k": 37,
+          "avg_lazy_k4_calls": 3.45,
+          "median_speedup_x": 14.98
+        },
+        "stage3_elite_s072_transfer": {
+          "env": "DSV41_LOOP_ZERO=0, DSV41_LOOP_SKIP_WO_A=0, DSV41_LOOP_WO_B_FOLD=1",
+          "pass1_pct": 27.5,
+          "repair_pct": 35.0,
+          "k4_plus_rep_pct": 55.0,
+          "k8_pct": 60.0,
+          "k12_pct": 67.5,
+          "k12_compile_pct": 85.0,
+          "k12_median_winner_speedup_x": 9.801,
+          "k12_p75_winner_speedup_x": 28.446,
+          "k12_fleet_geomean_with_repair_x": 5.357,
+          "delta_vs_matched_stock_k4_pp": 27.5,
+          "multiplier_vs_matched_stock_k4": 2.0
+        }
+      }
+    }
+  }
+}

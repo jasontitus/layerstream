@@ -1,0 +1,82 @@
+{
+ "picks": {
+  "964b50f0b048e907f1445aaa5ebb2273d91abcaf2e445d68f1074dfed703ce76": {
+   "baseline_label": "baseline",
+   "cache_key": "964b50f0b048e907f1445aaa5ebb2273d91abcaf2e445d68f1074dfed703ce76",
+   "cached": false,
+   "id": "cooler_moe_fold_stage.xor",
+   "identity": {
+    "compiler_sha256": "47329d4bda4a5d8b231eafd906eb54d319e430157cd435bd89b7809cdbba70af",
+    "families": [
+     "apple7",
+     "apple8"
+    ],
+    "max_threadgroup_memory_bytes": 32768,
+    "name": "Apple M2 Max",
+    "registry_id": "4294968362",
+    "runner_source_sha256": "7981235e40ec3f5ea03c8db386d7fd7e3abeff8770a6c1953850c2ef0f793577",
+    "sdk_build": "26C57",
+    "verification_contract": "pick-verify-v2"
+   },
+   "ok": true,
+   "probe": {
+    "abba": {
+     "max_round_ratio": 1.25022,
+     "min_round_ratio": 1.141402,
+     "winner_vs_other_round_ratios": [
+      1.219518,
+      1.214488,
+      1.25022,
+      1.141402,
+      1.201117
+     ]
+    },
+    "device_state": {
+     "low_power_mode": false,
+     "os_version": "Version 27.3 (Build 26C62)",
+     "thermal_after": "nominal",
+     "thermal_before": "nominal"
+    },
+    "host": "local",
+    "hygiene": {
+     "active_workloads": [],
+     "allow_contended": false,
+     "contended_unlocked_workloads": false,
+     "cpu_busy": false,
+     "gpu_busy": false,
+     "gpu_utilization_pct": 3,
+     "load_1m": 2.04,
+     "lock_free_before": true,
+     "quiet_marker": null
+    },
+    "repeats": 40,
+    "rounds": 5,
+    "warmup": 6
+   },
+   "recorded_at": 1797615793,
+   "runner_up": "baseline",
+   "speedup_vs_baseline": 1.214488,
+   "speedup_vs_runner_up": 1.214488,
+   "variants": [
+    {
+     "label": "baseline",
+     "max_threads_per_tg": 1024,
+     "max_us": 5.234375566942617,
+     "median_us": 5.143229282111861,
+     "min_us": 4.896874452242628,
+     "static_tg_bytes": 26624
+    },
+    {
+     "label": "xor",
+     "max_threads_per_tg": 1024,
+     "max_us": 4.427083331393078,
+     "median_us": 4.234895823174156,
+     "min_us": 4.070832801517099,
+     "static_tg_bytes": 13312
+    }
+   ],
+   "winner": "xor"
+  }
+ },
+ "version": 1
+}

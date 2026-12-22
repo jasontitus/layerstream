@@ -1,0 +1,101 @@
+{
+  "schema_version": "xray_comparative_v1",
+  "model_family": "inkling_2_mini_looped_3p",
+  "display_name": "Inkling-2-Mini (3p Looped + LoopCD / Compiler-Gated Synthesis) & Qwen4-35B-A3B",
+  "inference_depth_T": 3,
+  "source_docs": [
+    "/Users/jasontitus/experiments/inkling-adaptive-loop/PILOT_V3_RESULTS.md",
+    "/Users/jasontitus/experiments/inkling-adaptive-loop/configs/pilot_v3_summary.json",
+    "/Users/jasontitus/experiments/nemochonk-xray-eval/results/headless_benchmarked_qwen4_35b.json"
+  ],
+  "finetune_method": {
+    "framework": "varloop_cuda / varloop_metal_train (--lora-skip-pass0, RFT & KL-GRPO)",
+    "best_uncontrasted_finetune": "mini-rft-3p-skip0 (Phase 2 50-task on-policy RFT, 3p LoopCD OFF: 20.0% -> 35.0% on dev40)",
+    "best_inference_recipe": "Stock Inkling-2-Mini 3p + LoopCD (w=0.5) pass@1 = 40.0% (19/40 = 47.5% w/ 1-turn MSL repair v2); Stock 3p (OFF) + xcrun metal k=4 + MSL repair v2 = 25/40 (62.5%)"
+  },
+  "benchmarks": {
+    "kbench_dev40_m2_max": {
+      "suite": "kbench v2 d2a5b05160ba421a dev40",
+      "total_tasks": 40,
+      "scoring_hardware": "Apple M2 Max (64 GiB, AC power, calibrated fast margin >= 1.1463x)",
+      "stock_3p_off_pass1": {
+        "parse_ok": 28,
+        "compiled": 11,
+        "correct": 8,
+        "verified_fast_1p1463x": 8,
+        "verified_fast_rate": 0.2,
+        "median_speedup_x": 11.67
+      },
+      "stock_3p_loopcd_pass1": {
+        "parse_ok": 35,
+        "compiled": 24,
+        "correct": 16,
+        "verified_fast_1p1463x": 16,
+        "verified_fast_rate": 0.4,
+        "median_speedup_x": 4.2
+      },
+      "finetuned_rft50_3p_off_pass1": {
+        "arm": "mini-rft-3p-skip0",
+        "parse_ok": 36,
+        "compiled": 22,
+        "correct": 14,
+        "verified_fast_1p1463x": 14,
+        "verified_fast_rate": 0.35,
+        "median_speedup_x": 3.91
+      },
+      "stock_3p_loopcd_2turn_msl_repair_v2": {
+        "avg_calls": 1.28,
+        "compiled": 31,
+        "verified_fast_1p1463x": 19,
+        "verified_fast_rate": 0.475,
+        "median_speedup_x": 3.86
+      },
+      "stock_3p_off_compiler_gated_k4_plus_repair": {
+        "compiled": 33,
+        "correct": 25,
+        "verified_fast_1p1463x": 25,
+        "verified_fast_rate": 0.625,
+        "median_speedup_x": 4.03
+      },
+      "deepseek_v4_1_flash_1017_reference_on_same_dev40": {
+        "pass1_compiled": 27,
+        "pass1_correct": 15,
+        "pass1_verified_fast_1p1463x": 13,
+        "pass1_verified_fast_rate": 0.325,
+        "pass1_median_speedup_x": 4.28,
+        "turn2_repair_verified_fast_1p1463x": 15,
+        "turn2_repair_verified_fast_rate": 0.375,
+        "k4_plus_repair_verified_fast_1p1463x": 18,
+        "k4_plus_repair_verified_fast_rate": 0.45
+      }
+    },
+    "headless_xray_ab_5task_qwen4_35b_a3b_stock": {
+      "model": "qwen4-35b-a3b (Sushi local M2 Max)",
+      "scoring_hardware": "Idle Apple M2 Max (uncontended PMU + Metal ABBA)",
+      "cpu": {
+        "C1_ascii_classes_c": {
+          "arm0_raw_speedup_x": 0.0,
+          "arm2_cpu_xray_speedup_x": 13.3799
+        },
+        "C2_escape_frame_rust": {
+          "arm0_raw_speedup_x": 0.0,
+          "arm2_cpu_xray_speedup_x": 0.0
+        }
+      },
+      "metal": {
+        "M1_rms_row_f32": {
+          "arm0_raw_speedup_x": 3.9424,
+          "arm2_metal_xray_speedup_x": 0.0
+        },
+        "M2_transpose_scale_f32": {
+          "arm0_raw_speedup_x": 0.0,
+          "arm2_metal_xray_speedup_x": 0.0
+        },
+        "M3_sub1_norm_router_decode_s1": {
+          "arm0_raw_speedup_x": 3.4396,
+          "arm2_metal_xray_speedup_x": 0.0
+        }
+      }
+    }
+  }
+}

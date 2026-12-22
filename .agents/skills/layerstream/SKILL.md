@@ -98,3 +98,12 @@ Give the user:
 - **Inspect or Garbage-Collect Boundary Caches**:
   `uv run layerstream cache list "<WORKSPACE_DIR>"`
   `uv run layerstream cache purge "<CACHE_DIR>"`
+
+### 5. Cloud GPU / RunPod High-Concurrency `vLLM` Evaluation Lifecycle
+Whenever evaluating a locally trained `LayerStream` / `mlx-stq-trainer` adapter on RunPod (`4x H200`, `4x B200`, `8x H100`) before scoring on local Apple Silicon (`M2 Max` / `M5 Max`), follow [docs/runpod_vllm_eval_runbook.md](../../../docs/runpod_vllm_eval_runbook.md) strictly:
+1. **Offline Preflight & Balance Gate (`$0`):** Run `scripts/run_runpod_vllm_xray_eval.py --preflight-adapter <bundle> --tp-size <4|8>` (`wo_a_groups % tp_size == 0`, never `TP=6`), verify `chat_template.jinja` `reasoning_effort` mapping, and check `GET /v2/billing/balance` >= `1.35x` estimated pod spend before creating a GPU pod.
+2. **CPU-Pod Staging First (`$0.24/hr`):** Validate persistent volume `model.safetensors.index.json` (`48/48` regular files, exact sizes, `0` `.tmp.*`, `os.sync()` before teardown) and plugin `pytest` on a `$0.24/hr` CPU pod — never debug storage or plugins on a `$21/hr` GPU pod.
+3. **Storage Placement (`NetworkVolume` vs. Pod-Local NVMe — NEVER `GlobalVolume` `FUSE.GEESEFS` for `vLLM` Weights):**
+   - Same DC (`US-CA-2` + `573d9002px`): mount `NetworkVolume` directly (`10+ GB/s` VAST NFS, `~45s` load).
+   - Any other DC: allocate `disk: 530` GB pod-local NVMe and pull weights to `/tmp/dsv41_local` with **authenticated `HF_TOKEN` + `HF_HUB_ENABLE_HF_TRANSFER=1`** (`~2.5–3 min` pull, `2m35s` NVMe load). Never point `vllm serve` at `GlobalVolume` (`FUSE.GEESEFS` `mmap` page-faults stall at `~10 MB/s`).
+4. **Direct SSH Control Plane + Rolling `stopAt` Lease:** Use REST `/v2/pods/{id}/exec` *only* once to drop SSH keys; run all setup, PID-file management (no `pgrep -f` / `pkill -f`), incremental per-row JSONL streaming, rolling `+25m` `PATCH /v2/pods/{id}` `stopAt` leases, and guaranteed `finally:` pod termination over direct SSH.

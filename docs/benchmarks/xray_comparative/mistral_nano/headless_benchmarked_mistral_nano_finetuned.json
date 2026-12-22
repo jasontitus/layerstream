@@ -1,0 +1,143 @@
+{
+  "cpu": {
+    "C1_ascii_classes_c": {
+      "arm0_raw": {
+        "turn": 1,
+        "label": "default",
+        "parity_passed": true,
+        "verdict": "VERIFIED_FASTER",
+        "cycle_speedup_x": 9.0051,
+        "wall_speedup_x": 8.6238,
+        "ipc_base_to_cand": [
+          3.916,
+          4.171
+        ],
+        "pcore_share": 1.0
+      },
+      "arm2_cpu_xray": {
+        "turn": 2,
+        "label": "tile32_unroll2",
+        "parity_passed": true,
+        "verdict": "VERIFIED_FASTER",
+        "cycle_speedup_x": 10.4999,
+        "wall_speedup_x": 9.9795,
+        "ipc_base_to_cand": [
+          3.909,
+          5.175
+        ],
+        "pcore_share": 1.0
+      }
+    },
+    "C2_escape_frame_rust": {
+      "arm0_raw": {
+        "turn": 1,
+        "label": "default",
+        "parity_passed": true,
+        "verdict": "VERIFIED_FASTER",
+        "cycle_speedup_x": 1.1169,
+        "wall_speedup_x": 1.113,
+        "ipc_base_to_cand": [
+          5.441,
+          3.897
+        ],
+        "pcore_share": 1.0
+      },
+      "arm2_cpu_xray": {
+        "turn": 2,
+        "label": "compact_l1",
+        "parity_passed": true,
+        "verdict": "VERIFIED_FASTER",
+        "cycle_speedup_x": 1.5006,
+        "wall_speedup_x": 1.4985,
+        "ipc_base_to_cand": [
+          5.444,
+          4.869
+        ],
+        "pcore_share": 1.0
+      }
+    }
+  },
+  "metal": {
+    "M1_rms_row_f32": {
+      "arm0_raw": {
+        "turn": 1,
+        "label": "default",
+        "threads": [
+          256,
+          1,
+          1
+        ],
+        "grid": [
+          128,
+          1,
+          1
+        ],
+        "parity_both_aligned_and_odd": true,
+        "ref_gpu_us": 1055.566,
+        "cand_gpu_us": 296.829,
+        "speedup_x": 3.5561,
+        "max_abs_diff": 0.0,
+        "pso_max_threads": 1024,
+        "pso_static_tg_bytes": 16
+      },
+      "arm2_metal_xray": {
+        "turn": 2,
+        "label": "spec_2_{'TG_SIZE': 256}",
+        "threads": [
+          256,
+          1,
+          1
+        ],
+        "grid": [
+          128,
+          1,
+          1
+        ],
+        "parity_both_aligned_and_odd": true,
+        "ref_gpu_us": 939.534,
+        "cand_gpu_us": 280.101,
+        "speedup_x": 3.3543,
+        "max_abs_diff": 0.0,
+        "pso_max_threads": 1024,
+        "pso_static_tg_bytes": 16
+      }
+    },
+    "M2_transpose_scale_f32": {
+      "arm0_raw": {
+        "parity_both_aligned_and_odd": false,
+        "speedup_x": 0.0
+      },
+      "arm2_metal_xray": {
+        "turn": 2,
+        "label": "default",
+        "threads": [
+          256,
+          1,
+          1
+        ],
+        "grid": [
+          64,
+          64,
+          1
+        ],
+        "parity_both_aligned_and_odd": true,
+        "ref_gpu_us": 44.018,
+        "cand_gpu_us": 26.894,
+        "speedup_x": 1.6367,
+        "max_abs_diff": 0.0,
+        "pso_max_threads": 1024,
+        "pso_static_tg_bytes": 1088
+      }
+    },
+    "M3_sub1_norm_router_decode_s1": {
+      "arm0_raw": {
+        "parity_passed": false,
+        "speedup_vs_unfused_x": 0.0
+      },
+      "arm2_metal_xray": {
+        "parity_passed": false,
+        "speedup_vs_unfused_x": 0.0
+      }
+    }
+  }
+}

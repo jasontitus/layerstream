@@ -71,6 +71,21 @@ Add `--plan-only` for the model fit and trial budget. Reserve `--test-data` for 
 
 [Choose jobs for each device](docs/cluster-plan.md) and [estimate independent trial times](docs/cluster-planner.html) from physical M2 Max and 8 GB M1 mini measurements. Open the HTML file locally for the interactive calculator.
 
+## X-Ray Code & Metal Kernel Optimization Adapters, `xray.ir.v1` Trace Vault, & RunPod Runbook
+
+LayerStream trains and evaluates hardware-grounded code and GPU shader optimization adapters paired with [`cpu-xray`](https://github.com/jasontitus/cpu-xray) and [`metal-xray`](https://github.com/jasontitus/metal-xray):
+
+- **Cross-Model Wall-Clock Benchmark Registry (`Stock vs. Fine-Tuned`):** [`docs/benchmarks/xray_comparative/README.md`](docs/benchmarks/xray_comparative/README.md) — head-to-head wall-clock speedups comparing unmodified `Stock DeepSeek-V4.1-Flash-1214` (Cloud FP8), `Stock Mistral 5 Nano` (`95B-A7B`), and `Stock Inkling-2-Mini` (`26.4B-A3.4B`) against our LayerStream fine-tuned adapters across 5-language CPU workloads and 40 Apple Silicon Metal shaders.
+- **Published Blog Writeups & Drafts:**
+  - [Optimizing C, Rust, C++, Zig, and Python Locally with CPU X-Ray](https://blog.tiltastech.com/projects/optimizing-code-with-cpu-xray/) ([source](docs/blog/optimizing_code_with_cpu_xray.md))
+  - [Optimizing Apple Silicon Metal Kernels Locally with Metal X-Ray](https://blog.tiltastech.com/projects/optimizing-metal-kernels-with-metal-xray/) ([source](docs/blog/optimizing_metal_kernels_with_metal_xray.md))
+- **Published Hugging Face Adapters:**
+  - [`sliderforthewin/Mistral-5-Nano-95B-A7B-XRay-Sushi`](https://huggingface.co/sliderforthewin/Mistral-5-Nano-95B-A7B-XRay-Sushi) (`64 GB+` Macs, `47.5 GiB` resident, `41–55 tok/s` on 64 GB M2 Max)
+  - [`sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi`](https://huggingface.co/sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi) (`128 GB+` Macs via `Sushi` `STQ 2.7 bpw` or `4× H200` `vLLM` FP8 via `dsv41_loop`)
+  - [`sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit`](https://huggingface.co/sliderforthewin/Inkling-2-Mini-Metal-Loop-R6-MLX-8bit) (`32 GB+` Macs, `26.4B` total / `3.4B` active MoE, `18.6 GB` quantized weights)
+- **Schema-Validated Optimization Trace IR (`xray.ir.v1`) & Multi-Engine Harvester:** [`src/layerstream/xray_ir.py`](src/layerstream/xray_ir.py) and [`scripts/harvest_xray_ir_vault.py`](scripts/harvest_xray_ir_vault.py) — converts execution-verified `cpu-xray`/`metal-xray` wins, `kbench` ground-truth teachers, and incremental upstream optimization commits (`Sushi`, `TensorFold`, `Strata`, `mlx-serve`, `MLX`, `llama.cpp`, `PyTorch`) into decontaminated `xray.ir.v1` training traces.
+- **RunPod Multi-GPU `vLLM` Evaluation Runbook & Driver:** [`docs/runpod_vllm_eval_runbook.md`](docs/runpod_vllm_eval_runbook.md) and [`scripts/run_runpod_vllm_xray_eval.py`](scripts/run_runpod_vllm_xray_eval.py).
+
 ## Core CLI Reference
 
 ```bash

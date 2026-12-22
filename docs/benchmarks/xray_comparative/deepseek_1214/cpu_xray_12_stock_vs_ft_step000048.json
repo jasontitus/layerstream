@@ -1,0 +1,83 @@
+{
+  "protocol_version": "v2_rbudget3584",
+  "deepinfra_stock_1214_t1": {
+    "backend": "deepinfra",
+    "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "timing_host": "local M2 Max (idle, zero training co-residency)",
+    "total_tasks": 12,
+    "turn1_passed": 4,
+    "turn1_pass_rate": 0.3333,
+    "turn2_passed": 6,
+    "turn2_pass_rate": 0.5,
+    "geomean_speedup_verified": 31.2509,
+    "per_suite": {
+      "c11": {
+        "turn1_passed": 3,
+        "turn2_passed": 3,
+        "total": 4,
+        "speedups": [
+          10.186,
+          4.5332,
+          11.8039
+        ]
+      },
+      "rust_cpp20": {
+        "turn1_passed": 1,
+        "turn2_passed": 1,
+        "total": 4,
+        "speedups": [
+          160.2616
+        ]
+      },
+      "zig_python": {
+        "turn1_passed": 0,
+        "turn2_passed": 2,
+        "total": 4,
+        "speedups": [
+          15.0085,
+          710.5154
+        ]
+      }
+    }
+  },
+  "xray_1214_step000048_t1": {
+    "total_tasks": 12,
+    "turn1_passed": 7,
+    "turn1_pass_rate": 0.5833,
+    "turn2_passed": 9,
+    "turn2_pass_rate": 0.75,
+    "geomean_speedup_verified": 13.152,
+    "per_suite": {
+      "c11": {
+        "turn1_passed": 2,
+        "turn2_passed": 3,
+        "total": 4,
+        "speedups": [
+          7.7382,
+          2.2742,
+          5.7717
+        ]
+      },
+      "rust_cpp20": {
+        "turn1_passed": 3,
+        "turn2_passed": 3,
+        "total": 4,
+        "speedups": [
+          1.9045,
+          1.2519,
+          133.8906
+        ]
+      },
+      "zig_python": {
+        "turn1_passed": 2,
+        "turn2_passed": 3,
+        "total": 4,
+        "speedups": [
+          436.8861,
+          9.0384,
+          91.9645
+        ]
+      }
+    }
+  }
+}
