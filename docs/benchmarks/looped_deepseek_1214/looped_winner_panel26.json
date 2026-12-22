@@ -1,6 +1,6 @@
 {
   "model": "DeepSeek-V4.1-Flash-1214",
-  "adapter": "/Users/jasontitus/experiments/layerstream/local_loop_1214/make_loop_win_v2/step3_phasegate_halthead/bundles/step5_s180_7site_r24_coda4_halt",
+  "adapter": "~/experiments/layerstream/local_loop_1214/make_loop_win_v2/step3_phasegate_halthead/bundles/step5_s180_7site_r24_coda4_halt",
   "cloud_fp8_64k": {
     "our_looped_t2_pg": "24/26",
     "our_looped_t3_pg_halt050": "24/26 (170,683 tok)",

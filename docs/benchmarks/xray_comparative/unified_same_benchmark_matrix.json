@@ -695,7 +695,7 @@
                       "exit_code": 0,
                       "duration_s": 1.54,
                       "server_settle_s": 1.15,
-                      "stdout": "/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial\ntotal 96\ndrwxr-xr-x@ 10 jasontitus  staff    320 Dec 20 10:33 .\ndrwxr-xr-x@  5 jasontitus  staff    160 Dec 20 10:33 ..\ndrwxr-xr-x@ 12 jasontitus  staff    384 Dec 20 10:33 .git\n-rw-r--r--@  1 jasontitus  staff     31 Dec 20 10:33 .gitignore\n-rw-r--r--@  1 jasontitus  staff     40 Dec 20 10:33 Makefile\n-rwxr-xr-x@  1 jasontitus  staff  34600 Dec 20 10:33 logproc\n-rw-r--r--@  1 jasontitus  staff   2988 Dec 20 10:33 logproc.c\ndrwxr-xr-x@  3 jasontitus  staff     96 Dec 20 10:33 logproc.dSYM\nlrwxr-xr-x@  1 jasontitus  staff     65 Dec 20 10:33 references -> /Users/jasontitus/experiments/cpu-xray/skills/cpu-xray/references\ndrwxr-xr-x@  3 jasontitus  staff     96 Dec 20 10:33 scripts\ncpu-xray doctor: Darwin arm64, 12 CPUs\n\nCapabilities:\n  hotspot discovery: time sampling with sample\n  acceptance evidence: hardware: cycles, instructions and core residency\n  instruction count diagnostics: unavailable (install valgrind)\n  allocation profiling: unavailable (install valgrind)\n  loop simulation: llvm-mca\n\nTools:\n  c_compiler: /opt/homebrew/opt/llvm/bin/clang\n  clang: /opt/homebrew/opt/llvm/bin/clang\n  llvm_mca: /opt/homebrew/opt/llvm/bin/llvm-mca\n  llvm_symbolizer: /opt/homebrew/opt/llvm/bin/llvm-symbolizer\n  llvm_objdump: /opt/homebrew/opt/llvm/bin/llvm-objdump\n  rust_demangler: /opt/homebrew/opt/llvm/bin/llvm-cxxfilt\n  valgrind: missing\n  sample: /usr/bin/sample\n  xcrun: /usr/bin/xcrun\n  runner probe: ok=True hardware_counters=True task_clock=False source=proc_pid_rusage\n\nAdvice:\n  - Install valgrind for deterministic instruction counts (simulate) and DHAT allocation profiles (memory).\n",
+                      "stdout": "~/experiments/nemochonk-xray-eval/work/cpu_agent_trial\ntotal 96\ndrwxr-xr-x@ 10 user  staff    320 Dec 20 10:33 .\ndrwxr-xr-x@  5 user  staff    160 Dec 20 10:33 ..\ndrwxr-xr-x@ 12 user  staff    384 Dec 20 10:33 .git\n-rw-r--r--@  1 user  staff     31 Dec 20 10:33 .gitignore\n-rw-r--r--@  1 user  staff     40 Dec 20 10:33 Makefile\n-rwxr-xr-x@  1 user  staff  34600 Dec 20 10:33 logproc\n-rw-r--r--@  1 user  staff   2988 Dec 20 10:33 logproc.c\ndrwxr-xr-x@  3 user  staff     96 Dec 20 10:33 logproc.dSYM\nlrwxr-xr-x@  1 user  staff     65 Dec 20 10:33 references -> ~/experiments/cpu-xray/skills/cpu-xray/references\ndrwxr-xr-x@  3 user  staff     96 Dec 20 10:33 scripts\ncpu-xray doctor: Darwin arm64, 12 CPUs\n\nCapabilities:\n  hotspot discovery: time sampling with sample\n  acceptance evidence: hardware: cycles, instructions and core residency\n  instruction count diagnostics: unavailable (install valgrind)\n  allocation profiling: unavailable (install valgrind)\n  loop simulation: llvm-mca\n\nTools:\n  c_compiler: /opt/homebrew/opt/llvm/bin/clang\n  clang: /opt/homebrew/opt/llvm/bin/clang\n  llvm_mca: /opt/homebrew/opt/llvm/bin/llvm-mca\n  llvm_symbolizer: /opt/homebrew/opt/llvm/bin/llvm-symbolizer\n  llvm_objdump: /opt/homebrew/opt/llvm/bin/llvm-objdump\n  rust_demangler: /opt/homebrew/opt/llvm/bin/llvm-cxxfilt\n  valgrind: missing\n  sample: /usr/bin/sample\n  xcrun: /usr/bin/xcrun\n  runner probe: ok=True hardware_counters=True task_clock=False source=proc_pid_rusage\n\nAdvice:\n  - Install valgrind for deterministic instruction counts (simulate) and DHAT allocation profiles (memory).\n",
                       "stderr": ""
                     }
                   }
@@ -797,7 +797,7 @@
                     },
                     "result": {
                       "ok": true,
-                      "path": "/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc.c",
+                      "path": "~/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc.c",
                       "content": "#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n\ntypedef struct {\n    size_t dim;\n    int reps;\n    uint32_t seed;\n} Config;\n\nstatic int parse_cfg(int argc, char **argv, Config *cfg) {\n    cfg->dim = 4096;\n    cfg->reps = 8;\n    cfg->seed = 0x9E3779B9u;\n    if (argc > 1) {\n        char *end = NULL;\n        long v = strtol(argv[1], &end, 10);\n        if (!end || *end != '\\0' || v < 0 || v > 16384) return -1;\n        cfg->dim = (size_t)v;\n    }\n    if (argc > 2) {\n        char *end = NULL;\n        long r = strtol(argv[2], &end, 10);\n        if (!end || *end != '\\0' || r < 0 || r > 1000) return -1;\n        cfg->reps = (int)r;\n    }\n    if (argc > 3) {\n        char *end = NULL;\n        unsigned long s = strtoul(argv[3], &end, 10);\n        if (!end || *end != '\\0') return -1;\n        cfg->seed = (uint32_t)s;\n    }\n    return 0;\n}\n\n__attribute__((noinline)) static void fill_telemetry(uint32_t *grid, size_t dim, uint32_t seed) {\n    uint32_t s = seed;\n    size_t total = dim * dim;\n    for (size_t k = 0; k < total; k++) {\n        s ^= s << 13;\n        s ^= s >> 17;\n        s ^= s << 5;\n        grid[k] = s ^ (uint32_t)k;\n    }\n}\n\n__attribute__((noinline)) static uint32_t band_gain(size_t col, uint32_t salt) {\n    uint32_t x = (uint32_t)(col * 2654435761u) ^ salt;\n    for (int step = 0; step < 4; step++) {\n        x ^= x >> 15;\n        x *= 0x2C1B3C6Du;\n        x ^= x >> 12;\n    }\n    return (x | 1u);\n}\n\n__attribute__((noinline)) static uint64_t accumulate_bands(const uint32_t *grid, size_t dim, uint32_t salt) {\n    uint64_t acc = 0;\n    for (size_t col = 0; col < dim; col++) {\n        for (size_t row = 0; row < dim; row++) {\n            uint32_t gain = band_gain(col, salt);\n            uint32_t val = grid[row * dim + col];\n            acc += (uint64_t)(val * gain);\n        }\n    }\n    return acc;\n}\n\n__attribute__((noinline)) static void format_digest(char *out, size_t cap, uint64_t digest, size_t dim, int reps) {\n    snprintf(out, cap, \"dim=%zu reps=%d digest=%016llx\\n\", dim, reps, (unsigned long long)digest);\n}\n\nint main(int argc, char **argv) {\n    Config cfg;\n    if (parse_cfg(argc, argv, &cfg) != 0) {\n        fprintf(stderr, \"invalid arguments\\n\");\n        return 2;\n    }\n    size_t count = cfg.dim * cfg.dim;\n    uint32_t *grid = count ? (uint32_t *)malloc(count * sizeof(uint32_t)) : NULL;\n    if (count && !grid) {\n        fprintf(stderr, \"allocation failed\\n\");\n        return 1;\n    }\n    if (count) {\n        fill_telemetry(grid, cfg.dim, cfg.seed);\n    }\n    uint64_t rolling = 0xCBF29CE484222325ULL;\n    for (int r = 0; r < cfg.reps; r++) {\n        uint64_t band = count ? accumulate_bands(grid, cfg.dim, cfg.seed + (uint32_t)r) : 0ULL;\n        rolling = (rolling ^ band) * 0x100000001B3ULL;\n        __asm__ __volatile__(\"\" : : \"r\"(grid), \"r\"(rolling) : \"memory\");\n    }\n    char line[128];\n    format_digest(line, sizeof(line), rolling, cfg.dim, cfg.reps);\n    fputs(line, stdout);\n    free(grid);\n    return 0;\n}\n"
                     }
                   }
@@ -867,7 +867,7 @@
                       "exit_code": 0,
                       "duration_s": 2.5,
                       "server_settle_s": 1.13,
-                      "stdout": "# CPU X-Ray Hunt Brief (`logproc-20261220-103501`)\n\n## Workload & Baseline\n- **Command:** `./logproc 4096 8`\n- **Working dir:** `/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial`\n- **Executable:** `/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc` (frozen baseline: `/private/var/folders/jw/h7c1tkps4qn28mv639_hxzx40000gn/T/cpu-xray-hunts/logproc-20261220-103501/baseline/logproc`)\n- **Repo:** `/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial`\n- **Build cmd (explicit):** `clang -O2 -g -o logproc logproc.c`\n- **Verify cmd:** `exact exit + stdout + output-file SHA-256 parity`\n- **Baseline metrics:** wall `545.21 ms`, cycles `1,748,949,309`, instructions `786,532,839`, IPC `0.450`, P-core `1.0`, quiet `True`\n- **Estimated `iterate --rounds 6 --control` duration:** ~`43.2 s` (79 trials)\n- **Warnings:** COUNTER_SCOPE: counters cover a separate whole-process run, not the sampled interval.; SHORT_WORKLOAD: extend the benchmark to cover startup delay plus the sampling interval.\n- **Input protection scope:** Static argv path inspection only covers positional file arguments and standard -o/--output flags; pre-existing regular inputs up to 256 MiB are copied in full (larger inputs use a same-directory hardlink backup that recovers unlinks/renames, not in-place byte overwrites), and files discovered indirectly via config files, environment variables, directory traversal, or hardcoded paths are not backed up. Use disposable copies and keep-original flags (-k / -o) for arbitrary commands.\n\n## Top Hotspots (Amdahl Leverage)\n| Rank | Function | Binary | Exclusive % | 2x Speedup | Source |\n|---:|---|---|---:|---:|---|\n| 1 | `accumulate_bands` | `logproc` | 100.0% | 1.990x | `logproc.c:61` |\n\n## Primary Target\n- **Function:** `accumulate_bands` (100.0% exclusive, 2x -> 1.990x, ceiling 20.00x)\n- **Location:** `/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc.c:61`\n- **Modeled regime:** `CALLS_IN_LOOP`\n\n### Forensics\n```\nStatic regime: CALLS_IN_LOOP | flags: NON_INLINED_CALLS_IN_LOOP(1), CALLS_IN_LOOP(band_gain), LOW_PROCESS_IPC(0.450), PROCESS_RSS_EXCEEDS_L2 | top advice: Profile band_gain inside the loop. Consider batching or inl\n... [middle truncated] ...\nKiB L2` (15c).\n2. Codegen & SIMD Rule: Preserve exact public signature and safe boundary checks; target `NEON` (128-bit SIMD).\n```\n\n### Target Source\n```\n// === CPU X-RAY EXTRACTED CHUNK: `accumulate_bands` (logproc.c:58-68) [lang=c] ===\n\n// C context: synthetic_standalone; TU=/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc.c; compiler=/opt/homebrew/opt/llvm/bin/clang; cwd=/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial; flags=['-O3', '-gline-tables-only', '-I', '/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial', '-Rpass=loop-vectorize', '-Rpass-missed=loop-vectorize', '-Rpass-analysis=loop-vectorize', '-target', 'aarch64-apple-darwin', '-mcpu=apple-m2']\n// Active compiler-preprocessed definitions; original compiler-reported file/line spans, not verbatim source. Not verified release codegen.\n\n// --- Referenced Helpers (hotness and inlining unverified) ---\n// Helper `band_gain` (/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc.c:48-56)\n__attribute__((noinline)) static uint32_t band_gain(size_t col, uint32_t salt) {\n    uint32_t x = (uint32_t)(col * 2654435761u) ^ salt;\n    for (int step = 0; step < 4; step++) {\n        x ^= x >> 15;\n        x *= 0x2C1B3C6Du;\n        x ^= x >> 12;\n    }\n    return (x | 1u);\n}\n\n// --- Target Function (logproc.c:58-68) ---\n__attribute__((noinline)) static uint64_t accumulate_bands(const uint32_t *grid, size_t dim, uint32_t salt) {\n    uint64_t acc = 0;\n    for (size_t col = 0; col < dim; col++) {\n        for (size_t row = 0; row < dim; row++) {\n            uint32_t gain = band_gain(col, salt);\n            uint32_t val = grid[row * dim + col];\n            acc += (uint64_t)(val * gain);\n        }\n    }\n    return acc;\n}\n```\n\n## Next Step (Closed-Loop Iteration)\n1. State one falsifiable hypothesis based on the hotspot and forensics above.\n2. Edit the target source file in the repo.\n3. Run:\n```bash\ncpu-xray iterate /private/var/folders/jw/h7c1tkps4qn28mv639_hxzx40000gn/T/cpu-xray-hunts/logproc-20261220-103501 --hypothesis '<your hypothesis>' --rounds 5 --revert-on-reject --promote\n```\n(A/A `--control` is enabled by default; pass `--no-control` only for fast unverified screening.)\n\n",
+                      "stdout": "# CPU X-Ray Hunt Brief (`logproc-20261220-103501`)\n\n## Workload & Baseline\n- **Command:** `./logproc 4096 8`\n- **Working dir:** `~/experiments/nemochonk-xray-eval/work/cpu_agent_trial`\n- **Executable:** `~/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc` (frozen baseline: `/private/var/folders/jw/h7c1tkps4qn28mv639_hxzx40000gn/T/cpu-xray-hunts/logproc-20261220-103501/baseline/logproc`)\n- **Repo:** `~/experiments/nemochonk-xray-eval/work/cpu_agent_trial`\n- **Build cmd (explicit):** `clang -O2 -g -o logproc logproc.c`\n- **Verify cmd:** `exact exit + stdout + output-file SHA-256 parity`\n- **Baseline metrics:** wall `545.21 ms`, cycles `1,748,949,309`, instructions `786,532,839`, IPC `0.450`, P-core `1.0`, quiet `True`\n- **Estimated `iterate --rounds 6 --control` duration:** ~`43.2 s` (79 trials)\n- **Warnings:** COUNTER_SCOPE: counters cover a separate whole-process run, not the sampled interval.; SHORT_WORKLOAD: extend the benchmark to cover startup delay plus the sampling interval.\n- **Input protection scope:** Static argv path inspection only covers positional file arguments and standard -o/--output flags; pre-existing regular inputs up to 256 MiB are copied in full (larger inputs use a same-directory hardlink backup that recovers unlinks/renames, not in-place byte overwrites), and files discovered indirectly via config files, environment variables, directory traversal, or hardcoded paths are not backed up. Use disposable copies and keep-original flags (-k / -o) for arbitrary commands.\n\n## Top Hotspots (Amdahl Leverage)\n| Rank | Function | Binary | Exclusive % | 2x Speedup | Source |\n|---:|---|---|---:|---:|---|\n| 1 | `accumulate_bands` | `logproc` | 100.0% | 1.990x | `logproc.c:61` |\n\n## Primary Target\n- **Function:** `accumulate_bands` (100.0% exclusive, 2x -> 1.990x, ceiling 20.00x)\n- **Location:** `~/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc.c:61`\n- **Modeled regime:** `CALLS_IN_LOOP`\n\n### Forensics\n```\nStatic regime: CALLS_IN_LOOP | flags: NON_INLINED_CALLS_IN_LOOP(1), CALLS_IN_LOOP(band_gain), LOW_PROCESS_IPC(0.450), PROCESS_RSS_EXCEEDS_L2 | top advice: Profile band_gain inside the loop. Consider batching or inl\n... [middle truncated] ...\nKiB L2` (15c).\n2. Codegen & SIMD Rule: Preserve exact public signature and safe boundary checks; target `NEON` (128-bit SIMD).\n```\n\n### Target Source\n```\n// === CPU X-RAY EXTRACTED CHUNK: `accumulate_bands` (logproc.c:58-68) [lang=c] ===\n\n// C context: synthetic_standalone; TU=~/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc.c; compiler=/opt/homebrew/opt/llvm/bin/clang; cwd=~/experiments/nemochonk-xray-eval/work/cpu_agent_trial; flags=['-O3', '-gline-tables-only', '-I', '~/experiments/nemochonk-xray-eval/work/cpu_agent_trial', '-Rpass=loop-vectorize', '-Rpass-missed=loop-vectorize', '-Rpass-analysis=loop-vectorize', '-target', 'aarch64-apple-darwin', '-mcpu=apple-m2']\n// Active compiler-preprocessed definitions; original compiler-reported file/line spans, not verbatim source. Not verified release codegen.\n\n// --- Referenced Helpers (hotness and inlining unverified) ---\n// Helper `band_gain` (~/experiments/nemochonk-xray-eval/work/cpu_agent_trial/logproc.c:48-56)\n__attribute__((noinline)) static uint32_t band_gain(size_t col, uint32_t salt) {\n    uint32_t x = (uint32_t)(col * 2654435761u) ^ salt;\n    for (int step = 0; step < 4; step++) {\n        x ^= x >> 15;\n        x *= 0x2C1B3C6Du;\n        x ^= x >> 12;\n    }\n    return (x | 1u);\n}\n\n// --- Target Function (logproc.c:58-68) ---\n__attribute__((noinline)) static uint64_t accumulate_bands(const uint32_t *grid, size_t dim, uint32_t salt) {\n    uint64_t acc = 0;\n    for (size_t col = 0; col < dim; col++) {\n        for (size_t row = 0; row < dim; row++) {\n            uint32_t gain = band_gain(col, salt);\n            uint32_t val = grid[row * dim + col];\n            acc += (uint64_t)(val * gain);\n        }\n    }\n    return acc;\n}\n```\n\n## Next Step (Closed-Loop Iteration)\n1. State one falsifiable hypothesis based on the hotspot and forensics above.\n2. Edit the target source file in the repo.\n3. Run:\n```bash\ncpu-xray iterate /private/var/folders/jw/h7c1tkps4qn28mv639_hxzx40000gn/T/cpu-xray-hunts/logproc-20261220-103501 --hypothesis '<your hypothesis>' --rounds 5 --revert-on-reject --promote\n```\n(A/A `--control` is enabled by default; pass `--no-control` only for fast unverified screening.)\n\n",
                       "stderr": ""
                     }
                   }
@@ -1215,7 +1215,7 @@
                     },
                     "result": {
                       "ok": true,
-                      "path": "/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial/edge_cases.sh",
+                      "path": "~/experiments/nemochonk-xray-eval/work/cpu_agent_trial/edge_cases.sh",
                       "bytes_written": 1614
                     }
                   }
@@ -1223,7 +1223,7 @@
               }
             ]
           },
-          "workspace": "/Users/jasontitus/experiments/nemochonk-xray-eval/work/cpu_agent_trial"
+          "workspace": "~/experiments/nemochonk-xray-eval/work/cpu_agent_trial"
         },
         "metal_xray_agent": {
           "grade": {
@@ -1251,32 +1251,32 @@
               "./scripts/metal-xray analyze cooler_moe_fold.metal --function cooler_moe_fold_stage --chip local --dispatch '{\"threads\":[256,1,1],\"grid\":[128,1,1]}' --reflect-pso --offline --format json > /tmp/cooler_baseline_analyze.json; python3 - <<'PY'\nimport json\np='/tmp/cooler_baseline_analyze.json'\nd=json.load(open(p))\nprint(json.dumps(d, indent=2)[:20000])\nPY",
               "./scripts/metal-xray analyze cooler_moe_fold.metal --function cooler_moe_fold_stage --chip local --dispatch '{\"threads\":[256,1,1],\"grid\":[128,1,1]}' --reflect-pso --offline --format json | python3 -c \"import sys,json; d=json.load(sys.stdin); print(json.dumps({k:d.get(k) for k in ['air_profile','cost_estimate']}, indent=2))\"",
               "./scripts/metal-xray analyze cooler_moe_fold.metal --function cooler_moe_fold_stage --chip local --dispatch '{\"threads\":[256,1,1],\"grid\":[128,1,1]}' --reflect-pso --offline --format json | python3 -c \"import sys,json; d=json.load(sys.stdin); a=d['air_profile']; print(json.dumps({k:a.get(k) for k in ['static_tg_bytes','pso_max_threads_per_tg','pso_static_tg_bytes','bank_conflict_arrays','bank_conflict_details','loop_strided_or_gather_loads','loop_scalar_coalesced_loads','loop_vec_coalesced_loads','max_vec_load_bytes','barriers_total','barriers_in_loop','unaligned_vec_accesses','nan_swallow_ops','est_live_regs_32b']}, indent=2)); print('cost_estimate:', json.dumps(d.get('cost_estimate'), indent=2))\"",
-              "grep -R \"check_buffer_index\\|check_elements\\|source_file\\|variants\" -n /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray | head -80",
-              "grep -R \"def .*pick\\|PICK_VERIFICATION_CONTRACT\\|bit_exact\" -n /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts | head -80",
-              "find /Users/jasontitus/experiments/metal-xray/skills/metal-xray -maxdepth 3 -type f | sed 's#^.*/##' | sort | head -100",
-              "wc -l /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray; grep -n \"def cmd_pick\\|def .*pick\\|check_buffer_index\\|source_file\\|variants\" /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray | head -100",
+              "grep -R \"check_buffer_index\\|check_elements\\|source_file\\|variants\" -n ~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray | head -80",
+              "grep -R \"def .*pick\\|PICK_VERIFICATION_CONTRACT\\|bit_exact\" -n ~/experiments/metal-xray/skills/metal-xray/scripts | head -80",
+              "find ~/experiments/metal-xray/skills/metal-xray -maxdepth 3 -type f | sed 's#^.*/##' | sort | head -100",
+              "wc -l ~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray; grep -n \"def cmd_pick\\|def .*pick\\|check_buffer_index\\|source_file\\|variants\" ~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray | head -100",
               "python3 - <<'PY'\nimport metal_xray, pathlib\nprint(pathlib.Path(metal_xray.__file__).parent)\nPY",
-              "grep -R \"check_buffer_index\\|source_file\\|variants\" -n /Users/jasontitus/experiments/metal-xray/src/metal_xray | head -100",
-              "sed -n '1,240p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py",
-              "sed -n '240,520p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py",
-              "sed -n '520,760p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py",
-              "sed -n '1,220p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/autotuner.py",
-              "grep -n \"def _payload\\|def _variants\\|def _source\\|def load_spec\\|def _metal_std\" /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py",
-              "sed -n '1,180p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/measurement.py",
-              "sed -n '70,150p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py; sed -n '300,430p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py",
-              "grep -n \"def run_probe_local\\|def local_worker_hygiene\\|def reflect_pso_local\" /Users/jasontitus/experiments/metal-xray/src/metal_xray/autotuner.py",
-              "sed -n '700,900p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm",
+              "grep -R \"check_buffer_index\\|source_file\\|variants\" -n ~/experiments/metal-xray/src/metal_xray | head -100",
+              "sed -n '1,240p' ~/experiments/metal-xray/src/metal_xray/pick.py",
+              "sed -n '240,520p' ~/experiments/metal-xray/src/metal_xray/pick.py",
+              "sed -n '520,760p' ~/experiments/metal-xray/src/metal_xray/pick.py",
+              "sed -n '1,220p' ~/experiments/metal-xray/src/metal_xray/autotuner.py",
+              "grep -n \"def _payload\\|def _variants\\|def _source\\|def load_spec\\|def _metal_std\" ~/experiments/metal-xray/src/metal_xray/pick.py",
+              "sed -n '1,180p' ~/experiments/metal-xray/src/metal_xray/measurement.py",
+              "sed -n '70,150p' ~/experiments/metal-xray/src/metal_xray/pick.py; sed -n '300,430p' ~/experiments/metal-xray/src/metal_xray/pick.py",
+              "grep -n \"def run_probe_local\\|def local_worker_hygiene\\|def reflect_pso_local\" ~/experiments/metal-xray/src/metal_xray/autotuner.py",
+              "sed -n '700,900p' ~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm",
               "./scripts/metal-xray dispatch-profile --help",
               "./scripts/metal-xray diff-test --help",
-              "sed -n '760,900p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/autotuner.py; sed -n '464,560p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/autotuner.py",
-              "grep -R \"def cmd_dispatch_profile\\|dispatch_profile\" -n /Users/jasontitus/experiments/metal-xray/src/metal_xray | head -40",
-              "grep -R \"shader-profile\" -n /Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py | head -20; grep -n \"def cmd_shader_profile\" /Users/jasontitus/experiments/metal-xray/src/metal_xray/*.py",
-              "find /Users/jasontitus/experiments/metal-xray -maxdepth 3 -type f \\( -name '*dispatch*' -o -name '*profile*' \\) -print | head -50",
-              "sed -n '1,180p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py; sed -n '498,620p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py",
-              "sed -n '1,220p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_dispatch_prof.mm",
-              "sed -n '1,220p' /Users/jasontitus/experiments/metal-xray/tests/test_dispatch_profile.py",
-              "grep -R \"newLibraryWithSource\\|newLibraryWithURL\" -n /Users/jasontitus/experiments/metal-xray/src /Users/jasontitus/experiments/metal-xray/tests 2>/dev/null | head -20",
-              "grep -n \"def cmd_pick\" -A 60 /Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py | head -80"
+              "sed -n '760,900p' ~/experiments/metal-xray/src/metal_xray/autotuner.py; sed -n '464,560p' ~/experiments/metal-xray/src/metal_xray/autotuner.py",
+              "grep -R \"def cmd_dispatch_profile\\|dispatch_profile\" -n ~/experiments/metal-xray/src/metal_xray | head -40",
+              "grep -R \"shader-profile\" -n ~/experiments/metal-xray/src/metal_xray/cli.py | head -20; grep -n \"def cmd_shader_profile\" ~/experiments/metal-xray/src/metal_xray/*.py",
+              "find ~/experiments/metal-xray -maxdepth 3 -type f \\( -name '*dispatch*' -o -name '*profile*' \\) -print | head -50",
+              "sed -n '1,180p' ~/experiments/metal-xray/src/metal_xray/dispatch_profile.py; sed -n '498,620p' ~/experiments/metal-xray/src/metal_xray/dispatch_profile.py",
+              "sed -n '1,220p' ~/experiments/metal-xray/src/metal_xray/native/metal_dispatch_prof.mm",
+              "sed -n '1,220p' ~/experiments/metal-xray/tests/test_dispatch_profile.py",
+              "grep -R \"newLibraryWithSource\\|newLibraryWithURL\" -n ~/experiments/metal-xray/src ~/experiments/metal-xray/tests 2>/dev/null | head -20",
+              "grep -n \"def cmd_pick\" -A 60 ~/experiments/metal-xray/src/metal_xray/cli.py | head -80"
             ],
             "files_written": []
           },
@@ -1319,7 +1319,7 @@
                       "exit_code": 0,
                       "duration_s": 0.02,
                       "server_settle_s": 1.14,
-                      "stdout": "/Users/jasontitus/experiments/nemochonk-xray-eval/work/metal_agent_trial\ntotal 8\ndrwxr-xr-x@ 5 jasontitus  staff   160 Dec 20 10:40 .\ndrwxr-xr-x@ 5 jasontitus  staff   160 Dec 20 10:40 ..\n-rw-r--r--@ 1 jasontitus  staff  3953 Dec 20 10:40 cooler_moe_fold.metal\nlrwxr-xr-x@ 1 jasontitus  staff    69 Dec 20 10:40 references -> /Users/jasontitus/experiments/metal-xray/skills/metal-xray/references\ndrwxr-xr-x@ 3 jasontitus  staff    96 Dec 20 10:40 scripts\n./cooler_moe_fold.metal\n",
+                      "stdout": "~/experiments/nemochonk-xray-eval/work/metal_agent_trial\ntotal 8\ndrwxr-xr-x@ 5 user  staff   160 Dec 20 10:40 .\ndrwxr-xr-x@ 5 user  staff   160 Dec 20 10:40 ..\n-rw-r--r--@ 1 user  staff  3953 Dec 20 10:40 cooler_moe_fold.metal\nlrwxr-xr-x@ 1 user  staff    69 Dec 20 10:40 references -> ~/experiments/metal-xray/skills/metal-xray/references\ndrwxr-xr-x@ 3 user  staff    96 Dec 20 10:40 scripts\n./cooler_moe_fold.metal\n",
                       "stderr": ""
                     }
                   },
@@ -1366,7 +1366,7 @@
                     },
                     "result": {
                       "ok": true,
-                      "path": "/Users/jasontitus/experiments/nemochonk-xray-eval/work/metal_agent_trial/cooler_moe_fold.metal",
+                      "path": "~/experiments/nemochonk-xray-eval/work/metal_agent_trial/cooler_moe_fold.metal",
                       "content": "#include <metal_stdlib>\nusing namespace metal;\n\n// Routed + shared MoE fold stage.\n// Inputs:\n//   x        [[buffer(0)]]: float [128, 256] (131,072 bytes)\n//   w_routed [[buffer(1)]]: float [64, 256]  (65,536 bytes)\n//   w_shared [[buffer(2)]]: float [64, 256]  (65,536 bytes)\n// Output:\n//   out      [[buffer(3)]]: float [128, 32]  (16,384 bytes, 4,096 float elements)\n// Baseline dispatch:\n//   threads = [256, 1, 1], grid = [128, 1, 1] (threadgroups)\nkernel void cooler_moe_fold_stage(\n    device const float* x          [[buffer(0)]],\n    device const float* w_routed   [[buffer(1)]],\n    device const float* w_shared   [[buffer(2)]],\n    device float* out              [[buffer(3)]],\n    uint tid                       [[thread_index_in_threadgroup]],\n    uint tgid                      [[threadgroup_position_in_grid]],\n    uint lane                      [[thread_index_in_simdgroup]],\n    uint sg                        [[simdgroup_index_in_threadgroup]]\n) {\n    float partial = 0.0f;\n    const uint out_col = tid & 31u;\n    const uint k_group = tid >> 5;\n\n    if (tgid < 64u) {\n        threadgroup float4 routed_stage[576];\n        threadgroup float transpose_routed[32][32];\n\n        for (uint idx = tid; idx < 64u; idx += 256u) {\n            uint base = tgid * 256u + idx * 4u;\n            routed_stage[idx] = float4(x[base], x[base + 1u], x[base + 2u], x[base + 3u]);\n        }\n        for (uint idx = tid; idx < 512u; idx += 256u) {\n            uint c = idx >> 4;\n            uint k4 = idx & 15u;\n            uint wbase = ((tgid & 1u) * 32u + c) * 256u + k4 * 4u;\n            routed_stage[64u + idx] = float4(w_routed[wbase], w_routed[wbase + 1u], w_routed[wbase + 2u], w_routed[wbase + 3u]);\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n\n        float acc = 0.0f;\n        for (uint k4 = k_group; k4 < 16u; k4 += 8u) {\n            float4 xv = routed_stage[k4];\n            float4 wv = routed_stage[64u + out_col * 16u + k4];\n            acc = fma(xv.x, wv.x, acc);\n            acc = fma(xv.y, wv.y, acc);\n            acc = fma(xv.z, wv.z, acc);\n            acc = fma(xv.w, wv.w, acc);\n        }\n        transpose_routed[out_col][k_group] = acc;\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n\n        if (sg == 0u) {\n            float s = 0.0f;\n            for (uint g = 0u; g < 8u; ++g) {\n                s += transpose_routed[lane][g];\n            }\n            partial = s;\n            out[tgid * 32u + lane] = partial;\n        }\n    } else {\n        threadgroup float4 shared_stage[576];\n        threadgroup float transpose_shared[32][32];\n\n        uint stg = tgid - 64u;\n        for (uint idx = tid; idx < 64u; idx += 256u) {\n            uint base = tgid * 256u + idx * 4u;\n            shared_stage[idx] = float4(x[base], x[base + 1u], x[base + 2u], x[base + 3u]);\n        }\n        for (uint idx = tid; idx < 512u; idx += 256u) {\n            uint c = idx >> 4;\n            uint k4 = idx & 15u;\n            uint wbase = ((stg & 1u) * 32u + c) * 256u + 128u + k4 * 4u;\n            shared_stage[64u + idx] = float4(w_shared[wbase], w_shared[wbase + 1u], w_shared[wbase + 2u], w_shared[wbase + 3u]);\n        }\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n\n        float acc = 0.0f;\n        for (uint k4 = k_group; k4 < 16u; k4 += 8u) {\n            float4 xv = shared_stage[32u + k4];\n            float4 wv = shared_stage[64u + out_col * 16u + k4];\n            acc = fma(xv.x, wv.x, acc);\n            acc = fma(xv.y, wv.y, acc);\n            acc = fma(xv.z, wv.z, acc);\n            acc = fma(xv.w, wv.w, acc);\n        }\n        transpose_shared[out_col][k_group] = acc;\n        threadgroup_barrier(mem_flags::mem_threadgroup);\n\n        if (sg == 0u) {\n            float s = 0.0f;\n            for (uint g = 0u; g < 8u; ++g) {\n                s += transpose_shared[lane][g];\n            }\n            partial = s / (1.0f + exp(-s));\n            out[tgid * 32u + lane] = partial;\n        }\n    }\n}\n"
                     }
                   },
@@ -1431,7 +1431,7 @@
                       "exit_code": 0,
                       "duration_s": 0.03,
                       "server_settle_s": 1.14,
-                      "stdout": "total 0\ndrwxr-xr-x@ 3 jasontitus  staff   96 Dec 20 10:40 .\ndrwxr-xr-x@ 5 jasontitus  staff  160 Dec 20 10:40 ..\nlrwxr-xr-x@ 1 jasontitus  staff   77 Dec 20 10:40 metal-xray -> /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray\n",
+                      "stdout": "total 0\ndrwxr-xr-x@ 3 user  staff   96 Dec 20 10:40 .\ndrwxr-xr-x@ 5 user  staff  160 Dec 20 10:40 ..\nlrwxr-xr-x@ 1 user  staff   77 Dec 20 10:40 metal-xray -> ~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray\n",
                       "stderr": ""
                     }
                   },
@@ -1559,7 +1559,7 @@
                     "id": "call_a072255f0053a504_1a",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -R \"check_buffer_index\\|check_elements\\|source_file\\|variants\" -n /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray | head -80"
+                      "command": "grep -R \"check_buffer_index\\|check_elements\\|source_file\\|variants\" -n ~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray | head -80"
                     },
                     "result": {
                       "ok": true,
@@ -1574,7 +1574,7 @@
                     "id": "call_525aadf9bbe31f39_1b",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -R \"def .*pick\\|PICK_VERIFICATION_CONTRACT\\|bit_exact\" -n /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts | head -80"
+                      "command": "grep -R \"def .*pick\\|PICK_VERIFICATION_CONTRACT\\|bit_exact\" -n ~/experiments/metal-xray/skills/metal-xray/scripts | head -80"
                     },
                     "result": {
                       "ok": true,
@@ -1589,7 +1589,7 @@
                     "id": "call_b9c39821986e5ed5_1c",
                     "name": "run_command",
                     "arguments": {
-                      "command": "find /Users/jasontitus/experiments/metal-xray/skills/metal-xray -maxdepth 3 -type f | sed 's#^.*/##' | sort | head -100"
+                      "command": "find ~/experiments/metal-xray/skills/metal-xray -maxdepth 3 -type f | sed 's#^.*/##' | sort | head -100"
                     },
                     "result": {
                       "ok": true,
@@ -1624,14 +1624,14 @@
                     "id": "call_0c74f44116e9de88_1d",
                     "name": "run_command",
                     "arguments": {
-                      "command": "wc -l /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray; grep -n \"def cmd_pick\\|def .*pick\\|check_buffer_index\\|source_file\\|variants\" /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray | head -100"
+                      "command": "wc -l ~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray; grep -n \"def cmd_pick\\|def .*pick\\|check_buffer_index\\|source_file\\|variants\" ~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray | head -100"
                     },
                     "result": {
                       "ok": true,
                       "exit_code": 0,
                       "duration_s": 0.02,
                       "server_settle_s": 1.17,
-                      "stdout": "      60 /Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray\n",
+                      "stdout": "      60 ~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray\n",
                       "stderr": ""
                     }
                   }
@@ -1663,7 +1663,7 @@
                     },
                     "result": {
                       "ok": true,
-                      "path": "/Users/jasontitus/experiments/metal-xray/skills/metal-xray/scripts/metal-xray",
+                      "path": "~/experiments/metal-xray/skills/metal-xray/scripts/metal-xray",
                       "content": "#!/bin/sh\n# Self-contained launcher for `metal-xray` (resolves symlinks from `~/.claude/skills/metal-xray` or `~/.agents/skills/metal-xray`,\n# respects active virtualenvs, and avoids self-recursive or ping-pong PATH execution when installed by copy).\nset -e\n\nFIND_PY=\"\"\nfor cand in \"${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}\" \"$(command -v python3 2>/dev/null || true)\" \"/usr/bin/python3\"; do\n    if [ -n \"$cand\" ] && [ -x \"$cand\" ]; then\n        FIND_PY=\"$cand\"\n        break\n    fi\ndone\n\nif [ -z \"$FIND_PY\" ]; then\n    echo \"Error: python3 not found on PATH\" >&2\n    exit 1\nfi\n\nSELF_REAL=\"$(\"$FIND_PY\" -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' \"$0\" 2>/dev/null || true)\"\nREPO_ROOT=\"$(\"$FIND_PY\" -c 'import os, pathlib, sys; print(pathlib.Path(os.path.realpath(sys.argv[1])).parents[3])' \"$0\" 2>/dev/null || true)\"\n\nif [ -n \"$REPO_ROOT\" ] && [ -d \"$REPO_ROOT/src/metal_xray\" ]; then\n    if [ -n \"${VIRTUAL_ENV:-}\" ] && [ -x \"$VIRTUAL_ENV/bin/python\" ]; then\n        PY_BIN=\"$VIRTUAL_ENV/bin/python\"\n    elif [ -x \"$REPO_ROOT/.venv/bin/python\" ]; then\n        PY_BIN=\"$REPO_ROOT/.venv/bin/python\"\n    else\n        PY_BIN=\"$FIND_PY\"\n    fi\n    PYTHONPATH=\"$REPO_ROOT/src${PYTHONPATH:+:$PYTHONPATH}\" exec \"$PY_BIN\" -m metal_xray.cli \"$@\"\nfi\n\n# Fallback to an installed `metal-xray` binary on PATH, skipping our own directory/realpath and passing shrunk PATH to prevent ping-pong recursion.\nFOUND_AND_PATH=\"$(\"$FIND_PY\" -c '\nimport os, sys\nself_real, bin_name = sys.argv[1], sys.argv[2]\nself_dir = os.path.dirname(self_real) if self_real else \"\"\nkept, found = [], \"\"\nfor p in os.environ.get(\"PATH\", \"\").split(os.pathsep):\n    if not p:\n        continue\n    cand = os.path.join(p, bin_name)\n    cand_real = os.path.realpath(cand) if os.path.exists(cand) else \"\"\n    if (self_dir and os.path.realpath(p) == self_dir) or (self_real and cand_real == self_real):\n        continue\n    kept.append(p)\n    if not found and os.path.isfile(cand) and os.access(cand, os.X_OK):\n        found = cand\nprint(found)\nprint(os.pathsep.join(kept))\n' \"$SELF_REAL\" \"metal-xray\" 2>/dev/null || true)\"\n\nFOUND=\"$(printf '%s\\n' \"$FOUND_AND_PATH\" | sed -n '1p')\"\nCLEAN_PATH=\"$(printf '%s\\n' \"$FOUND_AND_PATH\" | sed -n '2p')\"\nif [ -n \"$FOUND\" ]; then\n    PATH=\"$CLEAN_PATH\" exec \"$FOUND\" \"$@\"\nfi\n\necho \"Error: could not locate metal_xray package from $0 (install with 'pip install -e .' or symlink skills/metal-xray from the repo checkout)\" >&2\nexit 1\n"
                     }
                   }
@@ -1706,14 +1706,14 @@
                     "id": "call_51b00090dfe1879c_20",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -R \"check_buffer_index\\|source_file\\|variants\" -n /Users/jasontitus/experiments/metal-xray/src/metal_xray | head -100"
+                      "command": "grep -R \"check_buffer_index\\|source_file\\|variants\" -n ~/experiments/metal-xray/src/metal_xray | head -100"
                     },
                     "result": {
                       "ok": true,
                       "exit_code": 0,
                       "duration_s": 0.27,
                       "server_settle_s": 0.58,
-                      "stdout": "/Users/jasontitus/experiments/metal-xray/src/metal_xray/air_analyzer.py:4024:        if not s_nf or s_nf.startswith((\";\", \"!\", \"target \", \"source_filename\", \"attributes \", \"declare \")):\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:780:            if (nonnull_json(req[@\"check_buffer_index\"]) != nil)\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:781:                fail(@\"cannot specify both checks and check_buffer_index\");\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:812:        } else if (nonnull_json(req[@\"check_buffer_index\"]) != nil) {\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:814:            if (!unsigned_number(req[@\"check_buffer_index\"], slot) || !buffer_slots.count(slot))\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:815:                fail(@\"check_buffer_index does not name an allocated binding\");\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:826:            fail(@\"parity_only requires check_buffer_index and check_elements\");\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:1584:                @\"check_buffer_index\": req[@\"check_buffer_index\"] ?: (id)[NSNull null],\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/trace_analyzer.py:102:    *range(122, 129), # bfloat2..bfloat4 & matrix variants\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/trace_analyzer.py:700:            \"source_file\": str(src_path) if src_path else None,\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/measurement.py:96:    count, slot = payload.get(\"check_elements\"), payload.get(\"check_buffer_index\")\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/experiments.cpython-39.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/measurement.cpython-39.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/optimization_prompts.cpython-39.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/diff_tester.cpython-315.pyc matches\nBinary file /Users/\n... [middle truncated] ...\nmetal-xray/src/metal_xray/pick.py:424:        payload[\"check_buffer_index\"] = index\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:430:        # Two to four variants: rotated palindromic ABBA rounds cancel position and clock-ramp bias.\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:433:        # Five or more variants: rotated alternating passes give two samples per round.\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:490:    variants = _variants(document)\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:493:    payload = _payload(document, source, variants, rounds, repeats, warmup)\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:496:    key = cache_key(document, source, identity, variants)\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:614:    if len(rows) != len(variants):\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:616:    if [row.get(\"label\") for row in rows] != [variant[\"label\"] for variant in variants]:\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:617:        raise ValueError(\"probe results do not match the requested variants\")\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:646:        raise ValueError(\"variants are not bit-identical to %r: %s\" % (reference.get(\"label\"), \", \".join(mismatched)))\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:657:    if 2 <= len(variants) <= 4 and isinstance(result.get(\"ordered_samples\"), list):\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:677:    if 2 <= len(variants) <= 4:\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:684:            num_candidates=len(variants),\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:715:        \"winner\": winner, \"runner_up\": runner_up, \"identity\": identity, \"variants\": evidence,\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:834:    variants = _variants(document)\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:839:        _payload(document, source, variants, 5, 1, 6)\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py:844:    key = cache_key(document, source, identity, variants)\n",
+                      "stdout": "~/experiments/metal-xray/src/metal_xray/air_analyzer.py:4024:        if not s_nf or s_nf.startswith((\";\", \"!\", \"target \", \"source_filename\", \"attributes \", \"declare \")):\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:780:            if (nonnull_json(req[@\"check_buffer_index\"]) != nil)\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:781:                fail(@\"cannot specify both checks and check_buffer_index\");\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:812:        } else if (nonnull_json(req[@\"check_buffer_index\"]) != nil) {\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:814:            if (!unsigned_number(req[@\"check_buffer_index\"], slot) || !buffer_slots.count(slot))\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:815:                fail(@\"check_buffer_index does not name an allocated binding\");\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:826:            fail(@\"parity_only requires check_buffer_index and check_elements\");\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:1584:                @\"check_buffer_index\": req[@\"check_buffer_index\"] ?: (id)[NSNull null],\n~/experiments/metal-xray/src/metal_xray/trace_analyzer.py:102:    *range(122, 129), # bfloat2..bfloat4 & matrix variants\n~/experiments/metal-xray/src/metal_xray/trace_analyzer.py:700:            \"source_file\": str(src_path) if src_path else None,\n~/experiments/metal-xray/src/metal_xray/measurement.py:96:    count, slot = payload.get(\"check_elements\"), payload.get(\"check_buffer_index\")\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/experiments.cpython-39.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/measurement.cpython-39.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/optimization_prompts.cpython-39.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/diff_tester.cpython-315.pyc matches\nBinary file /Users/\n... [middle truncated] ...\nmetal-xray/src/metal_xray/pick.py:424:        payload[\"check_buffer_index\"] = index\n~/experiments/metal-xray/src/metal_xray/pick.py:430:        # Two to four variants: rotated palindromic ABBA rounds cancel position and clock-ramp bias.\n~/experiments/metal-xray/src/metal_xray/pick.py:433:        # Five or more variants: rotated alternating passes give two samples per round.\n~/experiments/metal-xray/src/metal_xray/pick.py:490:    variants = _variants(document)\n~/experiments/metal-xray/src/metal_xray/pick.py:493:    payload = _payload(document, source, variants, rounds, repeats, warmup)\n~/experiments/metal-xray/src/metal_xray/pick.py:496:    key = cache_key(document, source, identity, variants)\n~/experiments/metal-xray/src/metal_xray/pick.py:614:    if len(rows) != len(variants):\n~/experiments/metal-xray/src/metal_xray/pick.py:616:    if [row.get(\"label\") for row in rows] != [variant[\"label\"] for variant in variants]:\n~/experiments/metal-xray/src/metal_xray/pick.py:617:        raise ValueError(\"probe results do not match the requested variants\")\n~/experiments/metal-xray/src/metal_xray/pick.py:646:        raise ValueError(\"variants are not bit-identical to %r: %s\" % (reference.get(\"label\"), \", \".join(mismatched)))\n~/experiments/metal-xray/src/metal_xray/pick.py:657:    if 2 <= len(variants) <= 4 and isinstance(result.get(\"ordered_samples\"), list):\n~/experiments/metal-xray/src/metal_xray/pick.py:677:    if 2 <= len(variants) <= 4:\n~/experiments/metal-xray/src/metal_xray/pick.py:684:            num_candidates=len(variants),\n~/experiments/metal-xray/src/metal_xray/pick.py:715:        \"winner\": winner, \"runner_up\": runner_up, \"identity\": identity, \"variants\": evidence,\n~/experiments/metal-xray/src/metal_xray/pick.py:834:    variants = _variants(document)\n~/experiments/metal-xray/src/metal_xray/pick.py:839:        _payload(document, source, variants, 5, 1, 6)\n~/experiments/metal-xray/src/metal_xray/pick.py:844:    key = cache_key(document, source, identity, variants)\n",
                       "stderr": ""
                     }
                   }
@@ -1741,7 +1741,7 @@
                     "id": "call_d2708b594862b16a_21",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '1,240p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py"
+                      "command": "sed -n '1,240p' ~/experiments/metal-xray/src/metal_xray/pick.py"
                     },
                     "result": {
                       "ok": true,
@@ -1756,7 +1756,7 @@
                     "id": "call_aea64e7188b6967b_22",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '240,520p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py"
+                      "command": "sed -n '240,520p' ~/experiments/metal-xray/src/metal_xray/pick.py"
                     },
                     "result": {
                       "ok": true,
@@ -1771,7 +1771,7 @@
                     "id": "call_0f23d2d82e963065_23",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '520,760p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py"
+                      "command": "sed -n '520,760p' ~/experiments/metal-xray/src/metal_xray/pick.py"
                     },
                     "result": {
                       "ok": true,
@@ -1806,7 +1806,7 @@
                     "id": "call_11136a2362dca062_24",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '1,220p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/autotuner.py"
+                      "command": "sed -n '1,220p' ~/experiments/metal-xray/src/metal_xray/autotuner.py"
                     },
                     "result": {
                       "ok": true,
@@ -1821,7 +1821,7 @@
                     "id": "call_78b1e2b1630369cf_25",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -n \"def _payload\\|def _variants\\|def _source\\|def load_spec\\|def _metal_std\" /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py"
+                      "command": "grep -n \"def _payload\\|def _variants\\|def _source\\|def load_spec\\|def _metal_std\" ~/experiments/metal-xray/src/metal_xray/pick.py"
                     },
                     "result": {
                       "ok": true,
@@ -1836,7 +1836,7 @@
                     "id": "call_17eaf6ef34af524a_26",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '1,180p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/measurement.py"
+                      "command": "sed -n '1,180p' ~/experiments/metal-xray/src/metal_xray/measurement.py"
                     },
                     "result": {
                       "ok": true,
@@ -1871,7 +1871,7 @@
                     "id": "call_e822c6133d0f6070_27",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '70,150p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py; sed -n '300,430p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/pick.py"
+                      "command": "sed -n '70,150p' ~/experiments/metal-xray/src/metal_xray/pick.py; sed -n '300,430p' ~/experiments/metal-xray/src/metal_xray/pick.py"
                     },
                     "result": {
                       "ok": true,
@@ -1886,7 +1886,7 @@
                     "id": "call_7b72946db6c957fa_28",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -n \"def run_probe_local\\|def local_worker_hygiene\\|def reflect_pso_local\" /Users/jasontitus/experiments/metal-xray/src/metal_xray/autotuner.py"
+                      "command": "grep -n \"def run_probe_local\\|def local_worker_hygiene\\|def reflect_pso_local\" ~/experiments/metal-xray/src/metal_xray/autotuner.py"
                     },
                     "result": {
                       "ok": true,
@@ -1901,7 +1901,7 @@
                     "id": "call_403fb4b7b836e747_29",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '700,900p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm"
+                      "command": "sed -n '700,900p' ~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm"
                     },
                     "result": {
                       "ok": true,
@@ -1966,7 +1966,7 @@
                     "id": "call_e0d5db99074a1697_2c",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '760,900p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/autotuner.py; sed -n '464,560p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/autotuner.py"
+                      "command": "sed -n '760,900p' ~/experiments/metal-xray/src/metal_xray/autotuner.py; sed -n '464,560p' ~/experiments/metal-xray/src/metal_xray/autotuner.py"
                     },
                     "result": {
                       "ok": true,
@@ -2001,14 +2001,14 @@
                     "id": "call_1dabc2d54409faef_2d",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -R \"def cmd_dispatch_profile\\|dispatch_profile\" -n /Users/jasontitus/experiments/metal-xray/src/metal_xray | head -40"
+                      "command": "grep -R \"def cmd_dispatch_profile\\|dispatch_profile\" -n ~/experiments/metal-xray/src/metal_xray | head -40"
                     },
                     "result": {
                       "ok": true,
                       "exit_code": 0,
                       "duration_s": 0.23,
                       "server_settle_s": 1.13,
-                      "stdout": "/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_dispatch_prof.mm:394:        \"  \\\"schema_version\\\": \\\"metal_xray.dispatch_profile.v1\\\",\\n\"\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/__init__.py:55:from .dispatch_profile import (\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/__init__.py:56:    build_dispatch_profiler_dylib,\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/__init__.py:61:    run_dispatch_profile,\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/__init__.py:95:    \"build_dispatch_profiler_dylib\",\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/__init__.py:129:    \"run_dispatch_profile\",\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/__init__.cpython-39.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/cli.cpython-312.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/dispatch_profile.cpython-315.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/cli.cpython-315.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/dispatch_profile.cpython-39.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/dispatch_profile.cpython-312.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/__init__.cpython-315.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/cli.cpython-39.pyc matches\nBinary file /Users/jasontitus/experiments/metal-xray/src/metal_xray/__pycache__/__init__.cpython-312.pyc matches\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py:23:SCHEMA_VERSION = \"metal_xray.dispatch_profile.v1\"\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py:100:def build_dispatch_profiler_dylib(\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py:498:def run_dispatch_profile(\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py:515:    dylib = build_dispatch_profiler_dylib(cache_dir=cache_dir, force_rebuild=force_rebuild)\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:450:def cmd_dispatch_profile(args: argparse.Namespace) -> int:\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:451:    from .dispatch_profile import render_dispatch_markdown, run_dispatch_profile\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:459:    report, exit_code = run_dispatch_profile(\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:1221:    dp.set_defaults(func=cmd_dispatch_profile)\n",
+                      "stdout": "~/experiments/metal-xray/src/metal_xray/native/metal_dispatch_prof.mm:394:        \"  \\\"schema_version\\\": \\\"metal_xray.dispatch_profile.v1\\\",\\n\"\n~/experiments/metal-xray/src/metal_xray/__init__.py:55:from .dispatch_profile import (\n~/experiments/metal-xray/src/metal_xray/__init__.py:56:    build_dispatch_profiler_dylib,\n~/experiments/metal-xray/src/metal_xray/__init__.py:61:    run_dispatch_profile,\n~/experiments/metal-xray/src/metal_xray/__init__.py:95:    \"build_dispatch_profiler_dylib\",\n~/experiments/metal-xray/src/metal_xray/__init__.py:129:    \"run_dispatch_profile\",\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/__init__.cpython-39.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/cli.cpython-312.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/dispatch_profile.cpython-315.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/cli.cpython-315.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/dispatch_profile.cpython-39.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/dispatch_profile.cpython-312.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/__init__.cpython-315.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/cli.cpython-39.pyc matches\nBinary file ~/experiments/metal-xray/src/metal_xray/__pycache__/__init__.cpython-312.pyc matches\n~/experiments/metal-xray/src/metal_xray/dispatch_profile.py:23:SCHEMA_VERSION = \"metal_xray.dispatch_profile.v1\"\n~/experiments/metal-xray/src/metal_xray/dispatch_profile.py:100:def build_dispatch_profiler_dylib(\n~/experiments/metal-xray/src/metal_xray/dispatch_profile.py:498:def run_dispatch_profile(\n~/experiments/metal-xray/src/metal_xray/dispatch_profile.py:515:    dylib = build_dispatch_profiler_dylib(cache_dir=cache_dir, force_rebuild=force_rebuild)\n~/experiments/metal-xray/src/metal_xray/cli.py:450:def cmd_dispatch_profile(args: argparse.Namespace) -> int:\n~/experiments/metal-xray/src/metal_xray/cli.py:451:    from .dispatch_profile import render_dispatch_markdown, run_dispatch_profile\n~/experiments/metal-xray/src/metal_xray/cli.py:459:    report, exit_code = run_dispatch_profile(\n~/experiments/metal-xray/src/metal_xray/cli.py:1221:    dp.set_defaults(func=cmd_dispatch_profile)\n",
                       "stderr": ""
                     }
                   },
@@ -2016,14 +2016,14 @@
                     "id": "call_d66c9227e0ab7d06_2e",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -R \"shader-profile\" -n /Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py | head -20; grep -n \"def cmd_shader_profile\" /Users/jasontitus/experiments/metal-xray/src/metal_xray/*.py"
+                      "command": "grep -R \"shader-profile\" -n ~/experiments/metal-xray/src/metal_xray/cli.py | head -20; grep -n \"def cmd_shader_profile\" ~/experiments/metal-xray/src/metal_xray/*.py"
                     },
                     "result": {
                       "ok": false,
                       "exit_code": 1,
                       "duration_s": 0.02,
                       "server_settle_s": 0.02,
-                      "stdout": "/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:748:    elif args.cmd == \"shader-profile\":\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:778:    if args.cmd == \"shader-profile\":\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:918:    pat = sub.add_parser(\"analyze-trace\", help=\"Resolve top-N hottest kernels from shader-profile.json, shader-intervals.xml, or Metal 4 sushi.timeline.v1 JSONL to .metal sources and run AIR forensics\")\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:919:    pat.add_argument(\"trace\", help=\"Path to shader-profile.json, shader-intervals.xml, or sushi.timeline.v1 .jsonl (with gpu.dispatch events)\")\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:1112:        (\"shader-profile\", \"Rank Metal kernels by sampled GPU time from a prompt-mode trace\"),\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:1132:        if name == \"shader-profile\":\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py:1139:            command.add_argument(\"--metal3-counters\", action=\"store_true\", help=\"Force SUSHI_METAL4=0 so xctrace emits Metal GPU shader-profiler intervals\")\n",
+                      "stdout": "~/experiments/metal-xray/src/metal_xray/cli.py:748:    elif args.cmd == \"shader-profile\":\n~/experiments/metal-xray/src/metal_xray/cli.py:778:    if args.cmd == \"shader-profile\":\n~/experiments/metal-xray/src/metal_xray/cli.py:918:    pat = sub.add_parser(\"analyze-trace\", help=\"Resolve top-N hottest kernels from shader-profile.json, shader-intervals.xml, or Metal 4 sushi.timeline.v1 JSONL to .metal sources and run AIR forensics\")\n~/experiments/metal-xray/src/metal_xray/cli.py:919:    pat.add_argument(\"trace\", help=\"Path to shader-profile.json, shader-intervals.xml, or sushi.timeline.v1 .jsonl (with gpu.dispatch events)\")\n~/experiments/metal-xray/src/metal_xray/cli.py:1112:        (\"shader-profile\", \"Rank Metal kernels by sampled GPU time from a prompt-mode trace\"),\n~/experiments/metal-xray/src/metal_xray/cli.py:1132:        if name == \"shader-profile\":\n~/experiments/metal-xray/src/metal_xray/cli.py:1139:            command.add_argument(\"--metal3-counters\", action=\"store_true\", help=\"Force SUSHI_METAL4=0 so xctrace emits Metal GPU shader-profiler intervals\")\n",
                       "stderr": ""
                     }
                   },
@@ -2031,14 +2031,14 @@
                     "id": "call_6d6569aa84640591_2f",
                     "name": "run_command",
                     "arguments": {
-                      "command": "find /Users/jasontitus/experiments/metal-xray -maxdepth 3 -type f \\( -name '*dispatch*' -o -name '*profile*' \\) -print | head -50"
+                      "command": "find ~/experiments/metal-xray -maxdepth 3 -type f \\( -name '*dispatch*' -o -name '*profile*' \\) -print | head -50"
                     },
                     "result": {
                       "ok": true,
                       "exit_code": 0,
                       "duration_s": 0.05,
                       "server_settle_s": 0.02,
-                      "stdout": "/Users/jasontitus/experiments/metal-xray/tests/test_native_cpu_profile.py\n/Users/jasontitus/experiments/metal-xray/tests/test_dispatch_profile.py\n/Users/jasontitus/experiments/metal-xray/tests/test_engine_profile.py\n/Users/jasontitus/experiments/metal-xray/tests/test_python_profile.py\n/Users/jasontitus/experiments/metal-xray/tests/test_profile_review.py\n/Users/jasontitus/experiments/metal-xray/tests/test_cpu_profiles.py\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_cpu_profiles.cpython-313.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_engine_profile.cpython-313.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_profile_review.cpython-313.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_engine_profile.cpython-315.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_engine_profile.cpython-39.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_dispatch_profile.cpython-39.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_dispatch_profile.cpython-39-pytest-7.4.4.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_python_profile.cpython-39.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_native_cpu_profile.cpython-313.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_cpu_profiles.cpython-39.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_profile_review.cpython-312-pytest-9.2.0.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_native_cpu_profile.cpython-315.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_native_cpu_profile.cpython-39.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_python_profile.cpython-313.pyc\n/Users/jasontitus/experiments/metal-xray/tests/__pycache__/test_profile_review.cpython-39.pyc\n/Users/jasontitus/experiments/metal-xray/runs/inkling2-opt-20261207/profile.log\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/chip_profiles.py\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/engine_profile.py\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native_cpu_profile.py\n/Users/jasontitus/experiments/metal-xray/src/cpu_xray/cpu_profiles.py\n/Users/jasontitus/experiments/metal-xray/src/cpu_xray/python_profile.py\n/Users/jasontitus/experiments/metal-xray/src/cpu_xray/profiler.py\n",
+                      "stdout": "~/experiments/metal-xray/tests/test_native_cpu_profile.py\n~/experiments/metal-xray/tests/test_dispatch_profile.py\n~/experiments/metal-xray/tests/test_engine_profile.py\n~/experiments/metal-xray/tests/test_python_profile.py\n~/experiments/metal-xray/tests/test_profile_review.py\n~/experiments/metal-xray/tests/test_cpu_profiles.py\n~/experiments/metal-xray/tests/__pycache__/test_cpu_profiles.cpython-313.pyc\n~/experiments/metal-xray/tests/__pycache__/test_engine_profile.cpython-313.pyc\n~/experiments/metal-xray/tests/__pycache__/test_profile_review.cpython-313.pyc\n~/experiments/metal-xray/tests/__pycache__/test_engine_profile.cpython-315.pyc\n~/experiments/metal-xray/tests/__pycache__/test_engine_profile.cpython-39.pyc\n~/experiments/metal-xray/tests/__pycache__/test_dispatch_profile.cpython-39.pyc\n~/experiments/metal-xray/tests/__pycache__/test_dispatch_profile.cpython-39-pytest-7.4.4.pyc\n~/experiments/metal-xray/tests/__pycache__/test_python_profile.cpython-39.pyc\n~/experiments/metal-xray/tests/__pycache__/test_native_cpu_profile.cpython-313.pyc\n~/experiments/metal-xray/tests/__pycache__/test_cpu_profiles.cpython-39.pyc\n~/experiments/metal-xray/tests/__pycache__/test_profile_review.cpython-312-pytest-9.2.0.pyc\n~/experiments/metal-xray/tests/__pycache__/test_native_cpu_profile.cpython-315.pyc\n~/experiments/metal-xray/tests/__pycache__/test_native_cpu_profile.cpython-39.pyc\n~/experiments/metal-xray/tests/__pycache__/test_python_profile.cpython-313.pyc\n~/experiments/metal-xray/tests/__pycache__/test_profile_review.cpython-39.pyc\n~/experiments/metal-xray/runs/inkling2-opt-20261207/profile.log\n~/experiments/metal-xray/src/metal_xray/chip_profiles.py\n~/experiments/metal-xray/src/metal_xray/dispatch_profile.py\n~/experiments/metal-xray/src/metal_xray/engine_profile.py\n~/experiments/metal-xray/src/metal_xray/native_cpu_profile.py\n~/experiments/metal-xray/src/cpu_xray/cpu_profiles.py\n~/experiments/metal-xray/src/cpu_xray/python_profile.py\n~/experiments/metal-xray/src/cpu_xray/profiler.py\n",
                       "stderr": ""
                     }
                   }
@@ -2066,7 +2066,7 @@
                     "id": "call_ef4f526d7e5a3392_30",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '1,180p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py; sed -n '498,620p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/dispatch_profile.py"
+                      "command": "sed -n '1,180p' ~/experiments/metal-xray/src/metal_xray/dispatch_profile.py; sed -n '498,620p' ~/experiments/metal-xray/src/metal_xray/dispatch_profile.py"
                     },
                     "result": {
                       "ok": true,
@@ -2081,7 +2081,7 @@
                     "id": "call_6fbd35b80385202b_31",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '1,220p' /Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_dispatch_prof.mm"
+                      "command": "sed -n '1,220p' ~/experiments/metal-xray/src/metal_xray/native/metal_dispatch_prof.mm"
                     },
                     "result": {
                       "ok": true,
@@ -2096,7 +2096,7 @@
                     "id": "call_afceb350b7471312_32",
                     "name": "run_command",
                     "arguments": {
-                      "command": "sed -n '1,220p' /Users/jasontitus/experiments/metal-xray/tests/test_dispatch_profile.py"
+                      "command": "sed -n '1,220p' ~/experiments/metal-xray/tests/test_dispatch_profile.py"
                     },
                     "result": {
                       "ok": true,
@@ -2131,14 +2131,14 @@
                     "id": "call_5b0142f5350f8897_33",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -R \"newLibraryWithSource\\|newLibraryWithURL\" -n /Users/jasontitus/experiments/metal-xray/src /Users/jasontitus/experiments/metal-xray/tests 2>/dev/null | head -20"
+                      "command": "grep -R \"newLibraryWithSource\\|newLibraryWithURL\" -n ~/experiments/metal-xray/src ~/experiments/metal-xray/tests 2>/dev/null | head -20"
                     },
                     "result": {
                       "ok": true,
                       "exit_code": 0,
                       "duration_s": 0.73,
                       "server_settle_s": 1.14,
-                      "stdout": "/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:349:            default_lib = [device newLibraryWithSource:src options:comp_opts error:&lib_err];\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:402:                    cand_default_lib = [device newLibraryWithSource:cand_src options:comp_opts error:&clib_err];\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:433:                        lib = [device newLibraryWithSource:step_src options:comp_opts error:&slib_err];\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/capture_replay.mm:358:    NSError *error = nil; id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/capture_replay.mm:921:    id<MTLLibrary> verify_lib = [device newLibraryWithSource:kVerifySource options:[MTLCompileOptions new] error:&verify_err];\n/Users/jasontitus/experiments/metal-xray/src/metal_xray/native/capture_runtime.mm:437:    id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];\n/Users/jasontitus/experiments/metal-xray/tests/capture_native_fixture.mm:155:            library = [device newLibraryWithSource:source options:options error:&error];\n/Users/jasontitus/experiments/metal-xray/tests/capture_native_fixture.mm:160:                library = [device newLibraryWithSource:source options:options error:&error];\n",
+                      "stdout": "~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:349:            default_lib = [device newLibraryWithSource:src options:comp_opts error:&lib_err];\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:402:                    cand_default_lib = [device newLibraryWithSource:cand_src options:comp_opts error:&clib_err];\n~/experiments/metal-xray/src/metal_xray/native/metal_runner.mm:433:                        lib = [device newLibraryWithSource:step_src options:comp_opts error:&slib_err];\n~/experiments/metal-xray/src/metal_xray/native/capture_replay.mm:358:    NSError *error = nil; id<MTLLibrary> library = [device newLibraryWithSource:source options:options error:&error];\n~/experiments/metal-xray/src/metal_xray/native/capture_replay.mm:921:    id<MTLLibrary> verify_lib = [device newLibraryWithSource:kVerifySource options:[MTLCompileOptions new] error:&verify_err];\n~/experiments/metal-xray/src/metal_xray/native/capture_runtime.mm:437:    id<MTLLibrary> library = [device newLibraryWithSource:source options:nil error:&error];\n~/experiments/metal-xray/tests/capture_native_fixture.mm:155:            library = [device newLibraryWithSource:source options:options error:&error];\n~/experiments/metal-xray/tests/capture_native_fixture.mm:160:                library = [device newLibraryWithSource:source options:options error:&error];\n",
                       "stderr": ""
                     }
                   },
@@ -2146,7 +2146,7 @@
                     "id": "call_d086657e823cebc3_34",
                     "name": "run_command",
                     "arguments": {
-                      "command": "grep -n \"def cmd_pick\" -A 60 /Users/jasontitus/experiments/metal-xray/src/metal_xray/cli.py | head -80"
+                      "command": "grep -n \"def cmd_pick\" -A 60 ~/experiments/metal-xray/src/metal_xray/cli.py | head -80"
                     },
                     "result": {
                       "ok": true,
@@ -2161,7 +2161,7 @@
               }
             ]
           },
-          "workspace": "/Users/jasontitus/experiments/nemochonk-xray-eval/work/metal_agent_trial"
+          "workspace": "~/experiments/nemochonk-xray-eval/work/metal_agent_trial"
         }
       }
     }

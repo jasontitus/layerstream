@@ -4,9 +4,9 @@
   "display_name": "Inkling-2-Mini (3p Looped + LoopCD / Compiler-Gated Synthesis) & Qwen4-35B-A3B",
   "inference_depth_T": 3,
   "source_docs": [
-    "/Users/jasontitus/experiments/inkling-adaptive-loop/PILOT_V3_RESULTS.md",
-    "/Users/jasontitus/experiments/inkling-adaptive-loop/configs/pilot_v3_summary.json",
-    "/Users/jasontitus/experiments/nemochonk-xray-eval/results/headless_benchmarked_qwen4_35b.json"
+    "~/experiments/inkling-adaptive-loop/PILOT_V3_RESULTS.md",
+    "~/experiments/inkling-adaptive-loop/configs/pilot_v3_summary.json",
+    "~/experiments/nemochonk-xray-eval/results/headless_benchmarked_qwen4_35b.json"
   ],
   "finetune_method": {
     "framework": "varloop_cuda / varloop_metal_train (--lora-skip-pass0, RFT & KL-GRPO)",

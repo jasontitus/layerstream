@@ -89,6 +89,7 @@ def wait_for(fn, timeout=60):
 
 
 def test_worker_and_independent_eval(tmp_path):
+    pytest.importorskip("torch")
     from test_e2e_training_and_ui import _create_multishard_llama_checkpoint
 
     model = _create_multishard_llama_checkpoint(tmp_path / "tiny")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -36,7 +37,9 @@ from layerstream.models.mistral5_moe_fast import (  # noqa: E402
 )
 from layerstream.shards import read_safetensors_header  # noqa: E402
 
-FIXTURES_DIR = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/fixtures")
+FIXTURES_DIR = Path(
+    os.environ.get("LAYERSTREAM_MISTRAL5_FIXTURES", "/nonexistent/mistral5_fixtures")
+)
 SAMPLE_SAFETENSORS = FIXTURES_DIR / "sample_tensors.safetensors"
 
 

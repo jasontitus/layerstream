@@ -60,11 +60,9 @@ def supervision(ex, path, tokenizer, balance=False):
     explicit_spans = getattr(ex, "think_spans", None)
     labels = getattr(ex, "labels", None)
 
-    has_multiturn_labels = False
     if explicit_mask is None and labels is not None:
         first_sup = next((i for i, x in enumerate(labels) if i and x != -100), None)
         if first_sup is not None and any(x == -100 for x in labels[first_sup:]):
-            has_multiturn_labels = True
             explicit_mask = [int(i > 0 and x != -100) for i, x in enumerate(labels)]
 
     if explicit_mask is not None:

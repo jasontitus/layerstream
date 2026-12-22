@@ -251,8 +251,8 @@
           "final_ce": 0.18718,
           "val_xray_16_nll": 3.51773,
           "val_nll_delta_vs_step240": 0.0417,
-          "ckpt_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/runs/arm_a_balanced/ckpt/step-000008",
-          "export_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/exports/arm_a_balanced"
+          "ckpt_dir": "~/xray-1214-t1/tournament_b20/runs/arm_a_balanced/ckpt/step-000008",
+          "export_dir": "~/xray-1214-t1/tournament_b20/exports/arm_a_balanced"
         },
         "arm_b_concise_repair_antistall": {
           "name": "arm_b_concise_repair_antistall",
@@ -263,8 +263,8 @@
           "final_ce": 0.33728,
           "val_xray_16_nll": 2.98409,
           "val_nll_delta_vs_step240": -0.49194,
-          "ckpt_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/runs/arm_b_concise_repair_antistall/ckpt/step-000008",
-          "export_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/exports/arm_b_concise_repair_antistall"
+          "ckpt_dir": "~/xray-1214-t1/tournament_b20/runs/arm_b_concise_repair_antistall/ckpt/step-000008",
+          "export_dir": "~/xray-1214-t1/tournament_b20/exports/arm_b_concise_repair_antistall"
         },
         "arm_c_highdose_surgical": {
           "name": "arm_c_highdose_surgical",
@@ -275,14 +275,14 @@
           "final_ce": 6.58669,
           "val_xray_16_nll": 3.03839,
           "val_nll_delta_vs_step240": -0.43764,
-          "ckpt_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/runs/arm_c_highdose_surgical/ckpt/step-000008",
-          "export_dir": "/Users/jasontitus/xray-1214-t1/tournament_b20/exports/arm_c_highdose_surgical"
+          "ckpt_dir": "~/xray-1214-t1/tournament_b20/runs/arm_c_highdose_surgical/ckpt/step-000008",
+          "export_dir": "~/xray-1214-t1/tournament_b20/exports/arm_c_highdose_surgical"
         }
       }
     }
   },
   "best_step": 48,
-  "best_export_dir": "/Users/jasontitus/xray-1214-t1/exports/step-000048",
+  "best_export_dir": "~/xray-1214-t1/exports/step-000048",
   "exports": {
     "winner_recipe": "arm_b_concise_repair_antistall",
     "winner_hypothesis": "Concise (5.2k median tok) + 81.4% Turn-2/3 X-Ray tool-feedback repairs, unsuppressed </think> (lr=3.5e-5, kl=0.05 ret-only)",
@@ -301,7 +301,7 @@
     },
     "best_step_full_val_32_nll": 0.4662,
     "best_step": 48,
-    "best_export_dir": "/Users/jasontitus/xray-1214-t1/exports/step-000048"
+    "best_export_dir": "~/xray-1214-t1/exports/step-000048"
   },
   "panel11_general_retention": {
     "stock_t1": {
@@ -415,7 +415,7 @@
     "deepinfra_stock_1214_t1": {
       "backend": "deepinfra",
       "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
-      "scoring_host": "192.168.70.210 (Apple9 M4 Pro, zero co-residency)",
+      "scoring_host": "<m4-pro-bench-host> (Apple9 M4 Pro, zero co-residency)",
       "total_tasks": 36,
       "turn1_verified_fast_strict_1p109x": 2,
       "turn1_verified_fast_rate_strict": 0.0556,

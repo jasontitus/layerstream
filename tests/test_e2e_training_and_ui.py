@@ -1,4 +1,5 @@
 """End-to-end tests: multi-shard safetensors streaming, prefix shard purge, SFT/Looped-SFT/DPO, PEFT export, and Live UI Server."""
+# ruff: noqa: E402
 
 from __future__ import annotations
 
@@ -10,9 +11,10 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-import torch
-from safetensors.torch import save_file as st_save
-from transformers import LlamaConfig, LlamaForCausalLM
+
+torch = pytest.importorskip("torch")
+from safetensors.torch import save_file as st_save  # noqa: E402
+from transformers import LlamaConfig, LlamaForCausalLM  # noqa: E402
 
 from layerstream.config import CacheConfig, EvalConfig, RunConfig
 from layerstream.server import StudioHTTPServer

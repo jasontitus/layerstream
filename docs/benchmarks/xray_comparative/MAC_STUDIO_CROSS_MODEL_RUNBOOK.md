@@ -1,6 +1,6 @@
 # Mac Studio (`128+ GiB`) Cross-Model Same-Benchmark Completion Runbook (`xray_comparative_v1`)
 
-Use this runbook on **Mac Studio (`192.168.68.104`)** (or from a local driver session once Mac Studio's active job finishes) so **all three model families (`DeepSeek-V4.1-Flash-1214`, `Mistral 5 Nano / NemoChonk-95B-A7B`, and `Inkling-2-Mini / Qwen4-35B-A3B`)** have **100% complete, uncontended scores on the exact same benchmark suites**.
+Use this runbook on **Mac Studio (`<mac-studio-lan-ip>`)** (or from a local driver session once Mac Studio's active job finishes) so **all three model families (`DeepSeek-V4.1-Flash-1214`, `Mistral 5 Nano / NemoChonk-95B-A7B`, and `Inkling-2-Mini / Qwen4-35B-A3B`)** have **100% complete, uncontended scores on the exact same benchmark suites**.
 
 ---
 
@@ -18,7 +18,7 @@ Use this runbook on **Mac Studio (`192.168.68.104`)** (or from a local driver se
 
 ## 2. Exact Checkpoints & Serving Flags for All 3 Models on Mac Studio
 
-> **Critical Co-Residency Rule:** Never run hardware timing (`metal-xray`, `eval_kbench.py score`, or `cpu-xray` PMU ABBA) while `sushi --serve` is resident on the same Mac. Either run `--phase generate` first, stop `sushi`, and then run `--phase benchmark` / `score`, or generate on Mac Studio (`192.168.68.104`) and score on an idle worker Mac (`192.168.70.210`).
+> **Critical Co-Residency Rule:** Never run hardware timing (`metal-xray`, `eval_kbench.py score`, or `cpu-xray` PMU ABBA) while `sushi --serve` is resident on the same Mac. Either run `--phase generate` first, stop `sushi`, and then run `--phase benchmark` / `score`, or generate on Mac Studio (`<mac-studio-lan-ip>`) and score on an idle worker Mac (`<m4-pro-bench-host>`).
 
 ### A. `Mistral 5 Nano` (`NemoChonk-Nano-95B-A7B`) — Stock & Fine-Tuned (`Step 210` Folded Pack)
 1. **Sync the 3.9 GB modified shard (`consolidated-00001.safetensors`) from M2 Max (`Jason-M2-MacBook`) to Mac Studio** (shards `00002..00031` symlink directly to stock `beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi`):
@@ -33,9 +33,9 @@ Use this runbook on **Mac Studio (`192.168.68.104`)** (or from a local driver se
      ln -sf "$f" ~/mistral5_s210_folded/
    done
    rm -f ~/mistral5_s210_folded/consolidated-00001.safetensors
-   rsync -a /Users/jasontitus/experiments/nemochonk-xray-eval/runs/mistral5_nano_xray_m2max_v1/exported_adapters/sushi_folded_pack/{consolidated-00001.safetensors,consolidated.safetensors.index.json,params.json} ~/mistral5_s210_folded/
+   rsync -a ~/experiments/nemochonk-xray-eval/runs/mistral5_nano_xray_m2max_v1/exported_adapters/sushi_folded_pack/{consolidated-00001.safetensors,consolidated.safetensors.index.json,params.json} ~/mistral5_s210_folded/
    ```
-   *(Note: portable MLX/Sushi LoRA adapters are also saved at `/Users/jasontitus/experiments/nemochonk-xray-eval/runs/mistral5_nano_xray_m2max_v1/exported_adapters/{mlx_adapter,sushi_adapter,peft}`.)*
+   *(Note: portable MLX/Sushi LoRA adapters are also saved at `~/experiments/nemochonk-xray-eval/runs/mistral5_nano_xray_m2max_v1/exported_adapters/{mlx_adapter,sushi_adapter,peft}`.)*
 
 2. **Serve `Mistral 5 Nano` (`Stock` or `~/mistral5_s210_folded`) on `Sushi v1.11.1`**:
    - **Important `Sushi v1.11.1` Guardrails Discovered on M2 Max:**
@@ -52,7 +52,7 @@ Use this runbook on **Mac Studio (`192.168.68.104`)** (or from a local driver se
 ### B. `DeepSeek-V4.1-Flash-1214` — Stock (`--no-loop`) & Fine-Tuned (`XRay-T1` `step-000048`)
 ```bash
 # Adapter already staged on M2 Max at:
-# /Users/jasontitus/experiments/nemochonk-xray-eval/fixtures/deepseek_1214_xray_t1_adapter
+# ~/experiments/nemochonk-xray-eval/fixtures/deepseek_1214_xray_t1_adapter
 # (or pull directly: hf download sliderforthewin/DeepSeek-V4.1-Flash-1214-XRay-T1-Sushi --local-dir ~/DeepSeek-1214-XRay-T1)
 
 # Fine-Tuned (T=1, "control": true):
@@ -72,18 +72,18 @@ sushi --serve \
     --model ~/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw \
     --port 18421 --no-vision --ctx-size 49152 --prefix-cache-disk 0 --no-update-check
   ```
-- For `Inkling-2-Mini (3p + LoopCD w=0.5)` & `mini-rft-3p-skip0`: use the existing `varloop` / `with_passes.py` harness in `/Users/jasontitus/experiments/inkling-adaptive-loop` (`thinkingmachines/Inkling-2-Mini` and `sliderforthewin/inkling-2-mini-metal-loop-r{4,5,6}` are cached in `~/.cache/huggingface/hub`).
+- For `Inkling-2-Mini (3p + LoopCD w=0.5)` & `mini-rft-3p-skip0`: use the existing `varloop` / `with_passes.py` harness in `~/experiments/inkling-adaptive-loop` (`thinkingmachines/Inkling-2-Mini` and `sliderforthewin/inkling-2-mini-metal-loop-r{4,5,6}` are cached in `~/.cache/huggingface/hub`).
 
 ---
 
 ## 3. Exact Tasks to Execute on Mac Studio
 
-1. **Run `Mistral 5 Nano` (`Stock` + `~/mistral5_s210_folded`) & `Qwen4-35B-A3B` / `Inkling` on Mac Studio's 3 Sealed Suites (`/Users/jasontitus/xray-1214-t1`)**:
+1. **Run `Mistral 5 Nano` (`Stock` + `~/mistral5_s210_folded`) & `Qwen4-35B-A3B` / `Inkling` on Mac Studio's 3 Sealed Suites (`~/xray-1214-t1`)**:
    - `runs/week-loop/splits/val_m3_36.jsonl` (3-turn `metal-xray` AIR repair, scored uncontended with `strict_fast_threshold_x = 1.1093` or Studio-calibrated margin)
    - `val_holdout_{c11,rust_cpp20,zig_python}.jsonl` (`12` tasks, 2-turn `cpu-xray` PMU ABBA under `v2_rbudget3584`)
    - `eval_gen_vs_baseline_1214.py` (`panel11` general coding & anti-stall retention)
 2. **Run `DeepSeek-V4.1-Flash-1214` (`Stock --no-loop` + `XRay-T1 --loop`) on M2 Max's 2 Shared Suites**:
-   - **`kbench dev40`** (`40` Metal-3 tasks from `~/kforge-scorer/releases/d2a5b05160ba421a/kbench`, driver in `/Users/jasontitus/experiments/nemochonk-xray-eval/run_shared_kbench_mistral5.py`)
-   - **`C1–M3` 5-Task CPU+Metal Suite** (`/Users/jasontitus/experiments/nemochonk-xray-eval/eval_headless_ab.py --phase generate` then stop `sushi` and run `--phase benchmark`)
+   - **`kbench dev40`** (`40` Metal-3 tasks from `~/kforge-scorer/releases/d2a5b05160ba421a/kbench`, driver in `~/experiments/nemochonk-xray-eval/run_shared_kbench_mistral5.py`)
+   - **`C1–M3` 5-Task CPU+Metal Suite** (`~/experiments/nemochonk-xray-eval/eval_headless_ab.py --phase generate` then stop `sushi` and run `--phase benchmark`)
 3. **Export & Regenerate Unified Charts**:
-   - Update `deepseek_1214_stock_vs_xray_t1.json`, `mistral_nano_stock_vs_xray.json`, and `inkling_stock_vs_xray.json` in `/Users/jasontitus/experiments/layerstream/docs/benchmarks/xray_comparative/` (including both **`% Verified-Fast`** and **`Net Suite Geomean Speedup ×`** where unsolved tasks = `1.0×`), update `README.md`, and re-run `render_comparative_charts.py` to refresh `assets/chart1_finetuning_lift.png` and `assets/chart2_model_vs_model_and_tunability.png`.
+   - Update `deepseek_1214_stock_vs_xray_t1.json`, `mistral_nano_stock_vs_xray.json`, and `inkling_stock_vs_xray.json` in `~/experiments/layerstream/docs/benchmarks/xray_comparative/` (including both **`% Verified-Fast`** and **`Net Suite Geomean Speedup ×`** where unsolved tasks = `1.0×`), update `README.md`, and re-run `render_comparative_charts.py` to refresh `assets/chart1_finetuning_lift.png` and `assets/chart2_model_vs_model_and_tunability.png`.

@@ -1,6 +1,6 @@
 {
   "started_at": "2026-12-22T04:25:48Z",
-  "adapter_dir": "/Users/jasontitus/experiments/layerstream/local_loop_1214/make_loop_win_v2/step3_phasegate_halthead/bundles/step5_s180_7site_r24_coda4_halt",
+  "adapter_dir": "~/experiments/layerstream/local_loop_1214/make_loop_win_v2/step3_phasegate_halthead/bundles/step5_s180_7site_r24_coda4_halt",
   "completed_at": "2026-12-22T06:12:44Z",
   "engine": "runpod_vllm_fp8 (vllm/vllm-openai:nightly-5abeebdb5b181f4c625f00d58ae0cabb58c179d0, TP=4)",
   "selected_dev_winner": "loop_t3_pg_halt050",

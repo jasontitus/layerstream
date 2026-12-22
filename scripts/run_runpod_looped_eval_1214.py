@@ -5,7 +5,7 @@ Implements the complete fail-closed 6-Phase State Machine (`docs/runpod_vllm_eva
   - Phase 0: Offline adapter + TP contract check (`TP in {4, 8}`, never `TP=6`), `halt_head.safetensors` +
              `halt_head.json` check, and `1.35x` Prepaid Balance Gate (`GET /v2/billing/balance`, $0 cloud cost).
   - Phase 1/2: Storage-aware multi-DC placement:
-             * Choice #1: `US-CA-2` + shared `NetworkVolume` `573d9002px` (`10+ GB/s` VAST NFS, ~45s load).
+             * Choice #1: `US-CA-2` + shared `NetworkVolume` `<NETWORK_VOLUME_ID>` (`10+ GB/s` VAST NFS, ~45s load).
              * Choice #2: Any DC + `disk: 530` GB pod-local NVMe (`/tmp/dsv41_local`) pulled via authenticated
                `HF_TOKEN` + `HF_HUB_ENABLE_HF_TRANSFER=1` (~2.5-3m pull, ~2m35s load). NEVER points `vllm serve`
                at a `GlobalVolume` (`FUSE.GEESEFS`).
@@ -46,14 +46,14 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-WORK_ROOT = Path("/Users/jasontitus/experiments/layerstream/local_loop_1214")
-LAYERSTREAM_ROOT = Path("/Users/jasontitus/experiments/layerstream")
-TRAINER_ROOT = Path("/Users/jasontitus/experiments/mlx-stq-trainer")
+WORK_ROOT = Path(os.environ.get("LAYERSTREAM_LOOP_WORK_ROOT", str(Path(__file__).resolve().parents[1] / "local_loop_1214")))
+LAYERSTREAM_ROOT = Path(__file__).resolve().parents[1]
+TRAINER_ROOT = Path(os.environ.get("MLX_STQ_TRAINER_ROOT", str(Path(__file__).resolve().parents[2] / "mlx-stq-trainer")))
 BENCH_MANIFESTS = WORK_ROOT / "bench_manifests"
 HOPPER_PLUGIN_SRC = WORK_ROOT / "vllm_loop_next_hf/runtime/vllm_loop_next"
 
 VERIFIED_VLLM_IMAGE = "vllm/vllm-openai:nightly-5abeebdb5b181f4c625f00d58ae0cabb58c179d0"
-US_CA_2_NETWORK_VOLUME_ID = "573d9002px"
+US_CA_2_NETWORK_VOLUME_ID = os.environ.get("RUNPOD_NETWORK_VOLUME_ID", "")
 MODEL_HF_REPO = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
 
 for p in (
@@ -260,9 +260,9 @@ def phase0_offline_preflight(
         BENCH_MANIFESTS / "lcb_eval.py",
         BENCH_MANIFESTS / "agentic_tool_eval.py",
         BENCH_MANIFESTS / "hmmt_feb_2026.jsonl",
-        Path("/Users/jasontitus/experiments/loopedqwen/data/public_benchmarks/gpqa_diamond.jsonl"),
-        Path("/Users/jasontitus/experiments/loopedqwen/data/public_benchmarks/aime_2025.jsonl"),
-        Path("/Users/jasontitus/experiments/loopedqwen/data/public_benchmarks/test6.jsonl"),
+        Path(os.environ.get("PUBLIC_BENCHMARKS_DIR", "data/public_benchmarks")) / "gpqa_diamond.jsonl",
+        Path(os.environ.get("PUBLIC_BENCHMARKS_DIR", "data/public_benchmarks")) / "aime_2025.jsonl",
+        Path(os.environ.get("PUBLIC_BENCHMARKS_DIR", "data/public_benchmarks")) / "test6.jsonl",
     ]
     for mp in required_manifests:
         if not mp.is_file():
@@ -446,7 +446,7 @@ def provision_runpod_gpu_session(
     attach_pod_id: str = "",
     attach_uses_nfs: bool = True,
 ) -> DirectSSHPodSession:
-    """Phase 2 & 3: Attach to existing session pod or try `US-CA-2` + `NetworkVolume` `573d9002px` -> `530 GB` NVMe."""
+    """Phase 2 & 3: Attach to existing session pod or try `US-CA-2` + `NetworkVolume` `<NETWORK_VOLUME_ID>` -> `530 GB` NVMe."""
     ssh_key, pubkey = load_local_ssh_pubkey()
 
     if attach_pod_id:
@@ -1184,7 +1184,7 @@ def eval_gpqa_diamond_runpod(
     vllm_xargs: dict[str, Any] | None,
     workers: int = 32,
 ) -> dict[str, Any]:
-    gpqa_p = Path("/Users/jasontitus/experiments/loopedqwen/data/public_benchmarks/gpqa_diamond.jsonl")
+    gpqa_p = Path(os.environ.get("PUBLIC_BENCHMARKS_DIR", "data/public_benchmarks")) / "gpqa_diamond.jsonl"
     items = [json.loads(x) for x in gpqa_p.read_text(encoding="utf-8").splitlines() if x.strip()]
     out_dir.mkdir(parents=True, exist_ok=True)
     res_p = out_dir / "results.jsonl"
@@ -1257,7 +1257,7 @@ def eval_olympiad_math63_runpod(
     vllm_xargs: dict[str, Any] | None,
     workers: int = 32,
 ) -> dict[str, Any]:
-    aime_p = Path("/Users/jasontitus/experiments/loopedqwen/data/public_benchmarks/aime_2025.jsonl")
+    aime_p = Path(os.environ.get("PUBLIC_BENCHMARKS_DIR", "data/public_benchmarks")) / "aime_2025.jsonl"
     hmmt_p = BENCH_MANIFESTS / "hmmt_feb_2026.jsonl"
     items: list[dict[str, Any]] = []
     for r in [json.loads(x) for x in aime_p.read_text(encoding="utf-8").splitlines() if x.strip()]:
@@ -1338,7 +1338,7 @@ def eval_lcb53_64k_runpod(
     """Run exact `lcb53 @ 64K` (`bench_manifests/lcb53.txt` + `bench_manifests/lcb_eval.py` special-judge grader)."""
     import lcb_eval as le  # type: ignore
 
-    problems_p = Path("/Users/jasontitus/experiments/loopedqwen/data/public_benchmarks/test6.jsonl")
+    problems_p = Path(os.environ.get("PUBLIC_BENCHMARKS_DIR", "data/public_benchmarks")) / "test6.jsonl"
     by_id = {json.loads(x)["question_id"]: json.loads(x) for x in problems_p.read_text(encoding="utf-8").splitlines() if x.strip()}
     lcb53_ids = (BENCH_MANIFESTS / "lcb53.txt").read_text(encoding="utf-8").split()
     hard45_ids = set((BENCH_MANIFESTS / "hard45.txt").read_text(encoding="utf-8").split())

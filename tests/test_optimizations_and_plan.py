@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+import pytest
 
 from layerstream.config import RunConfig
 from layerstream.data import TokenizedExample
@@ -121,6 +119,10 @@ def test_seed_zero_decoupled_rng_and_scheduler() -> None:
 
 
 def test_detached_chunked_head_exact_grad_and_fused_bf16_lora() -> None:
+    torch = pytest.importorskip("torch")
+    import torch.nn as nn
+    import torch.nn.functional as F
+
     torch.manual_seed(0)
     B, S, D, V = 1, 40, 32, 96
     norm = nn.LayerNorm(D)

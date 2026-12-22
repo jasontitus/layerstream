@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -20,8 +21,13 @@ from layerstream.mistral5_tekken import (  # noqa: E402
     effort_for_think_tokens,
 )
 
-TEKKEN_FIXTURE_PATH = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/fixtures/tekken.json")
-DATASETS_DIR = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/datasets")
+_FIXTURES_ROOT = Path(
+    os.environ.get("LAYERSTREAM_MISTRAL5_FIXTURES", "/nonexistent/mistral5_fixtures")
+)
+TEKKEN_FIXTURE_PATH = _FIXTURES_ROOT / "tekken.json"
+DATASETS_DIR = Path(
+    os.environ.get("LAYERSTREAM_MISTRAL5_DATASETS", str(_FIXTURES_ROOT.parent / "datasets"))
+)
 TRAIN_JSONL = DATASETS_DIR / "xray_mistral5_train.jsonl"
 VAL_JSONL = DATASETS_DIR / "xray_mistral5_val.jsonl"
 MANIFEST_JSON = DATASETS_DIR / "xray_mistral5_manifest.json"
@@ -40,6 +46,8 @@ BANNED_EVAL_BENCHMARKS = (
 
 @pytest.fixture(scope="module")
 def tok() -> TekkenV15Tokenizer:
+    if not TEKKEN_FIXTURE_PATH.is_file():
+        pytest.skip("Set LAYERSTREAM_MISTRAL5_FIXTURES to local Mistral-5 fixture directory")
     return TekkenV15Tokenizer.from_file(TEKKEN_FIXTURE_PATH)
 
 
@@ -350,7 +358,8 @@ def test_effort_bucketing_helper():
 
 def test_converted_xray_mistral5_datasets_and_manifest(tok: TekkenV15Tokenizer):
     """Verify the generated `xray_mistral5_{train,val}.jsonl` and `xray_mistral5_manifest.json`."""
-    assert TRAIN_JSONL.is_file(), f"Missing {TRAIN_JSONL}"
+    if not TRAIN_JSONL.is_file():
+        pytest.skip("Set LAYERSTREAM_MISTRAL5_DATASETS to converted Mistral-5 X-Ray datasets")
     assert VAL_JSONL.is_file(), f"Missing {VAL_JSONL}"
     assert MANIFEST_JSON.is_file(), f"Missing {MANIFEST_JSON}"
 

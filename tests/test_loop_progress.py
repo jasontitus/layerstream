@@ -170,7 +170,7 @@ def test_mlx_shared_pass_matches_individual_depths(tmp_path):
 
     backend._run_block = forward
     h = mx.arange(24, dtype=mx.float32).reshape(1, 3, 8)
-    backend._get_cached_mx = lambda *_: h
+    backend._get_cached_mx = lambda *_, **_kw: h
     ex = SimpleNamespace(cache_key="a", labels=[-100, 2, 1])
     base = backend.evaluate_nll([ex], None, adapter_enabled=False)
     calls.clear()

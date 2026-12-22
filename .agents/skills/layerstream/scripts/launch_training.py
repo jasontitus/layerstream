@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-REPO_ROOT = Path("/Users/jasontitus/experiments/layerstream")
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def port_open(host: str, port: int) -> bool:

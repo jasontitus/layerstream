@@ -2,7 +2,7 @@
   "created_at": "2026-12-18T23:21:57-0800",
   "step": 48,
   "sushi_version": "sushi 1.10.0-dev1",
-  "adapter_dir": "/Users/jasontitus/xray-1214-t1/exports/step-000048",
+  "adapter_dir": "~/xray-1214-t1/exports/step-000048",
   "loop_depth": 1,
   "loopcd_omega": 0.0,
   "stock_t1": {

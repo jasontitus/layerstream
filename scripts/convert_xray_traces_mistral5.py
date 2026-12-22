@@ -37,17 +37,19 @@ if str(REPO_ROOT / "src") not in sys.path:
 
 from layerstream.mistral5_tekken import TekkenV15Tokenizer, effort_for_think_tokens  # noqa: E402
 
-DEFAULT_INPUT = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/datasets/xray_train_final.clean.jsonl")
-DEFAULT_TRAIN_OUT = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/datasets/xray_mistral5_train.jsonl")
-DEFAULT_VAL_OUT = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/datasets/xray_mistral5_val.jsonl")
-DEFAULT_MANIFEST_OUT = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/datasets/xray_mistral5_manifest.json")
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_DATA_ROOT = Path(os.environ.get("XRAY_MISTRAL5_DATA_DIR", str(_REPO_ROOT / "datasets")))
+DEFAULT_INPUT = _DATA_ROOT / "xray_train_final.clean.jsonl"
+DEFAULT_TRAIN_OUT = _DATA_ROOT / "xray_mistral5_train.jsonl"
+DEFAULT_VAL_OUT = _DATA_ROOT / "xray_mistral5_val.jsonl"
+DEFAULT_MANIFEST_OUT = _DATA_ROOT / "xray_mistral5_manifest.json"
 
 DEFAULT_TEKKEN_CANDIDATES = (
-    Path("/Users/jasontitus/experiments/nemochonk-xray-eval/fixtures/tekken.json"),
+    _DATA_ROOT.parent / "fixtures/tekken.json",
     Path("~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi/tekken.json").expanduser(),
 )
 DEFAULT_DS_TOKENIZER_CANDIDATES = (
-    Path("/Users/jasontitus/experiments/layerstream/models/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw/tokenizer.json"),
+    _REPO_ROOT / "models/DeepSeek-V4.1-Flash-1214-Sushi-STQ-1.75bpw/tokenizer.json",
     Path("~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw/tokenizer.json").expanduser(),
 )
 

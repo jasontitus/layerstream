@@ -69,7 +69,7 @@ docs/benchmarks/xray_comparative/
     └── metal_xray_m2_resume_verification.json
 ```
 
-*(Mirrored DeepSeek-1214 summary also written to `/Users/jasontitus/experiments/mlx-stq-trainer/docs/results/deepseek-1214-xray-t1-stock-vs-ft.json`.)*
+*(Mirrored DeepSeek-1214 summary also written to `~/experiments/mlx-stq-trainer/docs/results/deepseek-1214-xray-t1-stock-vs-ft.json`.)*
 
 ---
 

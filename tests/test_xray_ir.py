@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+
 import pytest
 
 from layerstream.xray_ir import (
-    HardwareForensicsIR,
     SOURCE_ENGINE_SPECS,
+    HardwareForensicsIR,
     TrajectoryAttemptIR,
     TransformationStepIR,
     VerificationReceiptIR,

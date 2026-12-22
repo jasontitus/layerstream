@@ -1,4 +1,5 @@
 """Adversarial regression suite verifying every AR-01 through AR-16 fix."""
+# ruff: noqa: E402
 
 from __future__ import annotations
 
@@ -8,9 +9,15 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import torch
-from safetensors.torch import save_file as st_save
-from transformers import LlamaConfig, LlamaForCausalLM, Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+torch = pytest.importorskip("torch")
+from safetensors.torch import save_file as st_save  # noqa: E402
+from transformers import (  # noqa: E402
+    LlamaConfig,
+    LlamaForCausalLM,
+    Qwen3MoeConfig,
+    Qwen3MoeForCausalLM,
+)
 
 from layerstream.backends import _mlx_runtime_usable
 from layerstream.backends.torch_backend import TorchPackedQuantLinear, TorchStreamingBackend

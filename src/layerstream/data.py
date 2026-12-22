@@ -584,7 +584,8 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
     if not records:
         return out, dropped
 
-    tekken_sft_fn = getattr(tokenizer.impl, "encode_chat_for_sft", None) or getattr(
+    _tok_impl = getattr(tokenizer, "impl", None)
+    tekken_sft_fn = getattr(_tok_impl, "encode_chat_for_sft", None) or getattr(
         tokenizer, "encode_chat_for_sft", None
     )
 
@@ -690,7 +691,11 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
                 prompt, resp = _qwen4_pair(rec["messages"])
             staged_sft.append((idx, prompt, resp, gid, stage_nonempty(prompt), stage_always(resp)))
 
-    encoded = tokenizer.encode_batch(texts) if texts else []
+    if texts:
+        _enc_batch = getattr(tokenizer, "encode_batch", None)
+        encoded = _enc_batch(texts) if _enc_batch is not None else [tokenizer.encode(t) for t in texts]
+    else:
+        encoded = []
 
     if objective == "dpo":
         for _, prompt, r_c, r_r, gid, pid, p_slot, c_slot, r_slot in staged_dpo:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -42,7 +43,9 @@ from layerstream.models.mistral5_mlx import (  # noqa: E402
     wide_stream_write,
 )
 
-FIXTURES_DIR = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/fixtures")
+FIXTURES_DIR = Path(
+    os.environ.get("LAYERSTREAM_MISTRAL5_FIXTURES", "/nonexistent/mistral5_fixtures")
+)
 
 FLASH_422B_RAW: dict[str, Any] = {
     "dim": 5632,
@@ -1192,12 +1195,12 @@ def test_windowed_gdp_moe_dense_backward_and_long_causal_conv_parity():
             d_diff = float(mx.max(mx.abs(df_f32 - dw_f32)).item())
             assert d_diff < 1e-5, f"{name} windowed stream grad diff {d_diff}"
         else:
-            # Non-halo tokens are exact (< 1e-5); 3 BF16-cast conv1d halo tokens agree within ~1 BF16 ULP
+            # Non-halo tokens agree to < 5e-4 relative (~0.06 BF16 ULP on M5 NAX BF16 TensorOps, < 1e-6 on M1–M4);
+            # 3 BF16-cast conv1d halo tokens agree within ~2 BF16 ULPs (< 1.5e-2 relative).
+            df_scale = max(1e-6, float(mx.max(mx.abs(df_f32)).item()))
             nh_diff = float(mx.max(mx.abs(df_f32[:, non_halo_idx] - dw_f32[:, non_halo_idx])).item())
-            assert nh_diff < 1e-5, f"{name} non-halo stream grad diff {nh_diff}"
-            rel_all = float(mx.max(mx.abs(df_f32 - dw_f32)).item()) / max(
-                1e-6, float(mx.max(mx.abs(df_f32)).item())
-            )
+            assert (nh_diff / df_scale) < 5e-4, f"{name} non-halo relative stream grad diff {nh_diff / df_scale} (abs {nh_diff})"
+            rel_all = float(mx.max(mx.abs(df_f32 - dw_f32)).item()) / df_scale
             assert rel_all < 1.5e-2, f"{name} halo relative stream grad diff {rel_all}"
         flat_f = dict(tree_flatten(g_full))
         flat_w = dict(tree_flatten(g_win))

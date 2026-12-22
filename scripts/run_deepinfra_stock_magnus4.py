@@ -13,9 +13,11 @@ import run_runpod_looped_eval_1214 as R  # type: ignore
 
 
 def load_deepinfra_key() -> str:
+    if os.environ.get("DEEPINFRA_API_KEY", "").strip():
+        return os.environ["DEEPINFRA_API_KEY"].strip()
     for env_p in (
-        Path("/Users/jasontitus/experiments/pi-review-bot/.env"),
-        Path("/Users/jasontitus/experiments/pi-review-bot-lens-targeting/.env"),
+        Path(".env"),
+        Path.home() / ".env",
     ):
         if not env_p.is_file():
             continue
@@ -27,7 +29,7 @@ def load_deepinfra_key() -> str:
                 val = ln.split("=", 1)[1].strip().strip('"').strip("'")
                 if val:
                     return val
-    raise RuntimeError("DEEPINFRA_API_KEY not found in local .env files")
+    raise RuntimeError("DEEPINFRA_API_KEY not found in environment or .env")
 
 
 def main() -> int:
@@ -35,7 +37,12 @@ def main() -> int:
     os.environ["DEEPINFRA_API_KEY"] = key
     api_base = "https://api.deepinfra.com/v1/openai"
     model = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
-    out_root = Path("/Users/jasontitus/experiments/layerstream/local_loop_1214/make_loop_win_v2/runpod_eval_step5/magnus4")
+    out_root = Path(
+        os.environ.get(
+            "LAYERSTREAM_EVAL_OUT",
+            str(SCRIPT_DIR.parent / "runs/runpod_eval_1214/public_4suite"),
+        )
+    )
     out_root.mkdir(parents=True, exist_ok=True)
 
     # Monkey-patch R.vllm_chat to inject Authorization header for DeepInfra (never logging key)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import struct
 import sys
 from pathlib import Path
@@ -15,6 +16,7 @@ if _WORKTREE_SRC not in sys.path:
 
 import mlx.core as mx  # noqa: E402
 import numpy as np  # noqa: E402
+import pytest  # noqa: E402
 
 from layerstream.mistral5_fold import fold_lora_into_sushi_pack  # noqa: E402
 from layerstream.models.mistral5_codecs import (  # noqa: E402
@@ -36,7 +38,9 @@ from layerstream.models.mistral5_codecs import (  # noqa: E402
 )
 from layerstream.shards import f32_to_bf16_u16, read_safetensors_header  # noqa: E402
 
-FIXTURES_DIR = Path("/Users/jasontitus/experiments/nemochonk-xray-eval/fixtures")
+FIXTURES_DIR = Path(
+    os.environ.get("LAYERSTREAM_MISTRAL5_FIXTURES", "/nonexistent/mistral5_fixtures")
+)
 SAMPLE_SAFETENSORS = FIXTURES_DIR / "sample_tensors.safetensors"
 
 
@@ -59,6 +63,8 @@ def _write_raw_safetensors(path: Path, tensors: dict[str, tuple[str, list[int], 
 
 
 def _read_fixture_tensors() -> dict[str, tuple[np.ndarray, str]]:
+    if not SAMPLE_SAFETENSORS.is_file():
+        pytest.skip("Set LAYERSTREAM_MISTRAL5_FIXTURES to local Mistral-5 fixture directory")
     hdr, base_off = read_safetensors_header(SAMPLE_SAFETENSORS)
     raw_file = SAMPLE_SAFETENSORS.read_bytes()
     out: dict[str, tuple[np.ndarray, str]] = {}
@@ -180,7 +186,8 @@ def test_synthetic_fast6_g1_and_fast8_roundtrip_and_zero_rows() -> None:
 
 
 def test_real_checkpoint_fast6_g1_and_fast8_decode_reencode_bounds() -> None:
-    assert SAMPLE_SAFETENSORS.is_file(), f"Missing staged fixture {SAMPLE_SAFETENSORS}"
+    if not SAMPLE_SAFETENSORS.is_file():
+        pytest.skip("Set LAYERSTREAM_MISTRAL5_FIXTURES to local Mistral-5 fixture directory")
     fixtures = _read_fixture_tensors()
 
     # Real FAST6-G1 tensors from consolidated-00001.safetensors
@@ -420,6 +427,8 @@ def test_real_mxfp4_expert_decode_forward_topk_and_mlx_grad() -> None:
 
 
 def test_pack_loader_and_end_to_end_fold_lora_into_sushi_pack(tmp_path: Path) -> None:
+    if not FIXTURES_DIR.is_dir():
+        pytest.skip("Set LAYERSTREAM_MISTRAL5_FIXTURES to local Mistral-5 fixture directory")
     # Verify header-only index parsing on full NemoChonk-Nano lossless pack index (180,200 tensors) with zero shard reads.
     meta_loader = Mistral5PackLoader(FIXTURES_DIR)
     assert len(meta_loader.weight_map) == 180200

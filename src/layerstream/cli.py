@@ -507,29 +507,22 @@ def cmd_ui(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="layerstream",
-        description="Train models larger than device memory via space-efficient frozen-prefix pre-caching (Apple Silicon MLX + Linux CUDA).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Train LLMs larger than device memory via frozen-prefix pre-caching and layer streaming "
+            "(Apple Silicon MLX + Linux CUDA)."
+        ),
+        epilog=(
+            "Quickstart:\n"
+            "  layerstream plan   --model Qwen/Qwen2.5-7B-Instruct --target-memory-gb 16\n"
+            "  layerstream train  --model mlx-community/Qwen2.5-0.5B-Instruct-4bit \\\n"
+            "                     --data examples/sft_sample.jsonl --output runs/hello --steps 8\n"
+            "  layerstream status runs/hello\n"
+            "  layerstream verify runs/hello --inspect-only\n"
+            "  layerstream ui     --port 8765\n"
+        ),
     )
     sub = p.add_subparsers(dest="command", required=True)
-
-    from .native_service import add_commands as add_native
-    add_native(sub)
-    from .gguf_export import add_commands as add_gguf
-    add_gguf(sub)
-    from .relay import add_commands
-    add_commands(sub)
-    from . import feedback
-    feedback.add_commands(sub)
-    from . import livecodebench
-    livecodebench.add_commands(sub)
-
-    from .practice import add_parser
-    add_parser(sub)
-    from .search import add_search
-    add_search(sub)
-    from .local_model import add_local
-    add_local(sub)
-    from .tune_cli import add_tune
-    add_tune(sub)
 
     verify = sub.add_parser("verify", help="Check an exported adapter or reload it and compare validation loss")
     verify.add_argument("run_dir")
@@ -720,6 +713,25 @@ def build_parser() -> argparse.ArgumentParser:
     sp_ui.add_argument("--workspace", default=".")
     sp_ui.add_argument("--no-open", action="store_true")
     sp_ui.set_defaults(func=cmd_ui)
+
+    from .practice import add_parser
+    add_parser(sub)
+    from .search import add_search
+    add_search(sub)
+    from .tune_cli import add_tune
+    add_tune(sub)
+    from .local_model import add_local
+    add_local(sub)
+    from . import livecodebench
+    livecodebench.add_commands(sub)
+    from .gguf_export import add_commands as add_gguf
+    add_gguf(sub)
+    from .relay import add_commands
+    add_commands(sub)
+    from . import feedback
+    feedback.add_commands(sub)
+    from .native_service import add_commands as add_native
+    add_native(sub)
 
     return p
 

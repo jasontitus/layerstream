@@ -254,26 +254,12 @@ METAL41_PRIORITY_RE = re.compile(
 def load_api_key(env_name: str = "DEEPINFRA_API_KEY") -> str:
     if os.environ.get(env_name):
         return os.environ[env_name].strip()
-    for p in (Path.home() / "experiments/pi-review-bot/.env", Path.home() / ".env"):
+    for p in (Path(".env"), Path.home() / ".env"):
         if p.is_file():
             for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
                 s = ln.strip()
                 if s.startswith(f"{env_name}=") or s.startswith(f"export {env_name}="):
                     return s.split("=", 1)[1].strip().strip("'\"")
-    # Fallback: read from Mac Studio ~/.env over BatchMode SSH (never logged or printed)
-    try:
-        r = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "192.168.68.104", "cat ~/.env ~/experiments/pi-review-bot/.env 2>/dev/null || true"],
-            capture_output=True, text=True, timeout=12, check=False,
-        )
-        for ln in r.stdout.splitlines():
-            s = ln.strip()
-            if s.startswith(f"{env_name}=") or s.startswith(f"export {env_name}="):
-                val = s.split("=", 1)[1].strip().strip("'\"")
-                if val:
-                    return val
-    except Exception:
-        pass
     return ""
 
 
@@ -446,7 +432,7 @@ def build_distilled_and_grounded_prompts(item: dict[str, Any]) -> tuple[str, str
 def ensure_m5_remote_scorer(m5_host: str) -> str:
     """Ensure M5 Max has the latest kbench tasks + `/tmp/m5_metal41_kbench_scorer.py` deployed."""
     local_kb = Path.home() / "kforge-scorer/releases/d2a5b05160ba421a/kbench"
-    remote_root = "/Users/jasontitus/xray_m41_factory"
+    remote_root = os.environ.get("XRAY_REMOTE_ROOT", "~/xray_m41_factory")
     remote_kb = f"{remote_root}/kbench"
     subprocess.run(
         ["ssh", "-o", "BatchMode=yes", m5_host, f"mkdir -p {remote_root}/jobs"],
@@ -616,7 +602,7 @@ def sync_to_hf_dataset(hf_stage_dir: Path, new_sft_rows: list[dict], new_vault_r
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--kbench-dir", type=Path, default=Path.home() / "kforge-scorer/releases/d2a5b05160ba421a/kbench")
-    ap.add_argument("--m5-host", default="192.168.71.52")
+    ap.add_argument("--m5-host", default=os.environ.get("XRAY_M5_HOST", ""))
     ap.add_argument("--api-base", default="https://api.deepinfra.com/v1/openai")
     ap.add_argument("--model", default="deepseek-ai/DeepSeek-V4.1-Flash-1214")
     ap.add_argument("--k-rollouts", type=int, default=12, help="Parallel rollouts per task (default k=12 temperature + reasoning_effort ladder)")

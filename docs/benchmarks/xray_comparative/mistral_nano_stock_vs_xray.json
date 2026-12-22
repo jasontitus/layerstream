@@ -4,7 +4,7 @@
   "display_name": "Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview-Sushi, Hybrid Mamba-2 + DSA + 512-Expert MoE)",
   "inference_depth_T": 1,
   "base_pack": "~/.sushi/models/beamster/NemoChonk-Nano-95B-A7B-Preview-Sushi",
-  "folded_pack": "/Users/jasontitus/experiments/nemochonk-xray-eval/runs/mistral5_nano_xray_m2max_v1/exported_adapters/sushi_folded_pack",
+  "folded_pack": "~/experiments/nemochonk-xray-eval/runs/mistral5_nano_xray_m2max_v1/exported_adapters/sushi_folded_pack",
   "eval_status": {
     "training_completed": true,
     "clean_stage1_to_3_eval_pid": 65410,

@@ -8,8 +8,8 @@ This runbook documents the verified `<$8` / `<18 min` protocol for evaluating `D
 
 | Resource | ID | Datacenter Scope | Size / Contents | Best Use |
 | :--- | :--- | :--- | :--- | :--- |
-| **Network Volume** (`VAST NFS/NVMe`) | `573d9002px` (`dsv41-1214-fp8`) | `US-CA-2` only | `750 GB` (`48/48` shards = `475.25 GiB`, `/workspace/vllm_loop_next`, `/workspace/adapters/t1_*`) | **#1 Choice whenever `US-CA-2` has `4x H200` / `4x B200` / `8x H100`:** Mount directly at `/workspace` (`10+ GB/s` native NFS, `0` copy, `~45s` `vLLM` load). |
-| **Global Volume** (`FUSE.GEESEFS`) | `cmxxqt0dt000007l80wd65mli` (`dsv41-1214-global`) | Any RunPod DC worldwide | `475.25 GiB` + `/workspace/vllm_loop_next` + `/workspace/adapters/t1_*` (`/workspace/adapters/looped_*` reserved for looped session) | **Use ONLY for small files (`adapters/`, `vllm_loop_next`, `logs/`) — NEVER point `vllm serve` directly at `GlobalVolume` weights!** |
+| **Network Volume** (`VAST NFS/NVMe`) | `<NETWORK_VOLUME_ID>` (`dsv41-1214-fp8`) | `US-CA-2` only | `750 GB` (`48/48` shards = `475.25 GiB`, `/workspace/vllm_loop_next`, `/workspace/adapters/t1_*`) | **#1 Choice whenever `US-CA-2` has `4x H200` / `4x B200` / `8x H100`:** Mount directly at `/workspace` (`10+ GB/s` native NFS, `0` copy, `~45s` `vLLM` load). |
+| **Global Volume** (`FUSE.GEESEFS`) | `<GLOBAL_VOLUME_ID>` (`dsv41-1214-global`) | Any RunPod DC worldwide | `475.25 GiB` + `/workspace/vllm_loop_next` + `/workspace/adapters/t1_*` (`/workspace/adapters/looped_*` reserved for looped session) | **Use ONLY for small files (`adapters/`, `vllm_loop_next`, `logs/`) — NEVER point `vllm serve` directly at `GlobalVolume` weights!** |
 
 ---
 
@@ -45,7 +45,7 @@ Any `LayerStream` RunPod evaluation driver (`layerstream eval --engine runpod_vl
 
 ### Phase 0 — Mandatory Independent Adversarial Pre-Spend Review, Offline Preflight, & Full-Lifecycle Budget Gate (`$0.00` Cloud Cost)
 0. **Independent Adversarial Pre-Spend Review (ALWAYS Required Before Provisioning GPUs):**
-   - Spawn a `research` subagent (`Role: "Adversarial Pre-Spend Cloud Auditor"`) to audit the exact driver script, every OpenAI request branch, every `vllm serve` CLI flag, every `rsync`/copy command, and the full-lifecycle dollar estimate (`t_cold_image_pull + N_boots * t_boot + t_gen`). Block launch if *any* public `Stock T=1` query is routed to RunPod instead of DeepInfra (`~/experiments/pi-review-bot/.env`) or if *any* payload/flag path has not been verified against the target `vLLM` source / `$0.24/hr` CPU pod.
+   - Spawn a `research` subagent (`Role: "Adversarial Pre-Spend Cloud Auditor"`) to audit the exact driver script, every OpenAI request branch, every `vllm serve` CLI flag, every `rsync`/copy command, and the full-lifecycle dollar estimate (`t_cold_image_pull + N_boots * t_boot + t_gen`). Block launch if *any* public `Stock T=1` query is routed to RunPod instead of DeepInfra (`~/.env`) or if *any* payload/flag path has not been verified against the target `vLLM` source / `$0.24/hr` CPU pod.
 1. **Adapter & `TP` Contract Check:** Run `preflight_verify_adapter_for_dsv41_loop(adapter_dir, tp_size)` locally:
    - Verify `loop.json`, `entry_sha256`, `adapter_sha256`, zero unhooked routed-expert LoRA targets (`expert_adapter_layers == []`), and `wo_a_groups % tp_size == 0` (`TP in {1, 2, 4, 8}`, **reject `TP=6`**).
 2. **Template & Token-Distribution Check:** Inspect the target model's `chat_template.jinja` offline so `reasoning_effort` and `max_tokens` match training (`TurnEncoder`) without unexpected HTTP `400`s or OOD `<think>` length blowups.
@@ -58,7 +58,7 @@ Any `LayerStream` RunPod evaluation driver (`layerstream eval --engine runpod_vl
 - Spin up a `$0.24/hr` CPU pod (`<$0.03`), verify every filename in `set(index["weight_map"].values())` exists as a regular file with non-zero exact byte size and zero `.tmp*` / `.cache` leftovers, run `os.sync()` before terminating the CPU pod, and verify `pip install --no-deps /tmp/vllm_loop_next && pytest`.
 
 ### Phase 2 — Storage-Aware Multi-Datacenter Pod Placement
-1. **First Choice — Same-DC `NetworkVolume` (`US-CA-2` + `573d9002px`):**
+1. **First Choice — Same-DC `NetworkVolume` (`US-CA-2` + `<NETWORK_VOLUME_ID>`):**
    - `NetworkVolume` is native VAST NFS (`10+ GB/s`). `vLLM` detects `nfs` and enables multi-thread auto-prefetch; `475 GiB` loads in `~45s` with zero local disk copy.
 2. **Fallback — Any Other Datacenter via Pod-Local NVMe (`disk: 530` GB):**
    - **Never point `vllm serve` at a `GlobalVolume` (`FUSE.GEESEFS`)** for model weights.
