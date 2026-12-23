@@ -839,6 +839,21 @@ class RunConfig:
     grad_checkpoint: bool = True
     seed: int = 42
 
+    # Zero-extra-forward-pass LoRA Eigen-SWA & Rank-Gauge Symmetry Teleportation
+    eigen_swa: bool = False
+    eigen_swa_val_gate: bool = True  # Require eigen_swa_val_nll <= raw_val_nll when val split exists
+    eigen_swa_tau: float | None = None  # None = auto max(3.0, min(120.0, 0.08 * steps))
+    eigen_swa_start_frac: float = 0.70
+    eigen_swa_lam_min: float = -0.2
+    eigen_swa_lam_max: float = 1.0
+    eigen_swa_procrustes: bool = True
+    eigen_swa_restore_rms: bool = False
+    rank_teleport: bool = False
+    teleport_every_steps: int = 15
+    teleport_start_frac: float = 0.20
+    teleport_alpha: float = 0.25
+    teleport_max_scale: float = 1.5
+
     # Checkpointing & tracking
     save_every_steps: int = 25
     save_total_limit: int = 3
@@ -970,6 +985,55 @@ class RunConfig:
             parse_span_shares(self.span_shares)
         if type(self.export_sushi_fold) is not bool:
             raise ValueError("export_sushi_fold must be boolean")
+        for bfield in (
+            "eigen_swa",
+            "eigen_swa_val_gate",
+            "eigen_swa_procrustes",
+            "eigen_swa_restore_rms",
+            "rank_teleport",
+        ):
+            if type(getattr(self, bfield)) is not bool:
+                raise ValueError(f"{bfield} must be boolean")
+        if self.eigen_swa_tau is not None and (
+            type(self.eigen_swa_tau) not in (int, float)
+            or not math.isfinite(float(self.eigen_swa_tau))
+            or float(self.eigen_swa_tau) <= 1.0
+        ):
+            raise ValueError("eigen_swa_tau must be None or a finite number > 1.0")
+        if (
+            type(self.eigen_swa_start_frac) not in (int, float)
+            or not (0.0 <= float(self.eigen_swa_start_frac) < 1.0)
+        ):
+            raise ValueError("eigen_swa_start_frac must satisfy 0.0 <= start_frac < 1.0")
+        if (
+            type(self.eigen_swa_lam_min) not in (int, float)
+            or type(self.eigen_swa_lam_max) not in (int, float)
+            or not (-1.0 <= float(self.eigen_swa_lam_min) <= float(self.eigen_swa_lam_max) <= 2.0)
+        ):
+            raise ValueError("eigen_swa_lam_min/max must satisfy -1.0 <= lam_min <= lam_max <= 2.0")
+        if type(self.teleport_every_steps) is not int or self.teleport_every_steps < 1:
+            raise ValueError("teleport_every_steps must be an integer >= 1")
+        if (
+            type(self.teleport_start_frac) not in (int, float)
+            or not (0.0 <= float(self.teleport_start_frac) <= 1.0)
+        ):
+            raise ValueError("teleport_start_frac must satisfy 0.0 <= start_frac <= 1.0")
+        if (
+            type(self.teleport_alpha) not in (int, float)
+            or not (0.0 < float(self.teleport_alpha) <= 1.0)
+        ):
+            raise ValueError("teleport_alpha must satisfy 0.0 < alpha <= 1.0")
+        if (
+            type(self.teleport_max_scale) not in (int, float)
+            or not (1.0 < float(self.teleport_max_scale) <= 10.0)
+        ):
+            raise ValueError("teleport_max_scale must satisfy 1.0 < max_scale <= 10.0")
+        if self.eigen_swa and self.train_full_suffix:
+            raise ValueError(
+                "eigen_swa supports LoRA and looped WorkspaceEntry adapters (not train_full_suffix)"
+            )
+        if self.rank_teleport and (self.train_full_suffix or self.lora_rank < 1):
+            raise ValueError("rank_teleport requires positive-rank LoRA adapters (not train_full_suffix or rank=0)")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

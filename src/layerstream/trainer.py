@@ -10,8 +10,10 @@ Integrates all cross-repo training & evaluation optimizations:
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -321,8 +323,16 @@ class LayerStreamTrainer:
         if deepseek_options and not self.spec.model_type.startswith("deepseek_v41"):
             raise ValueError("DeepSeek execution options need a DeepSeek V4.1 pack")
         if self.spec.model_type.startswith("deepseek_v41"):
-            if self.config.phone_gradient or self.config.native_workspace or self.config.early_stopping_patience:
-                raise ValueError("The external DeepSeek trainer cannot run native jobs, browser tiles or validation patience")
+            if (
+                self.config.phone_gradient
+                or self.config.native_workspace
+                or self.config.early_stopping_patience
+                or self.config.eigen_swa
+                or self.config.rank_teleport
+            ):
+                raise ValueError(
+                    "The external DeepSeek trainer cannot run native jobs, browser tiles, validation patience, Eigen-SWA, or rank teleportation"
+                )
             if self.spec.native_quant not in ("stq_175", "stq_270") or not Path(self.config.model).expanduser().is_dir():
                 raise ValueError("Use a local DeepSeek V4.1 Flash Sushi STQ pack (1.75 bpw or 2.7 bpw)")
             from .backends.deepseek_stq import train
@@ -838,6 +848,176 @@ class LayerStreamTrainer:
                     self._emit_event("early_stopped" if early_stopped else "safe_stop_completed", {"step": step})
                     break
 
+            # Zero-FLOP Curvature-Conditioned Eigen-SWA Readout (with optional validation safety gate)
+            eigen_swa_report: dict[str, Any] | None = None
+            if self.config.eigen_swa and backend.eigen_swa_ready():
+                self._update_status(phase="eigen_swa_readout", step=last_step)
+                cand_dir = self.out_dir / "eigen_swa_candidate_adapters"
+
+                def _compute_dpo_gate_loss() -> float | None:
+                    pair_map: dict[str, dict[str, TokenizedExample]] = {}
+                    for ex in val_subset:
+                        pid = ex.pair_id or ex.example_id
+                        pair_map.setdefault(pid, {})["chosen" if ex.is_chosen else "rejected"] = ex
+                    valid_p = [p for p in pair_map.values() if "chosen" in p and "rejected" in p]
+                    if valid_p:
+                        dpo_losses: list[float] = []
+                        beta = float(self.config.dpo_beta)
+                        for p in valid_p:
+                            ec, er = p["chosen"], p["rejected"]
+                            rc = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
+                            rr = cache.get_ref_logprob(er.cache_key, labels=er.labels)
+                            if rc is None:
+                                rc = cache.get_ref_logprob(ec.cache_key)
+                            if rr is None:
+                                rr = cache.get_ref_logprob(er.cache_key)
+                            if rc is None or rr is None:
+                                return None
+                            vc = backend.evaluate_nll(
+                                [ec], cache, chunk_tokens=self.config.ce_chunk_tokens, adapter_enabled=True
+                            )
+                            vr = backend.evaluate_nll(
+                                [er], cache, chunk_tokens=self.config.ce_chunk_tokens, adapter_enabled=True
+                            )
+                            lpc = -float(vc["nll"]) * max(1, int(vc["supervised_tokens"]))
+                            lpr = -float(vr["nll"]) * max(1, int(vr["supervised_tokens"]))
+                            margin = beta * ((lpc - float(rc)) - (lpr - float(rr)))
+                            # Numerically stable -log(sigmoid(margin)) = softplus(-margin)
+                            dpo_losses.append(
+                                float(-margin + math.log1p(math.exp(margin)))
+                                if margin < 0.0
+                                else float(math.log1p(math.exp(-margin)))
+                            )
+                        return float(sum(dpo_losses) / len(dpo_losses))
+                    chosen_only = [ex for ex in val_subset if ex.is_chosen]
+                    if chosen_only:
+                        vc_only = backend.evaluate_nll(
+                            chosen_only, cache, chunk_tokens=self.config.ce_chunk_tokens, adapter_enabled=True
+                        )
+                        return float(vc_only["nll"])
+                    return None
+
+                if val_subset and val_record is None:
+                    if self.config.objective == "looped_sft":
+                        final_depth_sweep = backend.evaluate_multi_depth_nll(
+                            val_subset,
+                            cache,
+                            sorted(set([1] + list(self.config.eval.loop_eval_depths))),
+                            chunk_tokens=self.config.ce_chunk_tokens,
+                            cached_stock_t1=stock_t1_cache,
+                        )
+                        by_d0 = final_depth_sweep["by_depth"]
+                        pk0 = str(max(int(k) for k in by_d0))
+                        val_record = {
+                            **by_d0[pk0],
+                            "nll_by_T": {k: v["nll"] for k, v in by_d0.items()},
+                            "anchor_only_t2": final_depth_sweep.get("anchor_only_t2"),
+                            "loop_gain_t2": final_depth_sweep.get("loop_gain_t2"),
+                            "state_gain_t2": final_depth_sweep.get("state_gain_t2"),
+                        }
+                    else:
+                        val_record = backend.evaluate_nll(
+                            val_subset,
+                            cache,
+                            chunk_tokens=self.config.ce_chunk_tokens,
+                            adapter_enabled=True,
+                            track_questions=track_questions,
+                        )
+
+                raw_dpo_gate = (
+                    _compute_dpo_gate_loss()
+                    if (val_subset and self.config.objective == "dpo")
+                    else None
+                )
+                raw_snapshot = backend.snapshot_trainable_weights()
+                eswa_stats = backend.apply_eigen_swa()
+                if val_subset and val_record is not None:
+                    raw_nll = float(val_record["nll"])
+                    if self.config.objective == "looped_sft":
+                        eswa_multi = backend.evaluate_multi_depth_nll(
+                            val_subset,
+                            cache,
+                            sorted(set([1] + list(self.config.eval.loop_eval_depths))),
+                            chunk_tokens=self.config.ce_chunk_tokens,
+                            cached_stock_t1=stock_t1_cache,
+                        )
+                        eswa_by_d = eswa_multi["by_depth"]
+                        eswa_pk = str(max(int(k) for k in eswa_by_d))
+                        eswa_val = {
+                            **eswa_by_d[eswa_pk],
+                            "nll_by_T": {k: v["nll"] for k, v in eswa_by_d.items()},
+                            "anchor_only_t2": eswa_multi.get("anchor_only_t2"),
+                            "loop_gain_t2": eswa_multi.get("loop_gain_t2"),
+                            "state_gain_t2": final_depth_sweep.get("state_gain_t2") if final_depth_sweep else eswa_multi.get("state_gain_t2"),
+                        }
+                        eswa_val["state_gain_t2"] = eswa_multi.get("state_gain_t2")
+                    else:
+                        eswa_multi = None
+                        eswa_val = backend.evaluate_nll(
+                            val_subset,
+                            cache,
+                            chunk_tokens=self.config.ce_chunk_tokens,
+                            adapter_enabled=True,
+                            track_questions=track_questions,
+                        )
+                    eswa_nll = float(eswa_val["nll"])
+                    eswa_dpo_gate = (
+                        _compute_dpo_gate_loss() if self.config.objective == "dpo" else None
+                    )
+                    if self.config.objective == "dpo" and raw_dpo_gate is not None and eswa_dpo_gate is not None:
+                        gate_metric = "dpo_loss"
+                        raw_gate_val = raw_dpo_gate
+                        eswa_gate_val = eswa_dpo_gate
+                    else:
+                        gate_metric = "val_nll"
+                        raw_gate_val = raw_nll
+                        eswa_gate_val = eswa_nll
+
+                    delta_gate = eswa_gate_val - raw_gate_val
+                    delta_nll = eswa_nll - raw_nll
+                    accepted = (not self.config.eigen_swa_val_gate) or (eswa_gate_val <= raw_gate_val)
+                    if accepted:
+                        if cand_dir.exists():
+                            shutil.rmtree(cand_dir, ignore_errors=True)
+                        val_record = eswa_val
+                        final_depth_sweep = eswa_multi
+                        if self.config.objective != "dpo" and (
+                            best_val_nll is None or eswa_nll <= best_val_nll
+                        ):
+                            best_val_nll = eswa_nll
+                            best_step = last_step
+                    else:
+                        alt_cfg = dataclasses.replace(self.config, export_sushi_fold=False)
+                        backend.export_adapters(cand_dir, alt_cfg)
+                        backend.restore_trainable_weights(raw_snapshot)
+                    eigen_swa_report = {
+                        **eswa_stats,
+                        "val_gated": bool(self.config.eigen_swa_val_gate),
+                        "gate_metric": gate_metric,
+                        "accepted": accepted,
+                        "raw_val_nll": round(raw_nll, 6),
+                        "eigen_swa_val_nll": round(eswa_nll, 6),
+                        "delta_nll": round(delta_nll, 6),
+                        **(
+                            {
+                                "raw_dpo_loss": round(raw_dpo_gate, 6),
+                                "eigen_swa_dpo_loss": round(eswa_dpo_gate, 6),
+                                "delta_dpo_loss": round(delta_gate, 6),
+                            }
+                            if (raw_dpo_gate is not None and eswa_dpo_gate is not None)
+                            else {}
+                        ),
+                    }
+                else:
+                    if cand_dir.exists():
+                        shutil.rmtree(cand_dir, ignore_errors=True)
+                    eigen_swa_report = {
+                        **eswa_stats,
+                        "val_gated": False,
+                        "accepted": True,
+                    }
+                self._emit_event("eigen_swa_readout", {"step": last_step, **eigen_swa_report})
+
             # Export Universal Adapters (PEFT + MLX-LM + Sushi + Fused BF16 Pairs) & Run Evaluation
             self._update_status(phase="exporting")
             export_manifest = backend.export_adapters(self.export_root, self.config)
@@ -874,6 +1054,7 @@ class LayerStreamTrainer:
                 "builtin": builtin_eval,
                 "external": ext_eval,
                 "exports": export_manifest,
+                **({"eigen_swa": eigen_swa_report} if eigen_swa_report is not None else {}),
             }
             _atomic_write_json(self.out_dir / "eval_report.json", eval_report)
             self._emit_event("evaluation_complete", eval_report)
@@ -884,6 +1065,9 @@ class LayerStreamTrainer:
                 early_stopped=early_stopped,
                 phase="idle",
                 step=last_step,
+                best_val_nll=best_val_nll,
+                best_step=best_step,
+                **({"latest_val": val_record} if val_record is not None else {}),
                 precache=precache_stats,
                 suffix=suffix_info,
                 exports=export_manifest,

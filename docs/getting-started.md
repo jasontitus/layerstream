@@ -248,6 +248,21 @@ layerstream train \
 
 See [Linux & CUDA Guide](linux-cuda.md) and [RunPod Multi-GPU `vLLM` Evaluation Runbook](runpod_vllm_eval_runbook.md).
 
+### Recipe F — Zero-Extra-FLOP LoRA Eigen-SWA & Rank-Gauge Teleportation
+
+Add `--eigen-swa` (rank-gauge-invariant curvature-conditioned weight averaging over `AdamW`'s second-moment state, safety-gated on held-out validation loss) and `--rank-teleport` (periodic exact `Δ(A @ B) = 0` LoRA factor conditioning with covariant `AdamW` moment transport, adapted from [`fermionresearch/eigen-swa`](https://github.com/fermionresearch/eigen-swa)):
+
+```bash
+layerstream train \
+  --model Qwen/Qwen2.5-0.5B-Instruct \
+  --data my_train.jsonl \
+  --val-data my_val.jsonl \
+  --output runs/qwen_eswa \
+  --steps 100 \
+  --eigen-swa \
+  --rank-teleport
+```
+
 ---
 
 ## 6. Troubleshooting & FAQ

@@ -463,6 +463,7 @@ class Mistral5StreamingBackend(StreamingBackend):
         self.mixer_optimizer: Any = None
         self._saved_lora_state: dict[int, tuple[str, Any]] = {}
         self._active_config: RunConfig | None = None
+        self._geometry: Any = None
 
     # ------------------------------------------------------------------
     # Sibling Module Construction & Invocation Adapters
@@ -1163,6 +1164,7 @@ class Mistral5StreamingBackend(StreamingBackend):
         )
         self.gate_optimizer = None
         self.mixer_optimizer = None
+        self.reset_geometry_state(config)
 
         self._check_memory_limit("setup_suffix")
         n_trainable = sum(int(v.size) for _, v in tree_flatten(self.container.trainable_parameters()))
@@ -1708,8 +1710,10 @@ class Mistral5StreamingBackend(StreamingBackend):
                 and os.environ.get("LAYERSTREAM_CPU_OPTIM", "0").strip().lower() in ("1", "true", "yes", "on")
             )
             opt_stream = mx.cpu if use_cpu_opt else mx.default_device()
+            teleport_stats: dict[str, Any] | None = None
             with mx.stream(opt_stream):
                 mean_grads = tree_map(lambda g: g / float(denom), acc_grads)
+                has_bg = "blocks_group" in mean_grads
                 blk_grads = mean_grads.get("blocks_group", mean_grads)
                 if blk_grads and tree_flatten(blk_grads) and lr > 0.0:
                     clipped, gnorm = optim.clip_grad_norm(blk_grads, max_norm=config.max_grad_norm)
@@ -1717,16 +1721,34 @@ class Mistral5StreamingBackend(StreamingBackend):
                     grad_norm_val = float(gnorm.item())
                     if not math.isfinite(grad_norm_val):
                         raise ValueError(f"Non-finite Mistral 5 gradient norm at step {step}: {grad_norm_val}")
-                    target_mod = (
-                        self.container.blocks_group if "blocks_group" in mean_grads else self.container
-                    )
+                    target_mod = self.container.blocks_group if has_bg else self.container
+                    key_prefix = "blocks_group" if has_bg else ""
                     self.lora_optimizer.update(target_mod, clipped)
                     mx.eval(self.container.parameters(), self.lora_optimizer.state)
+                    if self._geometry is not None and self._geometry.active:
+                        self._geometry.record_lora_grads(clipped, key_prefix=key_prefix)
+                        teleport_stats = self._geometry.maybe_teleport_mlx(
+                            mx,
+                            target_mod,
+                            self.lora_optimizer,
+                            step=step,
+                            total_steps=total_steps,
+                            config=config,
+                            lora_lr=lr,
+                            key_prefix=key_prefix,
+                        )
+                if self._geometry is not None and self._geometry.active:
+                    self._geometry.update_ema_mlx(self.container, step=step)
 
         self._check_memory_limit(f"train_step_{step}")
         mx.clear_cache()
 
         return {
+            **(
+                {"rank_teleport": teleport_stats}
+                if teleport_stats and teleport_stats.get("teleported_sites", 0) > 0
+                else {}
+            ),
             "loss": round(total_loss, 6),
             "grad_norm": round(grad_norm_val, 6),
             "lr": lr,
@@ -1939,6 +1961,8 @@ class Mistral5StreamingBackend(StreamingBackend):
                 }
                 if opt_flat:
                     mx.save_safetensors(str(tmp_dir / "optimizer.safetensors"), opt_flat)
+            if self._geometry is not None and self._geometry.active:
+                self._geometry.save(tmp_dir / "geometry_state.npz")
 
             (tmp_dir / "state.json").write_text(json.dumps(metadata, indent=2))
             if ckpt_dir.exists():
@@ -1974,7 +1998,53 @@ class Mistral5StreamingBackend(StreamingBackend):
             self.container.parameters(),
             self.lora_optimizer.state if self.lora_optimizer is not None else [],
         )
+        geom_path = (ckpt_dir / "geometry_state.npz").resolve()
+        if geom_path.is_file() and self._geometry is not None:
+            self._geometry.load(geom_path)
         return json.loads((ckpt_dir / "state.json").read_text())
+
+    def reset_geometry_state(self, config: RunConfig) -> None:
+        from ..eigen_swa import MLXLoRAGeometryController
+
+        self._geometry = MLXLoRAGeometryController(config)
+
+    def eigen_swa_ready(self) -> bool:
+        return bool(self._geometry is not None and self._geometry.eigen_swa_ready)
+
+    def snapshot_trainable_weights(self) -> dict[str, Any]:
+        from mlx.utils import tree_flatten
+
+        mx = self.mx
+        if self.container is None:
+            return {}
+        snap = {k: mx.array(v) for k, v in tree_flatten(self.container.trainable_parameters())}
+        if snap:
+            mx.eval(*snap.values())
+        return snap
+
+    def restore_trainable_weights(self, snapshot: dict[str, Any]) -> None:
+        from mlx.utils import tree_unflatten
+
+        if not snapshot or self.container is None:
+            return
+        self.container.update(tree_unflatten(list(snapshot.items())))
+        self.mx.eval(self.container.parameters())
+
+    def apply_eigen_swa(self) -> dict[str, Any]:
+        from mlx.utils import tree_unflatten
+
+        if not self.eigen_swa_ready() or self.container is None:
+            return {"applied": False}
+        has_bg = hasattr(self.container, "blocks_group")
+        prefix = "blocks_group" if has_bg else ""
+        filtered_flat, stats = self._geometry.build_filtered_mlx_params(
+            self.mx,
+            self.container,
+            [(prefix, self.lora_optimizer)],
+        )
+        self.container.update(tree_unflatten(list(filtered_flat.items())))
+        self.mx.eval(self.container.parameters())
+        return {"applied": True, **stats}
 
     def _invoke_sushi_fold(
         self,

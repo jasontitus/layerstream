@@ -145,6 +145,48 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
             learning_rate=args.lr,
             max_seq_len=args.max_seq_len,
             ce_chunk_tokens=args.ce_chunk_tokens,
+            eigen_swa=bool(getattr(args, "eigen_swa", False))
+            and not bool(getattr(args, "no_eigen_swa", False)),
+            eigen_swa_val_gate=not bool(getattr(args, "no_eigen_swa_val_gate", False)),
+            eigen_swa_procrustes=not bool(getattr(args, "no_eigen_swa_procrustes", False)),
+            eigen_swa_tau=getattr(args, "eigen_swa_tau", None),
+            eigen_swa_start_frac=(
+                args.eigen_swa_start_frac
+                if getattr(args, "eigen_swa_start_frac", None) is not None
+                else 0.70
+            ),
+            eigen_swa_lam_min=(
+                args.eigen_swa_lam_min
+                if getattr(args, "eigen_swa_lam_min", None) is not None
+                else -0.2
+            ),
+            eigen_swa_lam_max=(
+                args.eigen_swa_lam_max
+                if getattr(args, "eigen_swa_lam_max", None) is not None
+                else 1.0
+            ),
+            rank_teleport=bool(getattr(args, "rank_teleport", False))
+            and not bool(getattr(args, "no_rank_teleport", False)),
+            teleport_every_steps=(
+                args.teleport_every
+                if getattr(args, "teleport_every", None) is not None
+                else 15
+            ),
+            teleport_start_frac=(
+                args.teleport_start_frac
+                if getattr(args, "teleport_start_frac", None) is not None
+                else 0.20
+            ),
+            teleport_alpha=(
+                args.teleport_alpha
+                if getattr(args, "teleport_alpha", None) is not None
+                else 0.25
+            ),
+            teleport_max_scale=(
+                args.teleport_max_scale
+                if getattr(args, "teleport_max_scale", None) is not None
+                else 1.5
+            ),
             save_every_steps=args.save_every,
             early_stopping_patience=args.early_stopping_patience,
             phone_gradient=args.phone_gradient,
@@ -172,6 +214,34 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
             cfg.span_shares = args.span_shares
         if getattr(args, "export_sushi_fold", False):
             cfg.export_sushi_fold = True
+        if getattr(args, "eigen_swa", False):
+            cfg.eigen_swa = True
+        if getattr(args, "no_eigen_swa", False):
+            cfg.eigen_swa = False
+        if getattr(args, "no_eigen_swa_val_gate", False):
+            cfg.eigen_swa_val_gate = False
+        if getattr(args, "no_eigen_swa_procrustes", False):
+            cfg.eigen_swa_procrustes = False
+        if getattr(args, "eigen_swa_tau", None) is not None:
+            cfg.eigen_swa_tau = args.eigen_swa_tau
+        if getattr(args, "eigen_swa_start_frac", None) is not None:
+            cfg.eigen_swa_start_frac = args.eigen_swa_start_frac
+        if getattr(args, "eigen_swa_lam_min", None) is not None:
+            cfg.eigen_swa_lam_min = args.eigen_swa_lam_min
+        if getattr(args, "eigen_swa_lam_max", None) is not None:
+            cfg.eigen_swa_lam_max = args.eigen_swa_lam_max
+        if getattr(args, "rank_teleport", False):
+            cfg.rank_teleport = True
+        if getattr(args, "no_rank_teleport", False):
+            cfg.rank_teleport = False
+        if getattr(args, "teleport_every", None) is not None:
+            cfg.teleport_every_steps = args.teleport_every
+        if getattr(args, "teleport_start_frac", None) is not None:
+            cfg.teleport_start_frac = args.teleport_start_frac
+        if getattr(args, "teleport_alpha", None) is not None:
+            cfg.teleport_alpha = args.teleport_alpha
+        if getattr(args, "teleport_max_scale", None) is not None:
+            cfg.teleport_max_scale = args.teleport_max_scale
     if getattr(args, "lora_layers", None) is not None:
         cfg.lora_layers = parse_lora_layers(args.lora_layers)
     if getattr(args, "lora_sites", None):
@@ -219,6 +289,7 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
     for key in ("deepseek_group_size", "deepseek_expert_cache_gb", "deepseek_skip_prompt_experts"):
         if getattr(args, key, None) is not None:
             setattr(cfg, key, getattr(args, key))
+    cfg.validate()
     return cfg
 
 
@@ -609,6 +680,22 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--lr", type=float, default=1e-4)
     sp_train.add_argument("--max-seq-len", type=int, default=4096)
     sp_train.add_argument("--ce-chunk-tokens", type=int, default=256)
+    eswa_grp = sp_train.add_mutually_exclusive_group()
+    eswa_grp.add_argument("--eigen-swa", action="store_true", help="Enable zero-FLOP Curvature-Conditioned LoRA Eigen-SWA readout")
+    eswa_grp.add_argument("--no-eigen-swa", action="store_true", help="Disable Eigen-SWA even if enabled in --config")
+    sp_train.add_argument("--no-eigen-swa-val-gate", action="store_true", help="Apply Eigen-SWA unconditionally without requiring val NLL improvement")
+    sp_train.add_argument("--no-eigen-swa-procrustes", action="store_true", help="Disable r x r orthogonal Procrustes gauge alignment before Eigen-SWA")
+    sp_train.add_argument("--eigen-swa-tau", type=float, default=None, help="Trailing EMA time constant tau > 1.0 in steps (default: auto 0.08 * steps)")
+    sp_train.add_argument("--eigen-swa-start-frac", type=float, default=None, help="Fraction of steps to begin Eigen-SWA EMA accumulation (default: 0.70)")
+    sp_train.add_argument("--eigen-swa-lam-min", type=float, default=None, help="Minimum curvature filter weight for flat modes (default: -0.2)")
+    sp_train.add_argument("--eigen-swa-lam-max", type=float, default=None, help="Maximum curvature filter weight for canyon modes (default: 1.0)")
+    tp_grp = sp_train.add_mutually_exclusive_group()
+    tp_grp.add_argument("--rank-teleport", action="store_true", help="Enable exact Δy=0 bilinear LoRA rank-gauge symmetry teleportation")
+    tp_grp.add_argument("--no-rank-teleport", action="store_true", help="Disable LoRA rank teleportation even if enabled in --config")
+    sp_train.add_argument("--teleport-every", type=int, default=None, help="Step interval between LoRA rank-gauge teleportations (default: 15)")
+    sp_train.add_argument("--teleport-start-frac", type=float, default=None, help="Fraction of steps before rank teleportation begins (default: 0.20)")
+    sp_train.add_argument("--teleport-alpha", type=float, default=None, help="Damping exponent in (0, 1] for LoRA rank teleportation (default: 0.25)")
+    sp_train.add_argument("--teleport-max-scale", type=float, default=None, help="Per-jump maximum factor scale > 1.0 for LoRA rank teleportation (default: 1.5)")
     sp_train.add_argument("--save-every", type=int, default=25)
     sp_train.add_argument("--tracker", default="jsonl", choices=("jsonl", "trackio", "wandb"))
     sp_train.add_argument("--deepseek-group-size", type=int, choices=range(1, 9), help="Share expert reads across DeepSeek rows during prefix caching and gradient accumulation")

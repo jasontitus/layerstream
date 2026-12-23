@@ -319,6 +319,7 @@ class MLXStreamingBackend(StreamingBackend):
         self.rco_bit_map: dict[str, int] = {}
         self.prefix_stq_gb = 0.0
         self._rng_streams = StepRNGStreams(42)
+        self._geometry: Any = None
 
     @staticmethod
     def _normalize_mlx_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
@@ -1229,6 +1230,7 @@ class MLXStreamingBackend(StreamingBackend):
         self.mixer_optimizer = optim.AdamW(
             learning_rate=config.learning_rate, weight_decay=config.weight_decay
         )
+        self.reset_geometry_state(config)
 
         # Use only the unspent part of the requested decode budget during
         # grouped generation. The suffix remains resident across sweeps.
@@ -1257,6 +1259,51 @@ class MLXStreamingBackend(StreamingBackend):
     def _set_adapters_enabled(self, enabled: bool) -> None:
         for _, _, mod in self._iter_lora_wrappers():
             mod.adapter_enabled = enabled
+
+    def reset_geometry_state(self, config: RunConfig) -> None:
+        from ..eigen_swa import MLXLoRAGeometryController
+
+        self._geometry = MLXLoRAGeometryController(config)
+
+    def eigen_swa_ready(self) -> bool:
+        return bool(self._geometry is not None and self._geometry.eigen_swa_ready)
+
+    def snapshot_trainable_weights(self) -> dict[str, Any]:
+        from mlx.utils import tree_flatten
+
+        mx = self.mx
+        if self.container is None:
+            return {}
+        snap = {k: mx.array(v) for k, v in tree_flatten(self.container.trainable_parameters())}
+        if snap:
+            mx.eval(*snap.values())
+        return snap
+
+    def restore_trainable_weights(self, snapshot: dict[str, Any]) -> None:
+        from mlx.utils import tree_unflatten
+
+        if not snapshot or self.container is None:
+            return
+        self.container.update(tree_unflatten(list(snapshot.items())))
+        self.mx.eval(self.container.parameters())
+
+    def apply_eigen_swa(self) -> dict[str, Any]:
+        from mlx.utils import tree_unflatten
+
+        if not self.eigen_swa_ready() or self.container is None:
+            return {"applied": False}
+        filtered_flat, stats = self._geometry.build_filtered_mlx_params(
+            self.mx,
+            self.container,
+            [
+                ("blocks_group", self.lora_optimizer),
+                ("workspace_entry.gates", self.gate_optimizer),
+                ("workspace_entry.mixer", self.mixer_optimizer),
+            ],
+        )
+        self.container.update(tree_unflatten(list(filtered_flat.items())))
+        self.mx.eval(self.container.parameters())
+        return {"applied": True, **stats}
 
     def _get_cached_mx(
         self,
@@ -1597,6 +1644,7 @@ class MLXStreamingBackend(StreamingBackend):
                         pf.close()
 
         grad_norm_val = 0.0
+        teleport_stats: dict[str, Any] | None = None
         if acc_grads is not None:
             use_cpu_opt = (
                 not on_mlx_cuda()
@@ -1606,6 +1654,7 @@ class MLXStreamingBackend(StreamingBackend):
             opt_stream = mx.cpu if use_cpu_opt else mx.default_device()
             b_gnorm = None
             e_gnorm = None
+            clipped_blk = None
             with mx.stream(opt_stream):
                 mean_grads = tree_map(lambda g: g / float(denom), acc_grads)
                 # Separate gradient norm clipping & optimizer updates for LoRA/blocks vs WorkspaceEntry gates/mixer!
@@ -1642,6 +1691,21 @@ class MLXStreamingBackend(StreamingBackend):
                 if e_gnorm is not None:
                     grad_norm_val = math.hypot(grad_norm_val, float(e_gnorm.item()))
 
+                if self._geometry is not None and self._geometry.active:
+                    if clipped_blk is not None:
+                        self._geometry.record_lora_grads(clipped_blk, key_prefix="blocks_group")
+                    teleport_stats = self._geometry.maybe_teleport_mlx(
+                        mx,
+                        self.container.blocks_group,
+                        self.lora_optimizer,
+                        step=step,
+                        total_steps=total_steps,
+                        config=config,
+                        lora_lr=lora_lr,
+                        key_prefix="blocks_group",
+                    )
+                    self._geometry.update_ema_mlx(self.container, step=step)
+
         self._check_memory_limit(f"train_step_{step}")
         if on_mlx_cuda():
             # MLX CUDA frees into the driver's async memory pool, which MLX's cache statistics and
@@ -1652,6 +1716,11 @@ class MLXStreamingBackend(StreamingBackend):
         out_stats: dict[str, Any] = {
             **({"native": native_stats} if native_stats else {}),
             **({"phone": phone_stats} if config.phone_gradient else {}),
+            **(
+                {"rank_teleport": teleport_stats}
+                if teleport_stats and teleport_stats.get("teleported_sites", 0) > 0
+                else {}
+            ),
             "loss": round(total_loss, 6),
             "grad_norm": round(grad_norm_val, 6),
             "lr": base_lr,
@@ -1970,6 +2039,8 @@ class MLXStreamingBackend(StreamingBackend):
                             opt_flat[f"{prefix}.{k}"] = v
             if opt_flat:
                 mx.save_safetensors(str(tmp_dir / "optimizer.safetensors"), opt_flat)
+            if self._geometry is not None and self._geometry.active:
+                self._geometry.save(tmp_dir / "geometry_state.npz")
 
             (tmp_dir / "state.json").write_text(json.dumps(metadata, indent=2))
             if ckpt_dir.exists():
@@ -2024,6 +2095,9 @@ class MLXStreamingBackend(StreamingBackend):
             self.gate_optimizer.state,
             self.mixer_optimizer.state,
         )
+        geom_path = Path(os.path.abspath(str(ckpt_dir / "geometry_state.npz")))
+        if geom_path.is_file() and self._geometry is not None:
+            self._geometry.load(geom_path)
         return json.loads((ckpt_dir / "state.json").read_text())
 
     def export_adapters(self, export_dir: Path, config: RunConfig) -> dict[str, Any]:

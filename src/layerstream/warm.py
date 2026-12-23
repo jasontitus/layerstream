@@ -103,6 +103,8 @@ class Session:
             learning_rate=cfg.learning_rate * cfg.gate_lr_mult, weight_decay=0
         )
         backend.mixer_optimizer = optim.AdamW(learning_rate=cfg.learning_rate, weight_decay=0)
+        if hasattr(backend, "reset_geometry_state"):
+            backend.reset_geometry_state(cfg)
         mx.eval(backend.container.parameters())
         mx.clear_cache()
         mx.reset_peak_memory()

@@ -95,6 +95,21 @@ class StreamingBackend(ABC):
         """Load matching tensors from a donor checkpoint, logging copied vs skipped tensors loudly."""
         return {"copied": 0, "skipped_missing": 0, "skipped_shape_mismatch": []}
 
+    def eigen_swa_ready(self) -> bool:
+        """Return True when trailing Eigen-SWA statistics are populated for readout."""
+        return False
+
+    def snapshot_trainable_weights(self) -> dict[str, Any]:
+        """Capture an in-memory copy of current trainable parameters before readout transforms."""
+        return {}
+
+    def restore_trainable_weights(self, snapshot: dict[str, Any]) -> None:
+        """Restore trainable parameters from a snapshot captured by `snapshot_trainable_weights`."""
+
+    def apply_eigen_swa(self) -> dict[str, Any]:
+        """Apply zero-FLOP Curvature-Conditioned Eigen-SWA in-place and return telemetry."""
+        return {"applied": False}
+
     @abstractmethod
     def generate_text(
         self,

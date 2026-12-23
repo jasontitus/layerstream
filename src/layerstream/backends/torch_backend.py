@@ -570,6 +570,7 @@ class TorchStreamingBackend(StreamingBackend):
         self._lora_params: list[nn.Parameter] = []
         self._entry_params: list[nn.Parameter] = []
         self._rng_streams = StepRNGStreams(42)
+        self._geometry: Any = None
         self._init_meta_skeleton()
 
     def _init_meta_skeleton(self) -> None:
@@ -1151,6 +1152,7 @@ class TorchStreamingBackend(StreamingBackend):
             )
 
         self.optimizer = torch.optim.AdamW(param_groups)
+        self.reset_geometry_state(config)
         total_trainable = sum(p.numel() for g in param_groups for p in g["params"])
         return {
             "backend": "torch",
@@ -1558,9 +1560,24 @@ class TorchStreamingBackend(StreamingBackend):
         if native_stats is not None and not math.isfinite(grad_norm):
             raise ValueError("Non-finite native gradient norm. No optimizer update applied.")
 
+        if self._geometry is not None and self._geometry.active:
+            self._geometry.record_lora_grads(self.lora_modules)
         self.optimizer.step()
         for mod in self.lora_modules.values():
             mod.invalidate_eval_cache()
+        teleport_stats = None
+        if self._geometry is not None and self._geometry.active:
+            lora_lr = 0.0 if step <= int(config.freeze_lora_steps) else lr
+            teleport_stats = self._geometry.maybe_teleport_torch(
+                torch,
+                self.lora_modules,
+                self.optimizer,
+                step=step,
+                total_steps=total_steps,
+                config=config,
+                lora_lr=lora_lr,
+            )
+            self._geometry.update_ema_torch(self._named_trainable_params(), step=step)
 
         metrics: dict[str, Any] = {
             "loss": round(total_loss_val, 6),
@@ -1582,6 +1599,8 @@ class TorchStreamingBackend(StreamingBackend):
             metrics["phone"] = phone_stats
         if native_stats is not None:
             metrics["native"] = native_stats
+        if teleport_stats is not None and teleport_stats.get("teleported_sites", 0) > 0:
+            metrics["rank_teleport"] = teleport_stats
         return metrics
 
     def evaluate_nll(
@@ -1812,6 +1831,8 @@ class TorchStreamingBackend(StreamingBackend):
                 st_save_torch(tensors, str(tmp_dir / "adapter.safetensors"))
             if self.optimizer is not None:
                 torch.save(self.optimizer.state_dict(), tmp_dir / "optimizer.pt")
+            if self._geometry is not None and self._geometry.active:
+                self._geometry.save(tmp_dir / "geometry_state.npz")
             (tmp_dir / "state.json").write_text(json.dumps(metadata, indent=2))
             if ckpt_dir.exists():
                 import shutil
@@ -1844,7 +1865,57 @@ class TorchStreamingBackend(StreamingBackend):
         opt_path = ckpt_dir / "optimizer.pt"
         if opt_path.is_file() and self.optimizer is not None:
             self.optimizer.load_state_dict(torch.load(opt_path, map_location=self.device, weights_only=False))
+        geom_path = ckpt_dir / "geometry_state.npz"
+        if geom_path.is_file() and self._geometry is not None:
+            self._geometry.load(geom_path)
         return json.loads((ckpt_dir / "state.json").read_text())
+
+    def _named_trainable_params(self) -> dict[str, nn.Parameter]:
+        named: dict[str, nn.Parameter] = {}
+        for site, mod in self.lora_modules.items():
+            named[f"{site}.lora_A"] = mod.lora_A
+            named[f"{site}.lora_B"] = mod.lora_B
+        if self.workspace_entry is not None:
+            for k, p in self.workspace_entry.named_parameters():
+                if p.requires_grad and not getattr(p, "is_meta", False):
+                    named[f"workspace_entry.{k}"] = p
+        if not self.lora_modules and self.causal_lm is not None:
+            for k, p in self.causal_lm.named_parameters():
+                if p.requires_grad and not getattr(p, "is_meta", False):
+                    named[k] = p
+        return named
+
+    def reset_geometry_state(self, config: RunConfig) -> None:
+        from ..eigen_swa import TorchLoRAGeometryController
+
+        self._geometry = TorchLoRAGeometryController(config)
+
+    def eigen_swa_ready(self) -> bool:
+        return bool(self._geometry is not None and self._geometry.eigen_swa_ready)
+
+    def snapshot_trainable_weights(self) -> dict[str, Any]:
+        return {k: p.detach().cpu().clone() for k, p in self._named_trainable_params().items()}
+
+    def restore_trainable_weights(self, snapshot: dict[str, Any]) -> None:
+        if not snapshot:
+            return
+        with torch.no_grad():
+            for k, p in self._named_trainable_params().items():
+                if k in snapshot:
+                    p.copy_(snapshot[k].to(device=p.device, dtype=p.dtype))
+            for mod in self.lora_modules.values():
+                mod.invalidate_eval_cache()
+
+    def apply_eigen_swa(self) -> dict[str, Any]:
+        if not self.eigen_swa_ready():
+            return {"applied": False}
+        stats = self._geometry.apply_eigen_swa_torch(
+            torch,
+            self._named_trainable_params(),
+            self.lora_modules,
+            self.optimizer,
+        )
+        return {"applied": True, **stats}
 
     def export_adapters(self, export_dir: Path, config: RunConfig) -> dict[str, Any]:
         """Export trained weights to HF PEFT, MLX-LM, and Sushi STQ (+ pre-fused BF16 dual-projection pairs)."""
