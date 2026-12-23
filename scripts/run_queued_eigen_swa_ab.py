@@ -38,7 +38,13 @@ def inspect_host_busy_state(*, sushi_idle_grace_sec: float = 1200.0) -> tuple[bo
         return True, f"GPU lock held ({GPU_LOCK_PATH})"
     if GPU_LOCK_QUEUE.is_dir():
         try:
-            queued = [p.name for p in GPU_LOCK_QUEUE.iterdir() if not p.name.startswith(".")]
+            queued = []
+            for p in GPU_LOCK_QUEUE.iterdir():
+                if p.name.startswith("."):
+                    continue
+                if p.is_symlink() and os.readlink(p) == "done":
+                    continue
+                queued.append(p.name)
             if queued:
                 return True, f"GPU lock queue non-empty ({len(queued)} entries)"
         except OSError:
@@ -71,6 +77,10 @@ def inspect_host_busy_state(*, sushi_idle_grace_sec: float = 1200.0) -> tuple[bo
             "gpu-lock.sh acquire",
             "with_gpu_lock.sh",
             "loop_sft_train.py",
+            "run_stage_next_ds1214",
+            "run_stage_next_mistral5",
+            "produce_b20_stq270",
+            "m5_stage4_cooperative_loop_sft_train",
         ):
             if marker in cmd:
                 return True, f"active worker process pid={pid} ({marker})"
@@ -206,7 +216,10 @@ def run_ab_suite(suite_dir: Path, *, steps: int = 60, seeds: tuple[int, ...] = (
             full_cmd = [str(GPU_LOCK_SCRIPT), "layerstream-eigen-swa-ab", "--", *argv]
         else:
             full_cmd = argv
-        proc = subprocess.run(full_cmd, cwd=str(REPO_ROOT), capture_output=True, text=True)
+        env = dict(os.environ)
+        src_path = str(REPO_ROOT / "src")
+        env["PYTHONPATH"] = f"{src_path}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else src_path
+        proc = subprocess.run(full_cmd, cwd=str(REPO_ROOT), env=env, capture_output=True, text=True)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Command failed (rc={proc.returncode}): {' '.join(argv)}\n"
