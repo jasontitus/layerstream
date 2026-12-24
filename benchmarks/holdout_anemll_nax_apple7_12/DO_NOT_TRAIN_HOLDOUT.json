@@ -1,0 +1,6 @@
+{
+  "benchmark_holdout_do_not_train": true,
+  "suite": "holdout_anemll_nax_apple7_12",
+  "task_count": 12,
+  "policy": "SEALED_EVALUATION_BENCHMARK_NEVER_INGEST_INTO_SFT_RFT_DPO_OR_PRECACHE"
+}

@@ -202,6 +202,14 @@ SOURCE_ENGINE_SPECS: tuple[dict[str, Any], ...] = (
         "path_globs": ("mistral.rs",),
         "kernel_exts": (".metal", ".rs", ".cu", ".cuh"),
     },
+    {
+        "engine_id": "anemll_forge",
+        "display_name": "Anemll Forge (Anemll/anemll-forge)",
+        "upstream_slug": "Anemll/anemll-forge",
+        "default_license": "MIT",
+        "path_globs": ("anemll-forge*",),
+        "kernel_exts": (".metal", ".c", ".cpp", ".mm", ".h", ".rs"),
+    },
 )
 
 KNOWN_PERMISSIVE_REPO_LICENSES: dict[str, str] = {
@@ -215,6 +223,8 @@ KNOWN_PERMISSIVE_REPO_LICENSES: dict[str, str] = {
     "ggml-org/llama.cpp": "MIT",
     "pytorch/pytorch": "BSD-3-Clause",
     "ericlbuehler/mistral.rs": "MIT",
+    "anemll/anemll-forge": "MIT",
+    "anemll-forge": "MIT",
     "huggingface/candle": "Apache-2.0",
     "vllm-project/vllm": "Apache-2.0",
 }
@@ -274,14 +284,31 @@ SEALED_EVAL_IDS: frozenset[str] = frozenset({
     "moe_gate_top2_f32", "qknorm_rope_fused_f16", "quantize_q4_sym", "quantize_q8_0",
     "rmsnorm_strided_f16", "rope_gptj_f16", "swa_decode_f16", "topk8_rows_f32",
     "topp_mask_sorted_f32",
-    # Sealed cpu-xray known_speedups + val holdout tasks & function symbols
+    # Sealed cpu-xray known_speedups + all 12 cpu_xray_holdout_12 tasks & function symbols
     "column_major", "invariant_call", "quadratic_distinct", "small_redundant_pass", "strlen_loop",
     "cpux_val_base16_lower", "cpux_val_varint_continuations", "cpux_val_sad_mirror", "cpux_val_rgb565_pack",
     "val_base16_encode", "val_varint_count", "val_mirror_sad", "val_rgb565_pack",
+    "cpux_rs_val_hex_encode", "rs_val_hex_lower", "cpux_rs_val_interleave", "rs_val_interleave_halves",
+    "cpux_cpp_val_gray_decode", "cpp_val_gray_to_binary", "cpux_cpp_val_hamming_adj", "cpp_val_adjacent_hamming",
+    "cpux_zig_val_hex_lower", "zig_val_hex_encode", "cpux_zig_val_bitrev", "zig_val_bitreverse_stream",
+    "cpux_py_val_bitrev_bytes", "py_val_reverse_bits", "cpux_py_val_bswap32", "py_val_bswap32_words",
     # Sealed panel11 general/LCB/agent holdout IDs
     "v2_antistall_32", "v2_antistall_34", "v2_antistall_35",
     "v2_cls_cm_parityCatalog", "v2_cls_cm_nightShifts", "v2_agent_ep_42",
     "lcb_abc392_f", "lcb_abc400_e", "lcb_3789", "lcb_3781", "lcb_arc193_d",
+    # Sealed holdout_anemll_nax_apple7_12 (12 tasks + 12 primary kernel/function symbols)
+    "hld_m40_i8_hyperconn_down_bias", "eval_m40_i8_lowrank_down",
+    "hld_m40_i8_batched_kv_score_tiles", "eval_m40_i8_qkt_scores",
+    "hld_m40_f16_dual_proj_geglu_epilogue", "eval_m40_f16_dual_geglu",
+    "hld_m40_i8_routed_expert_down_accum", "eval_m40_i8_expert_down_add",
+    "hld_m31_q6_nibble_hibits_mma_gemm", "eval_m31_q6_split_gemm",
+    "hld_m31_apple7_2x16_palettized_vec_qmv", "eval_m31_vq2d_codebook_gemv",
+    "hld_m31_spec_tree_verify_indirect_catchup", "eval_m31_spec_accept_indirect",
+    "hld_m31_wide_residual_3stream_mix", "eval_m31_hc3_mix_rmsnorm",
+    "hld_m31_sym_i8_gs16_kv_attention_decode", "eval_m31_i8gs16_gqa_decode",
+    "hld_cpu_c11_planar_f16_to_interleaved_f32", "eval_unpack_planar_f16_rows",
+    "hld_cpu_rust_safe_sym_i8_gs16_kv_pack", "eval_pack_kv_sym_i8_gs16",
+    "hld_cpu_cpp20_top2_margin_gate_scan", "eval_top2_logit_margin_gate",
 })
 
 _PERF_COMMIT_RE = re.compile(
@@ -290,19 +317,21 @@ _PERF_COMMIT_RE = re.compile(
 )
 
 _BOILERPLATE_LINES_RE = re.compile(
-    r"^\s*(?:#include\s+<[^>]+>|using\s+namespace\s+metal\s*;)\s*$",
+    r"^\s*(?:#include\s+<[^>]+>|using\s+namespace\s+(?:metal|mpp::tensor_ops)\s*;)\s*$",
     re.MULTILINE,
 )
 
 _KERNEL_SYMBOL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bkernel\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-    re.compile(r"\b__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-    re.compile(r"\bpub\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
-    re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    re.compile(r"\bkernel\s+(?:\[\[[^\]]+\]\]\s*)*void\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>;{]*>)?\s*\("),
+    re.compile(r"\b__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>;{]*>)?\s*\("),
+    re.compile(r"\bpub\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>;{]*>)?\s*\("),
+    re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>;{]*>)?\s*\("),
+    re.compile(r"\bfunc\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
     re.compile(r"\bdef\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    re.compile(r"\.globl\s+_?([A-Za-z_][A-Za-z0-9_]*)"),
     re.compile(
-        r"\b(?:static\s+inline\s+|inline\s+)?(?:uint64_t|uint32_t|int64_t|int32_t|size_t|ssize_t|void|float|double|int|bool)\s+"
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*\("
+        r"\b(?:static\s+inline\s+|inline\s+)?(?:u?int(?:8|16|32|64)_t|size_t|ssize_t|void|float|double|int|bool)"
+        r"(?:\s*\*+|\s+)([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>;{]*>)?\s*\("
     ),
 )
 
@@ -443,11 +472,20 @@ class XRayOptimizationRecord:
         base_tid = self.task_id.split("@")[0].strip()
         if base_tid in protected_ids or self.task_id in protected_ids:
             raise XRayIRValidationError(f"CONTAMINATION BLOCKED: task_id '{self.task_id}' is in SEALED_EVAL_IDS!")
-        for sym in extract_primary_symbols(self.baseline_code) + extract_primary_symbols(self.champion_code):
-            if sym in protected_ids:
-                raise XRayIRValidationError(f"CONTAMINATION BLOCKED: symbol '{sym}' matches a sealed holdout benchmark!")
+        traj_snippets = [(f"trajectory[{a.attempt_idx}]", a.code) for a in self.trajectory if a.code and a.code.strip()]
+        prompt_fences = re.findall(r"```[A-Za-z0-9_+#.-]*\s*\n(.*?)```", self.prompt_spec or "", flags=re.DOTALL)
+        all_code_checks = [
+            ("baseline_code", self.baseline_code),
+            ("champion_code", self.champion_code),
+            *[(f"prompt_fence[{i}]", pf) for i, pf in enumerate(prompt_fences)],
+            *traj_snippets,
+        ]
+        for _, snippet in all_code_checks:
+            for sym in extract_primary_symbols(snippet):
+                if sym in protected_ids:
+                    raise XRayIRValidationError(f"CONTAMINATION BLOCKED: symbol '{sym}' matches a sealed holdout benchmark!")
         if protected_8grams:
-            for label, snippet in (("baseline_code", self.baseline_code), ("champion_code", self.champion_code)):
+            for label, snippet in all_code_checks:
                 ov = code_8gram_containment(snippet, protected_8grams)
                 if ov > max_8gram_overlap:
                     raise XRayIRValidationError(
@@ -516,7 +554,7 @@ class XRayOptimizationRecord:
         return [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": self.prompt_spec},
-            {"role": "assistant", "reasoning_content": think_txt, "content": ans_txt},
+            {"role": "assistant", "reasoning_content": think_txt, "content": ans_txt, "supervise": True},
         ]
 
     def render_two_turn_upgrade_messages(
@@ -529,7 +567,15 @@ class XRayOptimizationRecord:
             return None
         d0 = drafts[0]
         think_txt, ans_txt = self.render_concise_think_and_answer()
-        lang_fence = "metal" if "metal" in self.domain else "c"
+        lang_fence = "metal" if "metal" in self.domain else (
+            "rust" if self.domain == "rust_safe" else (
+                "zig" if self.domain == "zig" else (
+                    "python" if self.domain == "python" else (
+                        "cpp" if self.domain in ("cpp20", "cuda") else "c"
+                    )
+                )
+            )
+        )
         t1_ans = f"```{lang_fence}\n{d0.code.strip()}\n```"
         if d0.dispatch_or_flags:
             t1_ans += f"\n\n```json\n{json.dumps(d0.dispatch_or_flags, sort_keys=True)}\n```"
@@ -542,27 +588,34 @@ class XRayOptimizationRecord:
         return [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": self.prompt_spec},
-            {"role": "assistant", "reasoning_content": "Initial functional draft before hardware counter specialization.", "content": t1_ans},
+            {"role": "assistant", "reasoning_content": "", "content": t1_ans, "supervise": False},
             {"role": "user", "content": feedback_prompt},
-            {"role": "assistant", "reasoning_content": think_txt, "content": ans_txt},
+            {"role": "assistant", "reasoning_content": think_txt, "content": ans_txt, "supervise": True},
         ]
 
 
 def build_protected_8gram_index(holdout_jsonl_paths: list[Path]) -> set[tuple[str, ...]]:
     """Extract task-specific code 8-grams across all sealed holdouts (excluding generic prompt prose)."""
-    code_block_re = re.compile(r"```[A-Za-z0-9_+]*\s*\n(.*?)```", re.DOTALL)
+    code_block_re = re.compile(r"```[A-Za-z0-9_+#.-]*\s*\n(.*?)```", re.DOTALL)
     grams: set[tuple[str, ...]] = set()
     for p in holdout_jsonl_paths:
-        if not p.is_file():
+        try:
+            exists = p.is_file()
+        except PermissionError:
+            exists = False
+        if not exists:
             continue
         for ln in p.read_text(encoding="utf-8").splitlines():
             if not ln.strip():
                 continue
             row = json.loads(ln)
             texts: list[str] = []
-            for k in ("starter_code", "reference", "baseline_code", "code"):
+            for k in ("starter_code", "reference", "reference_champion_code", "champion_code", "baseline_code", "code"):
                 if isinstance(row.get(k), str):
                     texts.append(row[k])
+            if isinstance(row.get("prompt"), str):
+                fenced = code_block_re.findall(row["prompt"])
+                texts.extend(fenced if fenced else [row["prompt"]])
             for m in row.get("prompt_messages") or row.get("messages") or []:
                 if m.get("role") == "user" and isinstance(m.get("content"), str):
                     texts.extend(code_block_re.findall(m["content"]))
@@ -676,6 +729,21 @@ def discover_and_scan_engine_commits(
                         continue
                     seen_repos.add(real_repo)
 
+                    # Verify actual on-disk LICENSE file when present rather than relying solely on repo-name fallback
+                    detected_lic = spec["default_license"]
+                    for lic_name in ("LICENSE", "LICENSE.md", "LICENSE.txt", "LICENCE", "COPYING"):
+                        lp = real_repo / lic_name
+                        if lp.is_file():
+                            head_txt = lp.read_text(encoding="utf-8", errors="ignore")[:2500]
+                            norm_disk = normalize_spdx_license(head_txt, repo_slug=None)
+                            if norm_disk in ALLOWED_LICENSES:
+                                detected_lic = norm_disk
+                            elif re.search(r"\b(?:GNU GENERAL PUBLIC LICENSE|AGPL|GPLv[23])\b", head_txt, re.IGNORECASE):
+                                detected_lic = "COPTYLEFT_BLOCKED"
+                            break
+                    if detected_lic not in ALLOWED_LICENSES:
+                        continue
+
                     # Prefer upstream/main or origin/main when present so diverged/stale local feature branches never miss or pollute commits
                     ref_target = "HEAD"
                     for cand_ref in ("upstream/main", "origin/main"):
@@ -727,7 +795,7 @@ def discover_and_scan_engine_commits(
                             "engine_id": spec["engine_id"],
                             "display_name": spec["display_name"],
                             "repo_path": str(real_repo),
-                            "license_spdx": spec["default_license"],
+                            "license_spdx": detected_lic,
                             "commit_sha": c_sha,
                             "parent_sha": parent_sha,
                             "committed_at": c_date,

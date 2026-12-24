@@ -62,6 +62,7 @@ def test_source_engines_include_tensorfold_and_strata():
     assert "strata" in engine_ids
     assert "sushi" in engine_ids
     assert "mlx_serve" in engine_ids
+    assert "anemll_forge" in engine_ids
 
 
 def test_valid_record_renders_sft_and_two_turn_upgrade():
@@ -238,3 +239,173 @@ def test_metal40_vs_metal41_classification_and_cross_standard_guard():
     rec41.validate()
     think41, _ = rec41.render_concise_think_and_answer()
     assert "-std=metal4.1" in think41
+
+
+def test_anemll_holdout_ids_and_two_turn_rust_fence_protected():
+    from layerstream.xray_ir import normalize_spdx_license
+
+    assert normalize_spdx_license(None, repo_slug="Anemll/anemll-forge") == "MIT"
+    with pytest.raises(XRayIRValidationError, match="CONTAMINATION BLOCKED"):
+        _valid_record(task_id="hld_m40_i8_hyperconn_down_bias").validate()
+    with pytest.raises(XRayIRValidationError, match="symbol"):
+        _valid_record(
+            domain="rust_safe",
+            arch_applicability="arm64_neon_amx",
+            champion_code="pub fn eval_pack_kv_sym_i8_gs16(src: &[f32]) -> usize { src.len() }",
+        ).validate()
+
+    rec_rs = _valid_record(
+        task_id="trn_rust_demo_shortlist",
+        domain="rust_safe",
+        arch_applicability="arm64_neon_amx",
+        baseline_code="pub fn demo_shortlist(a: &[u8]) -> u32 { a.len() as u32 }",
+        champion_code="pub fn demo_shortlist(a: &[u8]) -> u32 { a.chunks_exact(8).count() as u32 }",
+        champion_dispatch={},
+        trajectory=[
+            TrajectoryAttemptIR(
+                attempt_idx=1,
+                role="correct_slow_draft",
+                code="pub fn demo_shortlist(a: &[u8]) -> u32 { a.iter().count() as u32 }",
+                verifier_feedback="cpu-xray: byte iterator missed u64 SWAR word batching (1.05x).",
+                speedup_x=1.05,
+            )
+        ],
+    )
+    rec_rs.validate()
+    t2_rs = rec_rs.render_two_turn_upgrade_messages()
+    assert t2_rs is not None
+    assert t2_rs[2]["content"].startswith("```rust\n")
+
+
+def test_cleanroom_pack_and_stage5_prep_guards(tmp_path: Path):
+    import hashlib
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[1]
+    if str(repo_root / "scripts") not in sys.path:
+        sys.path.insert(0, str(repo_root / "scripts"))
+    from layerstream.xray_ir import extract_primary_symbols
+    from prepare_stage5_anemll_nax_both_adapters import (
+        assert_local_endpoint_only,
+        prepare_stage5_datasets,
+        verify_ds1214_stage4_warmstart,
+    )
+
+    # MEDIUM-3: generic/lifetime Rust & C++, Metal attributes, and uint16_t/pointer C return types
+    assert "eval_pack_kv_sym_i8_gs16" in extract_primary_symbols("pub fn eval_pack_kv_sym_i8_gs16<'a>(x: &'a [f32]) -> usize {}")
+    assert "my_attr_kern" in extract_primary_symbols("kernel [[max_total_threads_per_threadgroup(256)]] void my_attr_kern(device float* y) {}")
+    assert "cvt_u16_helper" in extract_primary_symbols("static inline uint16_t cvt_u16_helper(float v) { return 0; }")
+
+    # MEDIUM-1: render_two_turn_upgrade_messages marks Turn-1 supervise=False, reasoning_content=""
+    rec_t2 = _valid_record(
+        trajectory=[
+            TrajectoryAttemptIR(
+                attempt_idx=0,
+                role="correct_slow_draft",
+                code="kernel void custom_rmsnorm_draft(device const half* x) {}",
+                verifier_feedback="slow",
+                speedup_x=1.1,
+            )
+        ]
+    )
+    msgs_t2 = rec_t2.render_two_turn_upgrade_messages()
+    assert msgs_t2 is not None
+    assert msgs_t2[2]["supervise"] is False and msgs_t2[2]["reasoning_content"] == ""
+    assert msgs_t2[4]["supervise"] is True
+
+    # BLOCKER-3: trajectory code & reference_champion_code are checked by decontamination firewall
+    hfile = tmp_path / "h_ref.jsonl"
+    secret_ref = "int a = 1; int b = 2; int c = a + b; int d = c * 3; int e = d - 4; int f = e + 5; int g = f ^ 6;"
+    hfile.write_text(json.dumps({"reference_champion_code": f"void h_fn() {{ {secret_ref} }}"}) + "\n", encoding="utf-8")
+    grams_ref = build_protected_8gram_index([hfile])
+    assert len(grams_ref) > 0
+    with pytest.raises(XRayIRValidationError, match="trajectory\\[0\\]"):
+        _valid_record(
+            trajectory=[TrajectoryAttemptIR(attempt_idx=0, role="correct_slow_draft", code=f"void leak() {{ {secret_ref} }}")]
+        ).validate(protected_8grams=grams_ref)
+
+    # Zero-spend cloud guard fails closed on external paid URLs
+    assert_local_endpoint_only("http://127.0.0.1:18422/v1")
+    with pytest.raises(RuntimeError, match="ZERO-SPEND GUARD BLOCKED"):
+        assert_local_endpoint_only("https://api.deepinfra.com/v1/openai")
+
+    # BLOCKER-4: Tainted Stage-3 warmstart is hard-blocked, while LoopSFT Stage-4 (step=64, state global_step=112) passes
+    tainted = tmp_path / "ds1214_stage3_step-000072"
+    tainted.mkdir()
+    with pytest.raises(RuntimeError, match="tainted Stage-3"):
+        verify_ds1214_stage4_warmstart(tainted)
+
+    s4_ckpt = tmp_path / "xray_ds1214_stage4_m5" / "ckpt" / "step-000064"
+    (s4_ckpt / "loop").mkdir(parents=True)
+    (s4_ckpt / "state.json").write_text(json.dumps({"stage": 4, "stage4_step": 64, "global_step": 112}), encoding="utf-8")
+    (s4_ckpt / "loop" / "loop_config.json").write_text(json.dumps({"training": {"step": 64}}), encoding="utf-8")
+    ws_ok = verify_ds1214_stage4_warmstart(s4_ckpt, expected_global_step=112)
+    assert ws_ok["global_step"] == 112 and ws_ok["step"] == 64
+
+    s4_export = tmp_path / "ds1214_stage4_sushi_wiseft"
+    for part, layers in (("core", list(range(24, 36))), ("coda", [36, 37])):
+        (s4_export / part).mkdir(parents=True)
+        raw_st = f"dummy-{part}".encode("utf-8")
+        sha = hashlib.sha256(raw_st).hexdigest()
+        (s4_export / part / "adapter.safetensors").write_bytes(raw_st)
+        (s4_export / part / "adapter_config.json").write_text(
+            json.dumps({
+                "adapter_sha256": sha,
+                "adapter_layers": layers,
+                "rank": 16,
+                "targets": ["wq_a", "wq_b", "wkv", "wo_a", "wo_b", "shexp_w1", "shexp_w2", "shexp_w3"],
+            }),
+            encoding="utf-8",
+        )
+    (s4_export / "loop.json").write_text(
+        json.dumps({
+            "lora_rank": 16,
+            "source": {"step": 64, "source": "stage4_m5_b20"},
+            "adapters": {
+                p: {"adapter_sha256": hashlib.sha256(f"dummy-{p}".encode("utf-8")).hexdigest()}
+                for p in ("core", "coda")
+            },
+        }),
+        encoding="utf-8",
+    )
+    assert verify_ds1214_stage4_warmstart(s4_export)["step"] == 64
+
+    # HIGH-4: Fail-closed when 5-suite holdouts are required but historical suites omitted
+    fresh_p = repo_root / "data" / "xray_anemll_nax_apple7_train_messages.jsonl"
+    holdout_p = repo_root / "benchmarks" / "holdout_anemll_nax_apple7_12" / "holdout_anemll_nax_apple7_12.jsonl"
+    assert fresh_p.is_file() and holdout_p.is_file()
+    with pytest.raises(RuntimeError, match="FAIL-CLOSED 5-SUITE GATE"):
+        prepare_stage5_datasets(
+            fresh_messages_jsonl=fresh_p,
+            holdout12_jsonl=holdout_p,
+            historical_holdouts=[],
+            replay_mistral_jsonl=None,
+            replay_ds1214_jsonl=None,
+            out_dir=tmp_path / "s5_fail",
+            tekken_path=None,
+            require_full_5suite_holdouts=True,
+            write_outputs=False,
+        )
+
+    manifest = prepare_stage5_datasets(
+        fresh_messages_jsonl=fresh_p,
+        holdout12_jsonl=holdout_p,
+        historical_holdouts=[],
+        replay_mistral_jsonl=None,
+        replay_ds1214_jsonl=None,
+        out_dir=tmp_path / "s5_out",
+        tekken_path=None,
+        require_full_5suite_holdouts=False,
+        write_outputs=True,
+    )
+    assert manifest["fresh_rows_count"] == 24
+    assert manifest["max_8gram_overlap_vs_holdout12"] <= 0.25
+    assert set(manifest["mistral5_stage5_val"]["val_group_ids"]).isdisjoint(
+        {
+            json.loads(ln)["group_id"]
+            for ln in (tmp_path / "s5_out" / "mistral5_stage5_train.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        }
+    )
+
+
