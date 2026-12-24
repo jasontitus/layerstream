@@ -18,6 +18,7 @@ With DeepSeek's newer **`DeepSeek-V4.1-Flash-1214`** release out, we rebuilt our
 
 > **Open-Source Release (MIT):**
 > - **Adapter Weights & `vLLM` Plugin:** [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214) *(previous `1017` release: [**blog post**](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/) · [`Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash))*
+> - **Training Traces, Decontam Receipts, Eval Receipts, & Reproduction Suite:** [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces`](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces)
 > - **Training, Eval, & Serving Code:** [`jasontitus/layerstream`](https://github.com/jasontitus/layerstream) · [`jasontitus/mlx-stq-trainer`](https://github.com/jasontitus/mlx-stq-trainer) · [`jasontitus/sushi` (`feat/dsv41-1214-loop-phasegate-halthead`)](https://github.com/jasontitus/sushi/tree/feat/dsv41-1214-loop-phasegate-halthead)
 
 ---
