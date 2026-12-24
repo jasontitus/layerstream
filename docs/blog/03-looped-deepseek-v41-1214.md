@@ -18,7 +18,7 @@ With DeepSeek's newer **`DeepSeek-V4.1-Flash-1214`** release out, we rebuilt our
 
 > **Open-Source Release (MIT):**
 > - **Adapter Weights & `vLLM` Plugin:** [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214) *(previous `1017` release: [**blog post**](https://blog.tiltastech.com/projects/looped-deepseek-v41-recurrent-depth/) · [`Looped-DeepSeek-V4.1-Flash`](https://huggingface.co/sliderforthewin/Looped-DeepSeek-V4.1-Flash))*
-> - **Training Traces, Decontam Receipts, Eval Receipts, & Reproduction Suite:** [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces`](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces)
+> - **Training Sets, Eval Receipts, & Reproduction Suite:** [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces`](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces) *([`train` (`411`)](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces/viewer/default/train) · [`validation` (`36`)](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces/viewer/default/validation) · [`retention` (`77`)](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces/viewer/default/retention) · [`halt_calibration` (`154`)](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces/viewer/default/halt_calibration))*
 > - **Training, Eval, & Serving Code:** [`jasontitus/layerstream`](https://github.com/jasontitus/layerstream) · [`jasontitus/mlx-stq-trainer`](https://github.com/jasontitus/mlx-stq-trainer) · [`jasontitus/sushi` (`feat/dsv41-1214-loop-phasegate-halthead`)](https://github.com/jasontitus/sushi/tree/feat/dsv41-1214-loop-phasegate-halthead)
 
 ---
@@ -151,10 +151,26 @@ vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1214 \
   --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
 ```
 
+### Option 3: Reproduce Training From Scratch (`128 GB+` Apple Silicon Mac)
+
+All `524` training/validation/retention traces, `154` halting-head calibration traces, 13-gram decontamination receipts, and the single-machine reproduction driver live in [`sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces`](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces):
+
+```bash
+git clone https://github.com/jasontitus/mlx-stq-trainer.git
+hf download sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces --repo-type dataset --local-dir ./traces_1214
+(cd ./traces_1214 && shasum -a 256 -c SHA256SUMS)
+
+python3 ./traces_1214/reproduce/reproduce_1214_looped_adapter.py \
+  --pack ~/.sushi/models/beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw \
+  --trainer-root ./mlx-stq-trainer \
+  --traces-root ./traces_1214 \
+  --work-dir ./repro_work_1214
+```
+
 ---
 
 [^1]: Thanks to [`@bojieli`](https://github.com/bojieli/looped-qwen-controlled), [`@chenjiel`](https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B/discussions/8), [`@LiRunGuo`](https://github.com/jasontitus/loopedqwen/issues/7), [`@TDI782476773395`](https://x.com/TDI782476773395), and [`@Daniel00Higgins`](https://x.com/Daniel00Higgins) for the controlled-evaluation critiques on our earlier Qwen 4 release that motivated our uniform `64K` + paired same-adapter `T=1` protocol (`DSV41_LOOP_CONTROL_T1=1`).
-[^2]: **Adapter & Training Specs:** The sidecar totals `135 MiB` (`35,373,056` loop/LoRA parameters across middle core layers `L24–35` and 4-layer coda `L36–39` at `rank=24, α=48` over 7 projections `wq_a, wq_b, wkv, wo_b, shexp_w1, shexp_w2, shexp_w3` with `attn.wo_a` omitted, plus a `5,125`-parameter / `10.5 KB` `L35` halting head). It trained in `180` steps (`5.5 hours`, `82.3 GB` peak RAM) on one 128 GB M5 Max MacBook Pro over `524` `1×`-unique natural-stop reasoning traces (`411` supervised + `77` top-128 KL retention + `36` validation) using [`LayerStream`](https://github.com/jasontitus/layerstream) boundary-20 cached activations (`beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw`), verified at `0/524` 13-gram overlap across all `383` evaluation items (`43,782` benchmark 13-grams checked; rolling 25-step CE `0.3371 → 0.2619`, `-22.3%`).
+[^2]: **Adapter & Training Specs:** The sidecar totals `135 MiB` (`35,373,056` loop/LoRA parameters across middle core layers `L24–35` and 4-layer coda `L36–39` at `rank=24, α=48` over 7 projections `wq_a, wq_b, wkv, wo_b, shexp_w1, shexp_w2, shexp_w3` with `attn.wo_a` omitted, plus a `5,125`-parameter / `10.5 KB` `L35` halting head calibrated on [`154` on-policy `<think>` traces](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces/viewer/default/halt_calibration)). It trained in `180` steps (`5.5 hours`, `82.3 GB` peak RAM) on one 128 GB M5 Max MacBook Pro over [`524` `1×`-unique natural-stop `DeepSeek-V4.1-Flash-1214` reasoning traces](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces) (`411` supervised + `77` top-128 KL retention + `36` validation; byte-exact raw file [`rows.step5_fullhorizon_unique.clean.jsonl`](https://huggingface.co/datasets/sliderforthewin/Looped-DeepSeek-V4.1-Flash-1214-Traces/blob/main/raw/rows.step5_fullhorizon_unique.clean.jsonl)) using [`LayerStream`](https://github.com/jasontitus/layerstream) boundary-20 cached activations (`beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw`), verified at `0/524` 13-gram overlap across all `383` evaluation items (`43,782` benchmark 13-grams checked; rolling 25-step CE `0.3371 → 0.2619`, `-22.3%`).
 [^3]: **`<think>` Phase-Gating & Credits:** Credit to [`@0xmagnus`](https://x.com/0xmagnus) ([`0xMagnus/Looped-DeepSeek-V4.1-Flash-1214`](https://huggingface.co/0xMagnus/Looped-DeepSeek-V4.1-Flash-1214)) for introducing `<think>`-only Phase-Gating, the `wo_a`-free 7-site `r=24` + `L36–39` coda layout, and the `L35` halting head on `1214` (and releasing `vllm_loop_next` for `SM121` under MIT, which we extended to Hopper/Blackwell `SM90`/`SM100` CUDA Graphs and ported to `Sushi`); [`@beamivalice`](https://github.com/beamivalice) for [`Sushi`](https://github.com/beamivalice/sushi) and Apple's **LoopCD** ([`arXiv:2610.02185`](https://arxiv.org/abs/2610.02185)); and `beamster` for the `STQ-2.7bpw` quantization pack.
 [^4]: **Olympiad Math Grading (`fair` vs. `strict`):** Several `1214` outputs write an exact answer followed by an approximate decimal inside `\boxed{...}` (e.g., `\boxed{\frac{7}{2} \approx 3.5}`). Stripping trailing `\approx ...` identically across all arms ("fair") gives `Stock: 62/63`, `T=1 Same-Adapter: 61/63`, `Looped: 60/63` (`AIME 2025: 29/30`, `HMMT Feb 2026: 31/33`), while grading raw `\boxed{}` expressions ("strict") gives `Looped: 60/63`, `Stock: 59/63`, `T=1 Same-Adapter: 58/63` (accounting for the `+3` fair to `+6` strict overall delta vs. Stock across all `383` tasks).
 [^5]: **`panel26` @ `64K` Depth Variants:** Both `Looped T=2 + Phase-Gate` (`24/26`, `195.2K` tok) and `Looped T=3 + Phase-Gate + HALT_TAU=0.50` (`24/26`, `170.7K` tok, `-0.8%` vs. `T=1` Same-Adapter and `-1.1%` vs. Stock) solve `24/26` at `64K`; on `blind_lcb24`, `T=3 + Halt` also solves `20/24` in `145.6K` tokens (`-13.0%` vs. `T=1` Same-Adapter, `-15.7%` vs. Stock).
