@@ -267,6 +267,67 @@ def test_observatory_web_ui_http_and_sse_endpoints(tmp_path: Path) -> None:
             assert sse_raw.startswith("data: ")
             sse_json = json.loads(sse_raw.removeprefix("data: ").strip())
             assert "hardware" in sse_json and "runs" in sse_json
+
+        # 6. Cross-site GET/SSE guard: Sec-Fetch-Site: cross-site or foreign Origin -> 403 Forbidden!
+        for url, hdrs in (
+            (f"{base}/api/runs", {"Sec-Fetch-Site": "cross-site"}),
+            (f"{base}/api/events?once=1", {"Sec-Fetch-Site": "cross-site"}),
+            (f"{base}/api/hardware", {"Origin": "https://evil.example"}),
+        ):
+            req_cs = urllib.request.Request(url, headers=hdrs, method="GET")
+            with pytest.raises(urllib.error.HTTPError) as cs_err:
+                urllib.request.urlopen(req_cs, timeout=5)
+            assert cs_err.value.code == 403
+
+        # 7. Path traversal / unknown run on GET returns 400 (never 500 Internal Server Error!)
+        for bad_get in (
+            f"{base}/api/run?run_dir=../../etc/passwd",
+            f"{base}/api/events?run_dir=../outside&once=1",
+        ):
+            with pytest.raises(urllib.error.HTTPError) as trav_err:
+                urllib.request.urlopen(bad_get, timeout=5)
+            assert trav_err.value.code == 400
+
+        # 8. Static security headers & /static/index.html tokenless-shell block
+        with urllib.request.urlopen(f"{base}/static/studio.js", timeout=5) as r_static:
+            assert r_static.headers.get("X-Content-Type-Options") == "nosniff"
+            assert r_static.headers.get("X-Frame-Options") == "DENY"
+            assert r_static.headers.get("Cache-Control") == "no-store"
+            assert "default-src 'self'" in (r_static.headers.get("Content-Security-Policy") or "")
+        with pytest.raises(urllib.error.HTTPError) as idx_err:
+            urllib.request.urlopen(f"{base}/static/index.html", timeout=5)
+        assert idx_err.value.code == 404
+
+        # 9. Non-object JSON, NaN constants, extra dispatch path segments, and truthy-zero / bool params
+        req_extra = urllib.request.Request(
+            f"{base}/api/autotune/plan/extra",
+            data=b"{}",
+            headers=auth_headers,
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as extra_err:
+            urllib.request.urlopen(req_extra, timeout=5)
+        assert extra_err.value.code == 404
+
+        for raw_bad in (
+            b"[]",
+            b"null",
+            b'"string"',
+            b"123",
+            b'{"model":"deepseek-v4.1-1017","target_memory_gb":NaN}',
+            json.dumps({"model": "deepseek-v4.1-1017", "batch_size": 0}).encode(),
+            json.dumps({"model": "deepseek-v4.1-1017", "target_memory_gb": 0}).encode(),
+            json.dumps({"model": "deepseek-v4.1-1017", "max_seq_len": 0}).encode(),
+            json.dumps({"model": "deepseek-v4.1-1017", "rco_target_bpw": 0}).encode(),
+            json.dumps({"model": "deepseek-v4.1-1017", "batch_size": True}).encode(),
+            json.dumps({"model": "deepseek-v4.1-1017", "target_memory_gb": -8}).encode(),
+        ):
+            req_bad = urllib.request.Request(
+                f"{base}/api/plan", data=raw_bad, headers=auth_headers, method="POST"
+            )
+            with pytest.raises(urllib.error.HTTPError) as bad_err:
+                urllib.request.urlopen(req_bad, timeout=5)
+            assert bad_err.value.code == 400
     finally:
         srv.shutdown()
         srv.server_close()

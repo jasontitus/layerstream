@@ -287,3 +287,121 @@ def test_24gb_m5_macbook_fit_and_incremental_symlink_shard_purge(tmp_path) -> No
     assert not (snap_dir / "shard-1.safetensors").exists()
     assert not b1.exists()
     assert b0.is_file() and b2.is_file()
+
+
+def test_detached_head_3d_4d_hc_rank_preservation_mean_sqrt_batch_parity() -> None:
+    """Gate-4 & rank-safety guard: 3D/4D HC norm rank preserved, exact ce_loss & grad under mean/sqrt & B>=1."""
+    import torch
+
+    torch.manual_seed(2026)
+
+    class _Strict4DHCNorm(torch.nn.Module):
+        def __init__(self, dim: int):
+            super().__init__()
+            self.ln = torch.nn.LayerNorm(dim)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if x.ndim != 4:
+                raise AssertionError(f"Expected 4D [B, S, HC, D], got {x.shape}")
+            return self.ln(x.mean(dim=2))
+
+    head = torch.nn.Linear(32, 128, bias=False)
+    norm4d = _Strict4DHCNorm(32)
+
+    for bsz in (1, 2):
+        # Prime S=73 (+1 causal shift = 74), spanning pure-prompt chunk, mixed chunk, and pure-completion chunk
+        h0 = torch.randn((bsz, 74, 4, 32), dtype=torch.float32)
+        lbl_rows = []
+        for bi in range(bsz):
+            prompt_n = 21 + bi * 9
+            lbl_rows.append([-100] * prompt_n + [int((i * 7 + bi) % 128) for i in range(74 - prompt_n)])
+        labels = torch.tensor(lbl_rows, dtype=torch.long)
+
+        for ce_mode in ("mean", "sqrt"):
+            h_opt = h0.clone().requires_grad_(True)
+            stats = torch_detached_chunked_head_backward(
+                h_opt,
+                labels,
+                head,
+                norm4d,
+                chunk_size=16,
+                per_doc_ce_mode=ce_mode,
+                kl_weight=0.0,
+                prog_margin_w=0.0,
+            )
+
+            # Full reference forward/backward
+            h_ref = h0.clone().requires_grad_(True)
+            logits_ref = head(norm4d(h_ref[:, :-1])).float()
+            tgt = labels[:, 1:]
+            vm = (tgt != -100).float()
+            sup_c = vm.sum(dim=-1)
+            lse = torch.logsumexp(logits_ref, dim=-1)
+            t_log = logits_ref.gather(-1, tgt.clamp_min(0).unsqueeze(-1)).squeeze(-1)
+            nll = (lse - t_log) * vm
+            per_seq_mean = (nll.sum(dim=-1) / sup_c.clamp_min(1.0)).mean()
+            denom = torch.sqrt(sup_c.clamp_min(1.0)) if ce_mode == "sqrt" else sup_c.clamp_min(1.0)
+            n_ce = (sup_c > 0).sum().clamp_min(1).float()
+            loss_ref = (nll.sum(dim=-1) / (n_ce * denom)).sum()
+            loss_ref.backward()
+
+            assert abs(stats["ce_loss"] - float(per_seq_mean.item())) < 1e-6
+            assert torch.allclose(h_opt.grad, h_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_cgroup_local_usage_cuda_guard_mistral5_auto_mlx_and_full_suffix_plan(monkeypatch) -> None:
+    import torch
+
+    import layerstream.hardware as hw_mod
+    from layerstream.preflight import preflight as preflight_inspect
+
+    # 1. Host with nvidia-smi on PATH + CPU-only torch (`cuda.is_available() == False`) must NOT report accelerator=cuda
+    monkeypatch.setattr(
+        hw_mod,
+        "_probe_nvidia_smi",
+        lambda: {"name": "Fake H100", "count": 1, "total_gb": 80.0, "free_gb": 80.0, "util": 0.0, "watts": 70.0},
+    )
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    detected = hw_mod.detect_hardware(".")
+    assert detected.accelerator != "cuda"
+
+    # 2. Container-local cgroup usage: 64 GiB container using only 2 GiB on a busy 512 GiB host (400 GiB host used)
+    class _FakeVM:
+        total = int(512 * (1024**3))
+        available = int(112 * (1024**3))
+
+    monkeypatch.setattr(hw_mod.psutil, "virtual_memory", lambda: _FakeVM())
+    monkeypatch.setattr(hw_mod, "read_cgroup_memory_limit_bytes", lambda: int(64 * (1024**3)))
+    monkeypatch.setattr(hw_mod, "read_cgroup_memory_used_bytes", lambda: int(2 * (1024**3)))
+    cg_hw = hw_mod.detect_hardware(".")
+    assert cg_hw.host_ram_total_gb == 64.0
+    assert cg_hw.host_ram_usable_gb == 62.0  # Not falsely clamped to 32.0 GiB by host-wide usage!
+
+    # 3. Mistral 5 under backend="auto" on Linux routes to recommended_backend="mlx" (not falsely blocked as torch)
+    linux_cpu_hw = HardwareProfile(
+        os_name="linux",
+        arch="x86_64",
+        accelerator="cpu",
+        device_name="Xeon",
+        unified_memory=True,
+        accelerator_total_gb=128.0,
+        accelerator_free_gb=110.0,
+        host_ram_total_gb=128.0,
+        host_ram_usable_gb=110.0,
+        cgroup_limit_gb=None,
+        disk_free_gb=500.0,
+    )
+    m5_plan = plan_training_fit("nemochonk-nano", hardware=linux_cpu_hw, backend="auto")
+    assert m5_plan.recommended_backend == "mlx"
+    m5_rep = preflight_inspect("nemochonk-nano", hardware=linux_cpu_hw, backend="auto")
+    assert not any("Select the MLX backend" in issue for issue in m5_rep["compatibility"]["issues"])
+
+    # 4. train_full_suffix=True accounts for full suffix AdamW optimizer memory; looped_sft rank=0 accounts for WorkspaceEntry
+    lora_plan = plan_training_fit("llama-3.3-70b", hardware=linux_cpu_hw, boundary_layer=76, quant_mode="bf16", train_full_suffix=False)
+    full_plan = plan_training_fit("llama-3.3-70b", hardware=linux_cpu_hw, boundary_layer=76, quant_mode="bf16", train_full_suffix=True)
+    assert full_plan.head_and_lora_gb > lora_plan.head_and_lora_gb + 10.0
+
+    z_sft = plan_training_fit("llama-3.3-70b", hardware=linux_cpu_hw, boundary_layer=76, objective="sft", lora_rank=0)
+    z_loop = plan_training_fit("llama-3.3-70b", hardware=linux_cpu_hw, boundary_layer=76, objective="looped_sft", lora_rank=0)
+    assert z_loop.head_and_lora_gb > z_sft.head_and_lora_gb
+

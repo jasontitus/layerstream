@@ -25,6 +25,8 @@ def render(messages):
             content = "".join(x["text"] for x in content)
         if not isinstance(content, str):
             raise ValueError("This endpoint accepts text only")
+        if any(mark in content for mark in ("<|im_start|>", "<|im_end|>")):
+            raise ValueError("Unexpected chat delimiter in message text")
         parts.append(f"<|im_start|>{message['role']}\n{content}<|im_end|>\n")
     if messages[0]["role"] != "system":
         parts.insert(0, "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n")
@@ -136,10 +138,13 @@ def serve(engine, alias, port, ctx):
             self.wfile.write(data)
 
         def allowed(self):
-            return self.headers.get("Host") in (
+            p = self.server.server_port
+            return self.headers.get("Host") in {
                 f"127.0.0.1:{port}",
                 f"localhost:{port}",
-            ) and not self.headers.get("Origin")
+                f"127.0.0.1:{p}",
+                f"localhost:{p}",
+            } and not self.headers.get("Origin")
 
         def do_GET(self):
             if not self.allowed():
@@ -176,9 +181,10 @@ def serve(engine, alias, port, ctx):
                 bos = getattr(engine.tok, "bos_token_id", None)
                 if bos is not None and prompt[:1] != [bos]:
                     prompt.insert(0, bos)
-                limit = body.get(
-                    "max_tokens", body.get("max_completion_tokens", min(512, ctx - len(prompt)))
-                )
+                raw_limit = body.get("max_tokens")
+                if raw_limit is None:
+                    raw_limit = body.get("max_completion_tokens")
+                limit = min(512, ctx - len(prompt)) if raw_limit is None else raw_limit
                 if type(limit) is not int or not 1 <= limit <= ctx - len(prompt):
                     raise ValueError(f"Prompt plus output must fit {ctx} tokens")
                 common = dict(
@@ -213,7 +219,17 @@ def serve(engine, alias, port, ctx):
                 text = engine.tok.decode(tokens)
                 if streaming:
                     if text != sent:
-                        event(dict(content=text[len(sent) :]))
+                        if text.startswith(sent):
+                            tail_chunk = text[len(sent) :]
+                        else:
+                            common_len = 0
+                            for ca, cb in zip(sent, text):
+                                if ca != cb:
+                                    break
+                                common_len += 1
+                            tail_chunk = text[common_len:]
+                        if tail_chunk:
+                            event(dict(content=tail_chunk))
                     event({}, finish)
                     self.wfile.write(b"data: [DONE]\n\n")
                 else:

@@ -9,6 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from . import datasets
+from .data import _extract_sft_pair
 from .telemetry import json_file
 
 
@@ -34,7 +35,7 @@ def _trace(run):
     questions = bank.get("rows", [])
     if status.get("state") not in ("completed", "stopped") or cfg.get("objective") != "sft":
         raise ValueError("Select a finished supervised run")
-    if not bank.get("id") or not 1 <= len(questions) <= 32:
+    if not bank.get("id") or not 1 <= len(questions) <= 256:
         raise ValueError("Missing question bank")
     if any(q.get("overlap") is not False for q in questions):
         raise ValueError("Question bank overlaps training. Use separate validation questions.")
@@ -102,6 +103,8 @@ def _rank(groups, scores, index):
             start, end = scores[a][index]["exact"], scores[b][index]["exact"]
             gains += end and not start
             losses += start and not end
+        # Surface most-exposed examples first so repeated rows are never hidden behind hex order.
+        top_examples = sorted(examples, key=lambda pair: (-pair[1], pair[0]))[:12]
         candidates.append(
             dict(
                 delta=math.fsum(changes) / len(changes),
@@ -111,7 +114,7 @@ def _rank(groups, scores, index):
                 steps=intervals[:8],
                 gains=gains,
                 losses=losses,
-                examples=list(examples[:12]),
+                examples=top_examples,
                 unique=len(examples),
             )
         )
@@ -121,6 +124,72 @@ def _rank(groups, scores, index):
         regressed=[g for g in reversed(ordered) if g["delta"] > 0][:5],
         unchanged=sum(x["delta"] == 0 for x in ordered),
     )
+
+
+def _marginal_examples(trace):
+    """Compute exposure-share-weighted marginal NLL delta & exact-match flips per individual training row."""
+    scores = trace["scores"]
+    steps = list(scores)
+    n_q = len(trace["bank"]["rows"])
+    per_row = defaultdict(
+        lambda: dict(
+            exposures=0,
+            intervals=0,
+            weighted_delta=0.0,
+            better_intervals=0,
+            worse_intervals=0,
+            exact_gains=0,
+            exact_losses=0,
+        )
+    )
+    for a, b in zip(steps, steps[1:]):
+        counts = Counter(key for lr, ids in trace["updates"][a:b] if lr > 0 for key in ids)
+        if not counts:
+            continue
+        total_exp = sum(counts.values())
+        mean_nll_delta = (
+            math.fsum(scores[b][i]["nll"] - scores[a][i]["nll"] for i in range(n_q)) / n_q
+        )
+        interval_gains = sum(
+            scores[b][i]["exact"] and not scores[a][i]["exact"] for i in range(n_q)
+        )
+        interval_losses = sum(
+            scores[a][i]["exact"] and not scores[b][i]["exact"] for i in range(n_q)
+        )
+        for key, cnt in counts.items():
+            share = cnt / total_exp
+            rec = per_row[key]
+            rec["exposures"] += cnt
+            rec["intervals"] += 1
+            rec["weighted_delta"] += share * mean_nll_delta
+            rec["better_intervals"] += int(mean_nll_delta < 0)
+            rec["worse_intervals"] += int(mean_nll_delta > 0)
+            rec["exact_gains"] += interval_gains
+            rec["exact_losses"] += interval_losses
+
+    entries = [
+        dict(
+            key=key,
+            exposures=rec["exposures"],
+            intervals=rec["intervals"],
+            marginal_nll_delta=round(rec["weighted_delta"], 6),
+            mean_interval_delta=round(rec["weighted_delta"] / max(1, rec["intervals"]), 6),
+            better_intervals=rec["better_intervals"],
+            worse_intervals=rec["worse_intervals"],
+            exact_gains=rec["exact_gains"],
+            exact_losses=rec["exact_losses"],
+        )
+        for key, rec in per_row.items()
+    ]
+    helpful = sorted(
+        (e for e in entries if e["marginal_nll_delta"] < 0),
+        key=lambda e: (e["marginal_nll_delta"], -e["exposures"], e["key"]),
+    )[:10]
+    harmful = sorted(
+        (e for e in entries if e["marginal_nll_delta"] > 0),
+        key=lambda e: (-e["marginal_nll_delta"], -e["exposures"], e["key"]),
+    )[:10]
+    return dict(helpful=helpful, harmful=harmful, unique_rows=len(entries))
 
 
 def _match(a, b):
@@ -160,7 +229,7 @@ def _previews(supervisor, trace, wanted):
     run = trace["run"]
     sidecar = run / "attribution.json"
     bank = trace["bank"]
-    data = supervisor.workspace_dir / Path(trace["config"]["data"]).expanduser()
+    data = (supervisor.workspace_dir / Path(trace["config"]["data"]).expanduser()).resolve()
     rows = {}
     if sidecar.resolve() == sidecar and sidecar.is_file():
         index = json_file(sidecar, {})
@@ -170,7 +239,7 @@ def _previews(supervisor, trace, wanted):
             (
                 v["version"]
                 for v in datasets.library(supervisor.workspace_dir)
-                if v["paths"]["train"] == str(data)
+                if Path(v["paths"]["train"]).resolve() == data
             ),
             None,
         )
@@ -187,7 +256,7 @@ def _previews(supervisor, trace, wanted):
             if version and m and "index" not in record:
                 record.update(version=version, index=int(m[1]))
     elif (
-        data.parent.parent == supervisor.runs_root / ".experiments"
+        data.parent.parent == (supervisor.runs_root / ".experiments").resolve()
         and data.resolve() == data
         and re.fullmatch(r"draw-\d+\.jsonl", data.name)
     ):
@@ -204,7 +273,16 @@ def _previews(supervisor, trace, wanted):
             raise ValueError("Experiment draw changed since planning")
         for i, (key, line) in enumerate(zip(json.loads(ids), raw.strip().split("\n"), strict=True)):
             if key in wanted:
-                rows[key] = dict(prompt=line[:320], answer="", ids=[f"row_{i}"])
+                prompt_preview = line[:320]
+                answer_preview = ""
+                try:
+                    parsed = json.loads(line)
+                    p_txt, a_txt, _ = _extract_sft_pair(parsed)
+                    prompt_preview = p_txt[:320]
+                    answer_preview = a_txt[:320]
+                except (ValueError, TypeError):
+                    pass
+                rows[key] = dict(prompt=prompt_preview, answer=answer_preview, ids=[f"row_{i}"])
     return rows
 
 
@@ -222,18 +300,91 @@ def handle(supervisor, action, body):
         items.append(dict(question=question, start=scores[0][i], end=scores[end][i], **ranked))
         for g in ranked["improved"] + ranked["regressed"]:
             wanted.update(k for k, _ in g["examples"])
+    example_ranking = _marginal_examples(trace)
+    for bucket in (example_ranking["helpful"], example_ranking["harmful"]):
+        wanted.update(e["key"] for e in bucket)
     swap = None
     if body.get("peer"):
         peer = _trace(supervisor.studio_run(body["peer"]))
         swap = _match(trace, peer)
         wanted.add(swap["old"])
         swap["example"] = _previews(supervisor, peer, {swap["new"]}).get(swap["new"])
+
+    recommendations = []
+    regressed_q = [idx for idx, it in enumerate(items) if it["end"]["nll"] > it["start"]["nll"]]
+    lost_exact_q = [
+        idx for idx, it in enumerate(items) if it["start"]["exact"] and not it["end"]["exact"]
+    ]
+    if example_ranking["harmful"]:
+        top_bad = example_ranking["harmful"][0]
+        recommendations.append(
+            dict(
+                action="inspect_harmful_training_row",
+                key=top_bad["key"],
+                reason=(
+                    f"Row {top_bad['key'][:12]} had +{top_bad['marginal_nll_delta']:.4f} marginal NLL "
+                    f"across {top_bad['exposures']} exposure(s); inspect or replace and verify with --peer."
+                ),
+            )
+        )
+    if lost_exact_q:
+        recommendations.append(
+            dict(
+                action="repair_regressed_questions",
+                questions=lost_exact_q,
+                reason=f"{len(lost_exact_q)} validation question(s) lost exact match between step 0 and step {end}.",
+            )
+        )
+    elif regressed_q and len(regressed_q) > len(items) // 2:
+        recommendations.append(
+            dict(
+                action="reduce_lr_or_steps",
+                questions=regressed_q,
+                reason=f"{len(regressed_q)}/{len(items)} validation questions increased NLL by step {end}.",
+            )
+        )
+
     return dict(
         items=items,
         groups=len(groups),
         intervals=sum(map(len, groups.values())),
         last=end,
         unscored=len(trace["updates"]) - end,
+        example_ranking=example_ranking,
+        recommendations=recommendations,
         previews=_previews(supervisor, trace, wanted),
         swap=swap,
     )
+
+
+def _cmd_attribution(args):
+    from .supervisor import JobSupervisor
+
+    try:
+        ws = Path(args.workspace).expanduser().resolve(strict=True)
+        sup = JobSupervisor(ws)
+        body = dict(run=str(Path(args.run_dir).expanduser()))
+        if args.peer:
+            body["peer"] = str(Path(args.peer).expanduser())
+        res = handle(sup, "analyze", body)
+        if args.question is not None:
+            if not 0 <= args.question < len(res["items"]):
+                raise ValueError(f"--question index must be in 0..{len(res['items']) - 1}")
+            res["items"] = [res["items"][args.question]]
+        print(json.dumps(res, indent=2, ensure_ascii=False, allow_nan=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+
+
+def add_commands(sub):
+    p = sub.add_parser(
+        "attribution",
+        help="Analyze recorded training updates to identify helpful and harmful training examples (JSON)",
+    )
+    p.add_argument("run_dir", help="Completed or stopped SFT run directory")
+    p.add_argument("--peer", help="Optional matched single-row-substitution run directory")
+    p.add_argument("--workspace", default=".", help="Workspace root containing runs/ and datasets/")
+    p.add_argument("--question", type=int, default=None, help="Filter output to one 0-based question index")
+    p.set_defaults(func=_cmd_attribution)

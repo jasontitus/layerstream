@@ -5,18 +5,21 @@
   const call = (path, body = {}) => api('lab/' + path, body);
   let catalog,
     result,
+    compareFilter = 'all',
     activePane = 'Compare',
     review,
+    pendingFeedback = null,
     revision = 0;
+  const protectedIds = new Set();
   const panes = ['Compare', 'Attribution', 'Playground', 'Feedback', 'Adapters'];
   const val = (id) => $(id).value.trim();
   const html = (id, content) => {
     $(id).innerHTML = content;
   };
-  const shortID = (value) => esc(value.slice(0, 8));
-  const modelName = (path) => esc(path.split('/').pop());
+  const shortID = (value) => String(value ?? '').slice(0, 8);
+  const modelName = (path) => esc(String(path ?? '').split('/').pop());
   const button = (label, key, value, cls = '') =>
-    '<button class="' + cls + '" data-' + key + '="' + esc(value) + '">' + esc(label) + '</button>';
+    '<button class="' + esc(cls) + '" data-' + key + '="' + esc(value) + '">' + esc(label) + '</button>';
   const details = (label, value) =>
     '<details><summary>' + esc(label) + '</summary><pre>' + esc(value) + '</pre></details>';
   const json = (value) => JSON.stringify(value, null, 2);
@@ -45,16 +48,16 @@
 
   const endpoint = (key, label, name, port) =>
     '<div class="fields"><label>' +
-    label +
+    esc(label) +
     ' · model ID<input id="' +
-    key +
+    esc(key) +
     'Model" placeholder="Model loaded by server" value="' +
-    name +
+    esc(name) +
     '"></label>' +
     '<label>Local API<input id="' +
-    key +
+    esc(key) +
     'URL" value="http://127.0.0.1:' +
-    port +
+    Number(port) +
     '/v1"></label></div>';
   const target = (key) => ({ url: val(key + 'URL'), model: val(key + 'Model') });
   const grading =
@@ -149,12 +152,28 @@
     $('labSource').onchange = resetRuns;
     $('labRuns').onchange = invalidate;
     $('labRequireTest').onchange = $('labMin').oninput = $('labDelta').oninput = () => invalidate(true);
-    $('labCompareBtn').onclick = guarded(compare);
+    $('labCompareBtn').onclick = guarded(() => compare(false));
     $('labScores').onchange = guarded(async (e) => {
-      if (e.target.dataset.protect) await compare();
+      const pid = e.target.dataset.protect;
+      if (pid) {
+        if (e.target.checked) protectedIds.add(pid);
+        else protectedIds.delete(pid);
+        await compare(true);
+      }
     });
     $('labScores').onclick = guarded(async (e) => {
-      const d = e.target.dataset;
+      const d = e.target.closest('button')?.dataset;
+      if (!d) return;
+      if (d.labFilter) {
+        compareFilter = d.labFilter;
+        if (result) renderComparisonMatrix(result);
+        return;
+      }
+      if (d.evalRun) {
+        selectRun(d.evalRun);
+        show('Evaluations');
+        return;
+      }
       if (d.publish) publish(Number(d.publish));
       if (d.report) download(result);
     });
@@ -233,6 +252,7 @@
   }
 
   function resetRuns() {
+    protectedIds.clear();
     invalidate();
     const item = catalog.candidates.find((x) => x.run_dir === val('labSource'));
     $('labCompareBtn').disabled = !item;
@@ -267,24 +287,11 @@
     );
   }
 
-  async function compare() {
-    const runs = [...$('labRuns').querySelectorAll('input:checked')].map((el) => el.dataset.path);
-    const rules = {
-      require_test: $('labRequireTest').checked,
-      minimum: val('labMin'),
-      loss_change: val('labDelta'),
-      preserve: [...$('labScores').querySelectorAll('[data-protect]:checked')].map(
-        (el) => el.dataset.protect,
-      ),
-    };
-    invalidate(true);
-    const current = revision;
-    if (!rules.minimum || !rules.loss_change) throw Error('Set both acceptance thresholds');
-    const value = await call('matrix', { runs, rules });
-    if (revision !== current) return;
-    result = value;
+  function renderComparisonMatrix(value) {
     const items = value.runs,
-      qs = value.questions;
+      qs = value.questions,
+      runs = value.paths;
+    const preserved = new Set([...protectedIds, ...(value.rules?.preserve || [])]);
     const summary = table(
       [
         'Adapter',
@@ -297,9 +304,11 @@
         'Elapsed',
         'Acceptance',
       ],
-      items.map((r, i) =>
-        tr([
-          esc(r.name),
+      items.map((r, i) => {
+        const candidate = catalog?.candidates.find((x) => x.run_dir === runs[i]);
+        const formats = candidate?.formats || [];
+        return tr([
+          esc(r.name) + ' ' + button('Evaluate', 'eval-run', runs[i]),
           integer(r.step),
           integer(r.training),
           integer(r.exact) + ' / ' + integer(qs.length),
@@ -310,49 +319,72 @@
           r.blocked.length
             ? '<div class="warn break">' + esc(r.blocked.join(' · ')) + '</div>'
             : '<span class="good">Pass</span> ' +
-              (catalog.candidates.find((x) => x.run_dir === runs[i]).formats.length
-                ? button('Promote', 'publish', String(i))
-                : 'No local export'),
-        ]),
-      ),
-    );
-    value.paths = runs;
-    const question = table(
-      ['Protect', 'Question', ...items.map((r) => r.name)],
-      qs.map((q, i) => {
-        const clean = q.prompt.split('<|im_start|>user\n').at(-1).split('<|im_end|>')[0];
-        return tr([
-          '<input type="checkbox" aria-label="Protect question ' +
-            (i + 1) +
-            '" data-protect="' +
-            esc(q.id) +
-            '" ' +
-            (rules.preserve.includes(q.id) ? 'checked' : '') +
-            '>',
-          '<div class="break">' +
-            details(
-              i + 1 + '. ' + (clean.slice(0, 68) || 'Text sample'),
-              q.prompt + '\n\nReference\n' + q.answer,
-            ) +
-            '</div>',
-          ...items.map((r) => {
-            const q = r.scores[i],
-              was = r.baseline[i].exact;
-            const status = q.exact ? (was ? 'Correct' : 'New match') : was ? 'Lost match' : 'Missed';
-            return (
-              '<span class="' +
-              (q.exact ? 'good' : was ? 'bad' : 'muted') +
-              '">' +
-              status +
-              '</span><br>' +
-              fmt(r.baseline[i].nll, 3) +
-              ' → ' +
-              fmt(q.nll, 3)
-            );
-          }),
+              (formats.length ? button('Promote', 'publish', String(i)) : 'No local export'),
         ]);
       }),
     );
+    const annotated = qs.map((q, i) => {
+      const lost = items.some((r) => r.baseline[i].exact && !r.scores[i].exact);
+      const allMissed = items.every((r) => !r.scores[i].exact);
+      const differ = items.length > 1 && new Set(items.map((r) => r.scores[i].exact)).size > 1;
+      return { q, i, lost, allMissed, differ };
+    });
+    const filterDefs = [
+      ['all', 'All', annotated.length],
+      ['lost', 'Lost match', annotated.filter((x) => x.lost).length],
+      ['missed', 'Missed by all', annotated.filter((x) => x.allMissed).length],
+      ...(items.length > 1
+        ? [['differ', 'Candidates differ', annotated.filter((x) => x.differ).length]]
+        : []),
+    ];
+    const pills = window.filterBarHtml
+      ? window.filterBarHtml(filterDefs, compareFilter, 'data-lab-filter')
+      : '';
+    const visible = annotated.filter(
+      (x) =>
+        compareFilter === 'all' ||
+        (compareFilter === 'lost' && x.lost) ||
+        (compareFilter === 'missed' && x.allMissed) ||
+        (compareFilter === 'differ' && x.differ),
+    );
+    const questionRows = visible.map(({ q, i }) => {
+      const clean = window.questionText
+        ? window.questionText(q.prompt)
+        : q.prompt.split('<|im_start|>user\n').at(-1).split('<|im_end|>')[0];
+      return tr([
+        '<input type="checkbox" aria-label="Protect question ' +
+          (i + 1) +
+          '" data-protect="' +
+          esc(q.id) +
+          '" ' +
+          (preserved.has(q.id) ? 'checked' : '') +
+          '>',
+        '<div class="break">' +
+          details(
+            i + 1 + '. ' + (clean.slice(0, 68) || 'Text sample'),
+            q.prompt + '\n\nReference\n' + q.answer,
+          ) +
+          '</div>',
+        ...items.map((r) => {
+          const s = r.scores[i],
+            was = r.baseline[i].exact;
+          const status = s.exact ? (was ? 'Correct' : 'New match') : was ? 'Lost match' : 'Missed';
+          return (
+            '<span class="' +
+            (s.exact ? 'good' : was ? 'bad' : 'muted') +
+            '">' +
+            status +
+            '</span><br>' +
+            fmt(r.baseline[i].nll, 3) +
+            ' → ' +
+            fmt(s.nll, 3)
+          );
+        }),
+      ]);
+    });
+    const question = visible.length
+      ? table(['Protect', 'Question', ...items.map((r) => r.name)], questionRows)
+      : '<p class="muted">No questions match this filter.</p>';
     html(
       'labScores',
       panel(
@@ -365,9 +397,33 @@
         panel(
           'Question by question',
           '<p>Loss runs from each frozen base to its adapter. Protect a question to reject adapters that lose a correct match.</p>' +
+            pills +
             question,
         ),
     );
+  }
+
+  async function compare(keepFilter = false) {
+    const runs = [...$('labRuns').querySelectorAll('input:checked')].map((el) => el.dataset.path);
+    const rules = {
+      require_test: $('labRequireTest').checked,
+      minimum: val('labMin'),
+      loss_change: val('labDelta'),
+      preserve: [...protectedIds],
+    };
+    invalidate(true);
+    const current = revision;
+    if (!rules.minimum || !rules.loss_change) throw Error('Set both acceptance thresholds');
+    const value = await call('matrix', { runs, rules });
+    if (revision !== current) return;
+    const validQuestionIds = new Set((value.questions || []).map((q) => q.id));
+    for (const id of [...protectedIds]) {
+      if (!validQuestionIds.has(id)) protectedIds.delete(id);
+    }
+    value.paths = runs;
+    result = value;
+    if (!keepFilter) compareFilter = 'all';
+    renderComparisonMatrix(value);
   }
 
   function publish(i) {
@@ -377,7 +433,8 @@
       run = report.paths[i];
     const formats = row.heldout
       ? [row.heldout.format]
-      : catalog.candidates.find((x) => x.run_dir === run).formats;
+      : catalog?.candidates.find((x) => x.run_dir === run)?.formats || [];
+    if (!formats.length) throw Error('No local adapter export found for this run');
     const previous = catalog.active[row.model] || null;
     modal(
       'Promote ' + row.name + '?',
@@ -564,9 +621,36 @@
     drawRegistry();
   }
 
+  function applyPendingFeedback() {
+    if (!pendingFeedback || !$('labNav')) return;
+    const item = pendingFeedback;
+    pendingFeedback = null;
+    $('labSourceLabel').value = item.source || '';
+    $('labReviewPrompt').value = item.prompt || '';
+    $('labCorrect').value = item.expected || '';
+    $('labRejected').value = item.rejected || '';
+    $('labUse').value = item.expected ? 'sft' : 'annotation';
+    $('labUse').onchange();
+    $('labNote').value = item.rejected ? 'Model output: ' + String(item.rejected).slice(0, 320) : '';
+    selectPane('Feedback');
+    $('labCorrect').focus();
+  }
+
+  window.prefillLabFeedback = (item) => {
+    pendingFeedback = item;
+    if ($('labNav')) applyPendingFeedback();
+  };
+
+  window.traceAttribution = async (runDir, peerDir = '', questionIndex = null) => {
+    window.requestAttributionTrace?.(runDir, peerDir, questionIndex);
+    activePane = 'Attribution';
+    await window.showLab();
+  };
+
   window.showLab = guarded(async () => {
     if (!$('labNav')) init();
     selectPane(activePane);
     await refresh();
+    applyPendingFeedback();
   });
 })();

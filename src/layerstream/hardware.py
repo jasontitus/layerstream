@@ -7,6 +7,7 @@ import platform
 import shutil
 import subprocess
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,39 @@ def read_cgroup_memory_limit_bytes() -> int | None:
     return None
 
 
+def read_cgroup_memory_used_bytes() -> int | None:
+    """Read container-local memory usage (excluding reclaimable `inactive_file` page cache when reported)."""
+    pairs = (
+        ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.stat"),
+        ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.stat"),
+    )
+    for cur_path, stat_path in pairs:
+        cp = Path(cur_path)
+        if not cp.is_file():
+            continue
+        try:
+            cur_val = int(cp.read_text().strip())
+        except (OSError, ValueError):
+            continue
+        if cur_val < 0:
+            continue
+        reclaimable = 0
+        sp = Path(stat_path)
+        if sp.is_file():
+            try:
+                kv: dict[str, int] = {}
+                for line in sp.read_text().splitlines():
+                    parts = line.split()
+                    if len(parts) == 2 and parts[1].isdigit():
+                        kv[parts[0]] = int(parts[1])
+                reclaimable = kv.get("total_inactive_file", kv.get("inactive_file", 0))
+            except OSError:
+                reclaimable = 0
+        return max(0, cur_val - reclaimable)
+    return None
+
+
+@lru_cache(maxsize=1)
 def _apple_chip_name() -> str:
     try:
         out = subprocess.check_output(
@@ -74,6 +108,35 @@ def _apple_chip_name() -> str:
     except Exception:
         pass
     return "Apple Silicon"
+
+
+def _cuda_runtime_usable() -> bool:
+    """Verify an actual Python GPU runtime (`torch.cuda` or `mlx.core.cuda`) can use the NVIDIA device."""
+    import os as _os
+
+    vis = _os.environ.get("CUDA_VISIBLE_DEVICES")
+    if vis is not None and vis.strip() in ("", "-1", "none", "NoDevFiles"):
+        return False
+    checked_any = False
+    try:
+        import torch
+
+        checked_any = True
+        if torch.cuda.is_available():
+            return True
+    except Exception:
+        pass
+    try:
+        import mlx.core as mx
+
+        checked_any = True
+        cuda_mod = getattr(mx, "cuda", None)
+        if cuda_mod is not None and callable(getattr(cuda_mod, "is_available", None)) and cuda_mod.is_available():
+            return True
+    except Exception:
+        pass
+    # If neither torch nor mlx is installed in a minimal planner environment, fall back to nvidia-smi visibility.
+    return not checked_any
 
 
 def _probe_nvidia_smi() -> dict[str, Any] | None:
@@ -122,8 +185,13 @@ def detect_hardware(target_path: str | Path = ".") -> HardwareProfile:
     cgroup_bytes = read_cgroup_memory_limit_bytes()
     cgroup_gb = (cgroup_bytes / (1024**3)) if cgroup_bytes is not None else None
     if cgroup_gb is not None and cgroup_gb < host_total_gb:
-        used_est_gb = max(0.0, (vm.total - vm.available) / (1024**3))
-        usable_ram_gb = max(1.0, min(host_avail_gb, cgroup_gb - min(used_est_gb, cgroup_gb * 0.5)))
+        cg_used_b = read_cgroup_memory_used_bytes()
+        if cg_used_b is not None:
+            used_est_gb = max(0.0, cg_used_b / (1024**3))
+            usable_ram_gb = max(1.0, min(host_avail_gb, cgroup_gb - used_est_gb))
+        else:
+            used_est_gb = max(0.0, (vm.total - vm.available) / (1024**3))
+            usable_ram_gb = max(1.0, min(host_avail_gb, cgroup_gb - min(used_est_gb, cgroup_gb * 0.5)))
         effective_host_total = cgroup_gb
     else:
         usable_ram_gb = host_avail_gb
@@ -134,47 +202,48 @@ def detect_hardware(target_path: str | Path = ".") -> HardwareProfile:
         check_dir = check_dir.parent
     disk_free_gb = shutil.disk_usage(check_dir).free / (1024**3)
 
-    # 1. Check NVIDIA CUDA (via nvidia-smi or torch.cuda)
-    smi = _probe_nvidia_smi()
-    if smi is not None:
-        return HardwareProfile(
-            os_name=sys_name,
-            arch=arch,
-            accelerator="cuda",
-            device_name=smi["name"],
-            unified_memory=False,
-            accelerator_total_gb=smi["total_gb"],
-            accelerator_free_gb=smi["free_gb"],
-            host_ram_total_gb=round(effective_host_total, 2),
-            host_ram_usable_gb=round(usable_ram_gb, 2),
-            cgroup_limit_gb=round(cgroup_gb, 2) if cgroup_gb else None,
-            disk_free_gb=round(disk_free_gb, 2),
-            gpu_count=smi["count"],
-            gpu_util_pct=smi["util"],
-            gpu_power_watts=smi["watts"],
-        )
-
-    try:
-        import torch
-
-        if torch.cuda.is_available():
-            free_b, total_b = torch.cuda.mem_get_info(0)
+    # 1. Check NVIDIA CUDA (requires usable torch.cuda or mlx.cuda runtime when installed)
+    if _cuda_runtime_usable():
+        smi = _probe_nvidia_smi()
+        if smi is not None:
             return HardwareProfile(
                 os_name=sys_name,
                 arch=arch,
                 accelerator="cuda",
-                device_name=torch.cuda.get_device_name(0),
+                device_name=smi["name"],
                 unified_memory=False,
-                accelerator_total_gb=round(total_b / (1024**3), 2),
-                accelerator_free_gb=round(free_b / (1024**3), 2),
+                accelerator_total_gb=smi["total_gb"],
+                accelerator_free_gb=smi["free_gb"],
                 host_ram_total_gb=round(effective_host_total, 2),
                 host_ram_usable_gb=round(usable_ram_gb, 2),
                 cgroup_limit_gb=round(cgroup_gb, 2) if cgroup_gb else None,
                 disk_free_gb=round(disk_free_gb, 2),
-                gpu_count=torch.cuda.device_count(),
+                gpu_count=smi["count"],
+                gpu_util_pct=smi["util"],
+                gpu_power_watts=smi["watts"],
             )
-    except Exception:
-        pass
+
+        try:
+            import torch
+
+            if torch.cuda.is_available():
+                free_b, total_b = torch.cuda.mem_get_info(0)
+                return HardwareProfile(
+                    os_name=sys_name,
+                    arch=arch,
+                    accelerator="cuda",
+                    device_name=torch.cuda.get_device_name(0),
+                    unified_memory=False,
+                    accelerator_total_gb=round(total_b / (1024**3), 2),
+                    accelerator_free_gb=round(free_b / (1024**3), 2),
+                    host_ram_total_gb=round(effective_host_total, 2),
+                    host_ram_usable_gb=round(usable_ram_gb, 2),
+                    cgroup_limit_gb=round(cgroup_gb, 2) if cgroup_gb else None,
+                    disk_free_gb=round(disk_free_gb, 2),
+                    gpu_count=torch.cuda.device_count(),
+                )
+        except Exception:
+            pass
 
     # 2. Apple Silicon Unified Memory (MLX Metal / PyTorch MPS)
     if sys_name == "darwin" and arch in ("arm64", "aarch64"):
@@ -272,6 +341,7 @@ def plan_training_fit(
     cache_dtype: str = "fp8",
     objective: str = "sft",
     lora_rank: int = 16,
+    train_full_suffix: bool = False,
     max_seq_len: int = 4096,
     batch_size: int = 1,
     stem_ram_cache_gb: float | None = None,
@@ -309,6 +379,7 @@ def plan_training_fit(
     qwen = spec.model_type.startswith("qwen4")
     ink = spec.model_type.startswith("inkling2")
     ink_small = spec.model_type in ("inkling2", "inkling2_text")
+    m5 = spec.model_type == "mistral5"
     deep_stq = spec.model_type.startswith("deepseek_v41") and spec.native_quant in ("stq_175", "stq_270")
     deep_fp4 = (
         spec.model_type.startswith("deepseek_v41")
@@ -323,6 +394,8 @@ def plan_training_fit(
         rec_backend = "mlx"
         notes.append("Estimated allocation only. Measure a training step with representative rows. "
                      "The MLX budget excludes host buffers and file cache.")
+    elif m5:
+        rec_backend = "mlx"
 
     if spec.model_type.startswith("deepseek_v41") and (not deep or objective != "sft"):
         notes.append("Size estimate only. Training requires a compatible local Sushi STQ pack for layer-39 text SFT.")
@@ -330,7 +403,7 @@ def plan_training_fit(
         rec_backend = backend
     # 1. Estimate quantized storage using binary GiB consistently.
     full_bf16_gb = spec.total_params_b * 1e9 * 2 / 2**30
-    chosen_quant = quant_mode
+    chosen_quant = "bf16" if (train_full_suffix and quant_mode == "auto") else quant_mode
     if chosen_quant == "auto":
         if spec.native_quant in QUANT_EFFECTIVE_BPW:
             # If the model is a 500B+ MoE in MXFP4 (7.2 GB/layer) on a <=80 GB machine, recommend GSQ-RCO or STQ-1.75
@@ -362,12 +435,13 @@ def plan_training_fit(
     # Chunked Cross-Entropy keeps vocab logit memory under ~0.12 GB even for 256k vocab!
     seq_tokens = batch_size * max_seq_len
     per_layer_ckpt_act_gb = (seq_tokens * spec.boundary_width * 2.0) / (1024**3)  # BF16 boundary checkpoints
-    depth_mult = 2.0 if objective == "looped_sft" else 1.0
+    depth_mult = 2.0 if objective in ("looped_sft", "dpo") else 1.0
     base_workspace_gb = max(0.35, head_gb + 0.25 + (seq_tokens * spec.hidden_size * 12.0) / (1024**3))
 
     # 3. Choose boundary layer K (0..K-1 frozen & pre-cached, K..N-1 active suffix)
     n_layers = spec.num_layers
     min_k = min(spec.min_safe_boundary, max(0, n_layers - 1))
+    full_suffix_opt_per_layer_gb = (spec.params_per_layer * 12.0) / (1024**3) if train_full_suffix else 0.0
     if boundary_layer is not None:
         k = max(0, min(n_layers - 1, int(boundary_layer)))
         if k < spec.min_safe_boundary:
@@ -381,7 +455,8 @@ def plan_training_fit(
         else:
             # Find the deepest suffix span (up to top 50% of model, minimum 2-4 layers) that fits resident in usable_gb * 0.78
             target_resident_gb = usable_gb * 0.78 - base_workspace_gb
-            max_fit_layers = max(1, int(target_resident_gb / max(1e-4, layer_gb + per_layer_ckpt_act_gb * depth_mult)))
+            per_layer_cost = layer_gb + full_suffix_opt_per_layer_gb + per_layer_ckpt_act_gb * depth_mult
+            max_fit_layers = max(1, int(target_resident_gb / max(1e-4, per_layer_cost)))
             desired_suffix = min(max(4, n_layers // 4), max(2, n_layers - min_k))
             if max_fit_layers >= desired_suffix:
                 chosen_suffix = min(max_fit_layers, max(desired_suffix, n_layers // 3), n_layers - min_k)
@@ -418,8 +493,16 @@ def plan_training_fit(
         head_gb = spec.head_and_norm_bytes(16) / 2**30
         notes.append("Published FP8 experts expand one projection at a time to resident BF16.")
     trainable_layers = n_layers - k
-    lora_params_per_layer = 12 * spec.hidden_size * lora_rank
-    lora_and_adam_gb = (trainable_layers * lora_params_per_layer * 16.0) / (1024**3)  # FP32 master + m + v + grad
+    if train_full_suffix:
+        # Full-suffix parameter training holds FP32/BF16 gradients + FP32 AdamW (m, v) for every suffix weight!
+        lora_and_adam_gb = (trainable_layers * spec.params_per_layer * 12.0) / (1024**3)
+    else:
+        lora_params_per_layer = 12 * spec.hidden_size * lora_rank
+        lora_and_adam_gb = (trainable_layers * lora_params_per_layer * 16.0) / (1024**3)  # FP32 master + m + v + grad
+    if objective == "looped_sft":
+        entry_rank = max(32, lora_rank * 4) if lora_rank > 0 else 128
+        entry_params = 3 * spec.boundary_width * entry_rank + 2 * spec.boundary_width
+        lora_and_adam_gb += (entry_params * 16.0) / (1024**3)
     act_workspace_gb = round(
         0.25 + (seq_tokens * spec.hidden_size * 8.0) / (1024**3) + trainable_layers * per_layer_ckpt_act_gb * depth_mult,
         2,

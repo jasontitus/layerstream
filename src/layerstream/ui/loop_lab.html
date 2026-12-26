@@ -85,7 +85,7 @@ function render(){
  const base=controls.find(r=>r.name===old)||controls.find(r=>r.depth===1)||controls[0];
  if(base)menu.value=base.name;
  board.replaceChildren();addRow(board,["Trial","T","Passed","Gains / losses","Changed","Eval (s)","Round (s)",...db.ids],true);
- const finished=rows.filter(r=>r.answers);
+ const finished=rows.filter(r=>r.answers?.length);
  if(!finished.length)addRow(board,["No grades yet"]);
  if(!selected&&finished.length){const last=finished.at(-1);selected=[last.name,last.answers[0].id]}
  for(let r of finished){
@@ -97,7 +97,7 @@ function render(){
       if(ok&&a.text!==base.answers[i].text)changed++;if(pass&&!was)wins++;if(!pass&&was)losses++;
       let btn=el("button",pass?"Pass":cap?"Cap":"Fail",pass?"pass":cap?"cap":"fail");
       btn.title=a.tokens+" tokens · "+a.seconds.toFixed(1)+" s";btn.onclick=()=>{selected=[r.name,id];render()};
-      if(selected[0]===r.name&&selected[1]===id)btn.classList.add("selected");return btn;
+      if(selected&&selected[0]===r.name&&selected[1]===id)btn.classList.add("selected");return btn;
    });
    addRow(board,[r.title,String(r.depth),complete?r.passed+"/"+db.ids.length:"In progress",ok&&r!==base?"+"+wins+" / −"+losses:"—",ok&&r!==base?String(changed):"—",r.seconds.toFixed(1),complete?(r.seconds+(r.fit_seconds||0)).toFixed(1):"…",...cells]);
  }

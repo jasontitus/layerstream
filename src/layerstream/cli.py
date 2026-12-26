@@ -60,13 +60,26 @@ def cmd_plan(args: argparse.Namespace) -> int:
     )
     compatibility = report["compatibility"]
     status = compatibility["status"]
-    failed = (
-        status in ("blocked", "estimate_only")
+    spec = resolve_model_spec(args.model)
+    if not spec.resolved and status == "estimate_only":
+        caution = (
+            f"Unrecognized model {args.model!r}; architecture ({spec.model_type}, "
+            f"{spec.num_layers} layers, ~{spec.total_params_b:g}B params) was heuristically estimated."
+        )
+        if caution not in compatibility["cautions"]:
+            compatibility["cautions"].append(caution)
+    hard_failed = (
+        status == "blocked"
+        or bool(compatibility["issues"])
         or not report["fits_in_memory"]
+    )
+    strict_failed = (
+        hard_failed
+        or status == "estimate_only"
         or report["machine_budget_gb"] > hw.accelerator_total_gb
         or (not args.require_cache and report["cache_disk_gb"] > hw.disk_free_gb)
     )
-    code = 2 if args.strict and failed else 0
+    code = 2 if (hard_failed or (args.strict and strict_failed)) else 0
     if args.json:
         _print_json({"hardware": hw.to_dict(), "plan": report})
         return code
@@ -104,8 +117,91 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
+    explicit: set[str] = set(getattr(args, "_explicit_dests", set()) or ())
     if getattr(args, "config", None):
         cfg = RunConfig.load(args.config)
+        direct_overrides = {
+            "model": "model",
+            "data": "data",
+            "val_data": "val_data",
+            "output": "output_dir",
+            "backend": "backend",
+            "target_memory_gb": "target_memory_gb",
+            "reserve_memory_gb": "reserve_memory_gb",
+            "boundary_layer": "boundary_layer",
+            "pin_suffix_layers": "pin_suffix_layers",
+            "quant_mode": "quant_mode",
+            "rco_bpw": "rco_target_bpw",
+            "objective": "objective",
+            "lora_rank": "lora_rank",
+            "lora_alpha": "lora_alpha",
+            "freeze_readout_layers": "freeze_readout_layers",
+            "train_full_suffix": "train_full_suffix",
+            "loop_core_span": "loop_core_span",
+            "freeze_lora_steps": "freeze_lora_steps",
+            "anchor_dropout": "anchor_dropout",
+            "prog_margin_w": "prog_margin_w",
+            "pass_tokens": "pass_tokens",
+            "pack_bfd": "pack_bfd",
+            "per_doc_ce": "per_doc_ce",
+            "span_shares": "span_shares",
+            "export_sushi_fold": "export_sushi_fold",
+            "cache_only": "cache_only",
+            "require_cache": "require_cache",
+            "warmstart_from": "warmstart_from",
+            "steps": "steps",
+            "batch_size": "batch_size",
+            "grad_accum": "grad_accum_steps",
+            "lr": "learning_rate",
+            "max_seq_len": "max_seq_len",
+            "ce_chunk_tokens": "ce_chunk_tokens",
+            "save_every": "save_every_steps",
+            "early_stopping_patience": "early_stopping_patience",
+            "phone_gradient": "phone_gradient",
+            "phone_target": "phone_target",
+            "tracker": "tracker",
+        }
+        for arg_name, cfg_field in direct_overrides.items():
+            if arg_name in explicit or (
+                not explicit
+                and arg_name in ("model", "data", "val_data", "output", "warmstart_from", "span_shares")
+                and getattr(args, arg_name, None) is not None
+            ):
+                setattr(cfg, cfg_field, getattr(args, arg_name))
+        if "no_delta_rms_match" in explicit or getattr(args, "no_delta_rms_match", False):
+            cfg.delta_rms_match = not bool(args.no_delta_rms_match)
+
+        cache_overrides = {
+            "cache_dir": "cache_dir",
+            "cache_dtype": "cache_dtype",
+            "stem_ram_gb": "stem_ram_cache_gb",
+            "disk_quota_gb": "disk_quota_gb",
+            "purge_prefix_shards": "purge_prefix_shards",
+        }
+        for arg_name, cache_field in cache_overrides.items():
+            if arg_name in explicit:
+                setattr(cfg.cache, cache_field, getattr(args, arg_name))
+
+        eval_overrides = {
+            "eval_engine": "engine",
+            "eval_every": "eval_every_steps",
+            "eval_url": "server_url",
+            "eval_model": "server_model",
+            "eval_cmd": "custom_command",
+        }
+        for arg_name, eval_field in eval_overrides.items():
+            if arg_name in explicit:
+                setattr(cfg.eval, eval_field, getattr(args, arg_name))
+        if "eval_tasks" in explicit:
+            cfg.eval.lm_eval_tasks = (
+                [t.strip() for t in args.eval_tasks.split(",") if t.strip()]
+                if args.eval_tasks
+                else []
+            )
+        if "gen_compare" in explicit and args.gen_compare:
+            cfg.eval.compare_generations = True
+        if "no_gen_compare" in explicit and args.no_gen_compare:
+            cfg.eval.compare_generations = False
     else:
         if not args.model or not args.data or not args.output:
             raise ValueError("Provide --config <file.yaml|json> OR --model, --data, and --output")
@@ -210,10 +306,6 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
             ),
         )
     if getattr(args, "config", None):
-        if getattr(args, "span_shares", None) is not None:
-            cfg.span_shares = args.span_shares
-        if getattr(args, "export_sushi_fold", False):
-            cfg.export_sushi_fold = True
         if getattr(args, "eigen_swa", False):
             cfg.eigen_swa = True
         if getattr(args, "no_eigen_swa", False):
@@ -491,10 +583,18 @@ def cmd_eval(args: argparse.Namespace) -> int:
             evaluate_job(job)
         _print_json(json.loads((job / "report.json").read_text()))
         return 0
-    if args.answers_only or any(
-        v is not None for v in (args.dataset, args.limit, args.model_dir, args.generate, args.tokens)
+    if (
+        args.answers_only
+        or any(v is not None for v in (args.dataset, args.model_dir, args.generate, args.tokens))
+        or (args.limit is not None and cfg.eval.engine not in HTTP_ENGINES)
     ):
-        raise ValueError("Dataset, row limit, model directory and generation options require --fresh")
+        raise ValueError(
+            "Dataset, model directory, generation options, and builtin row limit require --fresh"
+        )
+    if (getattr(args, "score", "exact") != "exact" or getattr(args, "allow_paid_cloud", False)) and (
+        cfg.eval.engine not in HTTP_ENGINES
+    ):
+        raise ValueError("--score and --allow-paid-cloud apply to HTTP evaluation engines")
     if args.tasks:
         cfg.eval.lm_eval_tasks = [t.strip() for t in args.tasks.split(",") if t.strip()]
     if args.custom_cmd:
@@ -513,7 +613,46 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     if cfg.eval.engine == "builtin":
         rep_path = run_dir / "eval_report.json"
-        rep = json.loads(rep_path.read_text()) if rep_path.is_file() else {}
+        if not rep_path.is_file():
+            raise ValueError(
+                f"Missing eval_report.json in {run_dir}. Complete training first or run with --fresh."
+            )
+        if not exp_file.is_file():
+            raise ValueError(
+                f"Missing export_manifest.json in {run_dir}. Complete adapter export or run with --fresh."
+            )
+        has_export_files = (run_dir / "exported_adapters").is_dir() or any(
+            isinstance(exports.get(k), str) and Path(exports[k]).exists()
+            for k in (
+                "peft_dir",
+                "mlx_adapter_dir",
+                "sushi_adapter_dir",
+                "deepseek_dir",
+                "native_adapter_dir",
+            )
+        )
+        if not has_export_files:
+            raise ValueError(
+                f"Exported adapter directory is missing in {run_dir}. Re-run training or evaluate a valid checkpoint with --fresh."
+            )
+        rep = json.loads(rep_path.read_text())
+        sealed = exports.get("sha256")
+        rep_sealed = (rep.get("exports") or {}).get("sha256")
+        if sealed is not None and rep_sealed != sealed:
+            raise ValueError(
+                "Recorded eval_report.json does not match export_manifest.json. Re-run evaluation with --fresh."
+            )
+        if isinstance(sealed, dict) and isinstance(sealed.get("files"), dict):
+            from .verify import _fingerprints
+
+            current_hashes = _fingerprints(
+                run_dir / "exported_adapters", Path(cfg.model).expanduser()
+            )
+            if current_hashes["files"] != sealed["files"]:
+                raise ValueError(
+                    "Exported adapter files changed since eval_report.json was recorded. Re-run evaluation with --fresh."
+                )
+        rep["cached_report"] = True
         rep["launch_commands"] = build_engine_launch_commands(cfg, exports)
         _print_json(rep)
         return 0
@@ -536,12 +675,23 @@ def cmd_eval(args: argparse.Namespace) -> int:
         def answered(item, done, total):
             status.update(phase="Generating answers", done=done, total=total)
             _atomic_write_json(job / "status.json", status)
-            print(f"Generated {done}/{total} · question {item['index'] + 1}",file=sys.stderr,flush=True)
+            print(
+                f"Generated {done}/{total} · question {item['index'] + 1}",
+                file=sys.stderr,
+                flush=True,
+            )
 
         res = run_external_engine_evaluation(
-            cfg, exports, job, replicas=args.replica_url,
+            cfg,
+            exports,
+            job,
+            replicas=args.replica_url,
             timeout=args.request_timeout if args.request_timeout is not None else 120,
-            on_answer=answered, direct=args.direct,
+            on_answer=answered,
+            direct=args.direct,
+            limit=args.limit,
+            score=getattr(args, "score", "exact"),
+            allow_paid_cloud=bool(getattr(args, "allow_paid_cloud", False)),
         )
         _atomic_write_json(job / "report.json", dict(external=res))
         ok = res.get("status") in ("ok", "completed", "success")
@@ -575,8 +725,41 @@ def cmd_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+_WRAPPED_ACTION_TYPES: dict[type[argparse.Action], type[argparse.Action]] = {}
+
+
+def _track_action(action: argparse.Action) -> argparse.Action:
+    cls = type(action)
+    if cls is argparse._SubParsersAction or getattr(cls, "_tracks_explicit", False):
+        return action
+    tracked = _WRAPPED_ACTION_TYPES.get(cls)
+    if tracked is None:
+        class _TrackedAction(cls):
+            _tracks_explicit = True
+
+            def __call__(self, parser, namespace, values, option_string=None):
+                explicit = getattr(namespace, "_explicit_dests", None)
+                if explicit is None:
+                    explicit = set()
+                    setattr(namespace, "_explicit_dests", explicit)
+                explicit.add(self.dest)
+                return super().__call__(parser, namespace, values, option_string)
+
+        _TrackedAction.__name__ = f"Tracked{cls.__name__}"
+        _WRAPPED_ACTION_TYPES[cls] = tracked = _TrackedAction
+    action.__class__ = tracked
+    return action
+
+
+class _ExplicitTrackingParser(argparse.ArgumentParser):
+    """Records explicitly supplied CLI option dests on `namespace._explicit_dests`."""
+
+    def add_argument(self, *args, **kwargs):
+        return _track_action(super().add_argument(*args, **kwargs))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _ExplicitTrackingParser(
         prog="layerstream",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
@@ -746,6 +929,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_stat.set_defaults(func=cmd_status)
 
     # eval
+    from .search import SCORE_MODES
+
     sp_eval = sub.add_parser("eval", help="Evaluate a trained run across builtin, sushi, vllm, llamacpp, lm_eval, or custom scripts")
     sp_eval.add_argument("run_dir")
     sp_eval.add_argument("--engine", choices=VALID_EVAL_ENGINES, default=None)
@@ -755,11 +940,13 @@ def build_parser() -> argparse.ArgumentParser:
     sp_eval.add_argument("--answer-tokens",type=int, help="Maximum output tokens for an HTTP runner")
     sp_eval.add_argument("--request-timeout",type=int,help="Seconds allowed for an HTTP completion")
     sp_eval.add_argument("--direct",action="store_true",help="Ask a compatible HTTP runner to disable thinking")
+    sp_eval.add_argument("--score", choices=SCORE_MODES, default="exact", help="Grading contract for HTTP --prompts banks")
+    sp_eval.add_argument("--allow-paid-cloud", action="store_true", help="Explicitly permit external/cloud HTTP endpoints after user approval")
     sp_eval.add_argument("--server-model", help="Exact served model name or alias")
     sp_eval.add_argument("--model-dir", help="Relocated identical DeepSeek pack for --fresh")
     sp_eval.add_argument("--fresh", action="store_true", help="Score base and final adapter again in a new evaluation job")
     sp_eval.add_argument("--dataset", help="Independent holdout for --fresh (default: saved validation split)")
-    sp_eval.add_argument("--limit", type=int, help="Rows for --fresh (default: 32)")
+    sp_eval.add_argument("--limit", type=int, help="Rows to evaluate (default: 32 for --fresh, full bank for HTTP --prompts)")
     sp_eval.add_argument(
         "--generate", type=_eval_count, metavar="N|all",
         help="With --fresh, generate greedy answers for the first N or all selected rows "
@@ -817,6 +1004,8 @@ def build_parser() -> argparse.ArgumentParser:
     add_commands(sub)
     from . import feedback
     feedback.add_commands(sub)
+    from . import attribution
+    attribution.add_commands(sub)
     from .native_service import add_commands as add_native
     add_native(sub)
 

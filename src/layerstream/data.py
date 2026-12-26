@@ -45,7 +45,11 @@ class TokenizedExample:
 
     @property
     def supervised_tokens(self) -> int:
-        return sum(1 for y in self.labels if y != IGNORE_INDEX)
+        n = len(self.labels)
+        if n <= 1:
+            return 0
+        ignored_in_tail = self.labels.count(IGNORE_INDEX) - (1 if self.labels[0] == IGNORE_INDEX else 0)
+        return (n - 1) - ignored_in_tail
 
 
 def prepare_hf_tokenizer(tk: Any) -> Any:
@@ -381,9 +385,9 @@ def _build_example_from_ids(
         return None
 
     labels = [IGNORE_INDEX] * len(p_ids) + list(r_ids)
+    labels[0] = IGNORE_INDEX
     # Require at least 1 supervised target after causal shift (labels[1:])
     if all(y == IGNORE_INDEX for y in labels[1:]):
-        labels[0] = IGNORE_INDEX
         if len(labels) > 1:
             labels[-1] = full_ids[-1]
 

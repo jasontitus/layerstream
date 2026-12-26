@@ -20,6 +20,7 @@ def add_tune(sub):
         "start": "Start a reviewed search in the background",
         "final": "Test a selected adapter once without retraining",
         "status": "Read progress, scores, timings and the selected recipe",
+        "diagnose": "Summarize failure categories, slice regressions and next-trial actions",
         "stop": "Stop this job and preserve completed comparisons",
         "answers": "Show development questions and generated answers (may be private)",
     }
@@ -56,6 +57,12 @@ def add_tune(sub):
                 "--exclude", action="append", default=[], help="Omit one source after splitting"
             )
             cmd.add_argument(
+                "--max-regressions",
+                type=int,
+                default=None,
+                help="Maximum allowed development regressions over stock",
+            )
+            cmd.add_argument(
                 "--final",
                 action="store_true",
                 help="Consume unused test questions once after selection",
@@ -63,8 +70,12 @@ def add_tune(sub):
             cmd.add_argument(
                 "--goal", type=int, default=1, help="Minimum extra correct answers on final test"
             )
-        if op in ("start", "final", "status", "stop", "answers"):
+        if op in ("start", "final", "status", "diagnose", "stop", "answers"):
             cmd.add_argument("id")
+        if op == "diagnose":
+            cmd.add_argument(
+                "--trial", help="Development trial name. Defaults to the selected or leading trial."
+            )
         if op == "answers":
             cmd.add_argument(
                 "--changes-only", action="store_true", help="Only fixes and regressions"
@@ -93,12 +104,21 @@ def inputs(a):
         if not p.is_file() or p.stat().st_size > tune_data.datasets.LIMIT:
             raise ValueError("Choose a regular UTF-8 example file up to 4 MiB")
         f = tune_data.parse(p.name, p.read_text(encoding="utf-8-sig"))
-        for field in ("question", "answer"):
-            if getattr(a, field):
-                f[field] = getattr(a, field)
         files.append(f)
     if not files:
         raise ValueError("Supply one or more files, --version or --sample")
+    for f in files:
+        for field in ("question", "answer"):
+            col = getattr(a, field, None)
+            if col:
+                if col not in f["fields"]:
+                    raise ValueError(
+                        f"Column {col!r} was not found in {f['name']}. "
+                        f"Available columns: {', '.join(f['fields'])}"
+                    )
+                f[field] = col
+        if f["question"] and f["answer"] and f["question"] == f["answer"]:
+            raise ValueError("Choose two different columns for --question and --answer")
     return files
 
 

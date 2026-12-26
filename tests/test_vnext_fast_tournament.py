@@ -193,19 +193,31 @@ def test_natural_clause_stop_positions_and_flip_table():
 
     flips = summarize_flip_table(
         {
-            "t1": {"passed": False, "finish_reason": "length"},
-            "t2": {"passed": True, "finish_reason": "stop"},
+            "t1": {"passed": False, "finish_reason": "length", "slice": "metal"},
+            "t2": {"passed": True, "finish_reason": "stop", "slice": "cpu"},
+            "t3": {"passed": False, "finish_reason": "length", "slice": "metal"},
         },
         {
             "arm_b": {
                 "t1": {"passed": True, "finish_reason": "stop"},
                 "t2": {"passed": True, "finish_reason": "stop"},
+                "t3": {"passed": False, "finish_reason": "stop"},
             }
         },
     )
     assert flips["arm_b"]["net_pass_delta"] == 1
     assert flips["arm_b"]["wins_vs_stock"] == ["t1"]
-    assert flips["arm_b"]["length_spins_cured"] == ["t1"]
+    assert flips["arm_b"]["length_spins_cured"] == ["t1", "t3"]
+    assert flips["arm_b"]["verified_spin_cures"] == ["t1"]
+    assert flips["arm_b"]["degenerate_spin_exits"] == ["t3"]
+    assert flips["arm_b"]["slices"]["metal"]["wins"] == 1
+
+    # Missing task IDs must fail closed instead of crediting false spin cures!
+    with pytest.raises(ValueError, match="missing"):
+        summarize_flip_table(
+            {"t1": {"passed": False, "finish_reason": "length"}, "t2": {"passed": True, "finish_reason": "stop"}},
+            {"crashed_arm": {}},
+        )
 
 
 def test_loop_lab_allows_deepseek_t1_control_and_rejects_unflagged_t1(tmp_path: Path, monkeypatch):

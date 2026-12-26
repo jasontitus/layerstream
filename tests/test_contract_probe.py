@@ -67,16 +67,36 @@ def test_layout_and_finish_required():
         assert grade(name, False, dict(finish_reason="stop", text=""))["grade"] == "format"
 
 
-@pytest.mark.skipif(not os.getenv("LAYERSTREAM_DOCKER_TEST"), reason="needs local Docker")
 @pytest.mark.parametrize("split", [True, False])
 @pytest.mark.parametrize("project", ["holds", "history"])
-def test_reference(project, split):
+def test_reference_local_isolated_runner(project, split):
     a, b = REFERENCES[project]
     cls = PROJECTS[project][-1]
     blocks = [a, f"from domain import {cls}\n" + b] if split else [a + b]
     text = "\n".join(f"```python\n{s}\n```" for s in blocks)
-    result = grade(project, split, dict(finish_reason="stop", text=text))
+    result = grade(project, split, dict(finish_reason="stop", text=text), runner="local")
     assert result["grade"] == "passed", result
+
+
+def test_contract_syntax_mutation_and_unused_diagnostics():
+    bad_syntax = "```python\ndef run(x:\n```"
+    assert grade("holds", False, dict(finish_reason="stop", text=bad_syntax), runner="local")["grade"] == "syntax"
+
+    missing_cls = "```python\ndef run(requests): return []\n```"
+    assert grade("holds", False, dict(finish_reason="stop", text=missing_cls), runner="local")["grade"] == "contract"
+
+    unused_method = (
+        "```python\nclass Wallet:\n    def change(self, a, o, x): return ['ok', 10]\n"
+        "def run(requests): return [['denied', 10] for _ in requests]\n```"
+    )
+    assert grade("holds", False, dict(finish_reason="stop", text=unused_method), runner="local")["grade"] == "unused"
+
+    mutates_input = (
+        "```python\nclass Timeline:\n    def __init__(self, u): pass\n    def at(self, k, t): return ['missing']\n"
+        "def run(updates, queries):\n    queries.sort()\n    t = Timeline(updates)\n"
+        "    return [t.at(k, x) for k, x in queries]\n```"
+    )
+    assert grade("history", False, dict(finish_reason="stop", text=mutates_input), runner="local")["grade"] == "mutated"
 
 
 @pytest.mark.skipif(not os.getenv("LAYERSTREAM_DOCKER_TEST"), reason="needs local Docker")

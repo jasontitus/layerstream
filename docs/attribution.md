@@ -1,12 +1,12 @@
 # Which examples preceded a change?
 
-Open **Lab → Attribution**, select a finished supervised run, then choose **Analyze recorded steps**. Pick an evaluation question to see where its loss fell or rose, which training examples were sampled in those intervals and whether exact matches were gained or lost. The analysis reads existing files. It never loads weights, launches workers or changes training.
+Open **Lab → Attribution**, select a finished supervised run, then choose **Analyze recorded steps** (or run `layerstream attribution <run_dir> [--peer <run2>] [--workspace .]` from the CLI for JSON output). Pick an evaluation question to see where its loss fell or rose, which training examples were sampled in those intervals and whether exact matches were gained or lost. The analysis reads existing files. It never loads weights, launches workers or changes training.
 
 ## How to read the evidence
 
 - Each interval starts after one validation and ends at the next. The score is the ending per-question mean negative log likelihood minus the starting value. Lower is better. The first interval starts at the frozen base. Exact matches use teacher-forced predictions on supervised tokens.
-- Updates with zero learning rate are omitted from the example list. The list follows the recorded training draws, including repeated samples. Equal groups of token keys and counts are pooled regardless of order, with each interval weighted equally. Inspect the better and worse counts for consistency.
-- A group with several examples has a single combined change. The report gives no individual credit within that group. A single example can also coincide with a change driven by earlier updates, momentum, schedule or randomness. A downward trend alone can make examples look helpful. These rankings are hypotheses for review.
+- Updates with zero learning rate are omitted from the example list. The list follows the recorded training draws, ordering each interval's top 12 examples by highest exposure count first. Equal groups of token keys and counts are pooled regardless of order, with each interval weighted equally. Inspect the better and worse counts for consistency.
+- Alongside exact interval groups, `example_ranking` reports exposure-share-weighted marginal NLL deltas per individual training row across all measured windows (`helpful` and `harmful`), plus actionable `recommendations`. A single example can still coincide with a change driven by earlier updates, momentum, schedule or randomness, so verify top suspects with a matched single-row `--peer` replacement run.
 - Each direction shows up to five groups. A group shows up to 12 example keys and eight interval ranges. Step ranges exclude the left endpoint. Updates beyond the final validation have no measured outcome.
 
 ## Check a suspected example

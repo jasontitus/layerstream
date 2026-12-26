@@ -551,7 +551,7 @@ def _write_mini_mistral5_pack(model_dir: Path, *, dim: int = 32, vocab: int = 96
 
 
 def test_mistral5_streaming_backend_full_lifecycle(tmp_path: Path, monkeypatch):
-    import mlx.core as mx
+    mx = pytest.importorskip("mlx.core")
 
     dim, vocab, num_layers, boundary_k = 32, 96, 6, 2
     hooks = _install_mock_mistral5_siblings(monkeypatch, dim=dim, vocab=vocab, num_layers=num_layers)
@@ -708,7 +708,7 @@ def test_mistral5_streaming_backend_full_lifecycle(tmp_path: Path, monkeypatch):
 
 
 def test_end_to_end_trainer_train_status_and_resume_with_mistral5(tmp_path: Path, monkeypatch):
-    import mlx.core as mx
+    mx = pytest.importorskip("mlx.core")
 
     from layerstream.mistral5_tekken import TEKKEN_V15_PATTERN
 
@@ -893,7 +893,7 @@ def test_real_tekken_v15_fixture_with_data_prepare_dataset_and_span_weights(tmp_
 
 
 def test_mistral5_backend_with_real_mistral5_mlx_layers(tmp_path: Path, monkeypatch):
-    import mlx.core as mx
+    mx = pytest.importorskip("mlx.core")
 
     from layerstream.models.mistral5_mlx import DenseBF16MoEExperts, DictMistral5Loader
 

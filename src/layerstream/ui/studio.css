@@ -566,6 +566,10 @@ dialog {
   border: 1px solid #354354;
   background: var(--card);
   width: min(460px, 94vw);
+  color: var(--text);
+}
+dialog.wide {
+  width: min(960px, 95vw);
 }
 dialog::backdrop {
   background: #06090fbb;
@@ -577,6 +581,9 @@ dialog::backdrop {
 #promptBody {
   margin-top: 13px;
   overflow-wrap: anywhere;
+  max-height: 74vh;
+  overflow-y: auto;
+  padding-right: 4px;
 }
 summary {
   cursor: pointer;
@@ -904,3 +911,82 @@ summary {
 #auto-tune .tune-box { padding: 14px; background: var(--side); border-radius: 8px; margin: 12px 0; }
 #auto-tune .tune-box label { overflow-wrap: anywhere; }
 .tune-actions { margin-top: 16px; }
+nav .nav-group {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 1.3px;
+  font-weight: 650;
+  color: var(--dim);
+  padding: 12px 14px 3px;
+}
+nav .nav-group:first-child { padding-top: 0; }
+@media (max-width: 810px) {
+  nav .nav-group { display: none; }
+}
+.filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin: 12px 0;
+}
+.filter-pill {
+  font-size: 12px;
+  padding: 5px 10px;
+  border-radius: 16px;
+  background: #17202c;
+  border: 1px solid var(--border);
+  color: var(--dim);
+}
+.filter-pill[aria-pressed='true'] {
+  background: #153530;
+  border-color: #3e927f;
+  color: var(--mint);
+}
+.diag-tag,
+.split-tag {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 12px;
+  background: #242f3d;
+  color: var(--dim);
+  vertical-align: middle;
+}
+.diag-tag.bad,
+.split-tag.review {
+  background: #40292e;
+  color: var(--red);
+}
+.diag-tag.warn,
+.split-tag.test {
+  background: #403324;
+  color: var(--amber);
+}
+.diag-tag.good,
+.split-tag.bank {
+  background: #16332f;
+  color: var(--mint);
+}
+.split-tag.train {
+  background: #1c314a;
+  color: var(--blue);
+}
+#rowList button.row-focus {
+  border-color: var(--mint);
+  background: #152d2a;
+}
+.trial-compare-grid {
+  display: grid;
+  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  margin-top: 8px;
+}
+.trial-compare-grid > div {
+  min-width: 0;
+}
+.trial-compare-grid pre {
+  margin-top: 5px;
+}
+

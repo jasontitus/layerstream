@@ -124,20 +124,36 @@ def command(
     return argv
 
 
+def _strict_int(value, default=0):
+    if value in (None, ""):
+        return default
+    if isinstance(value, bool):
+        raise ValueError("Expected a whole number")
+    n = int(value)
+    if isinstance(value, float) and n != value:
+        raise ValueError("Expected a whole number")
+    return n
+
+
 def plan(sup, body):
-    name = body["runner"]
+    name = body.get("runner")
+    if not isinstance(name, str) or not name:
+        raise ValueError("Choose a managed runner")
     binary = executable(name)
     if not binary:
         raise ValueError(f"Install {BINS[name]} or choose an existing server in Evaluations")
-    port = int(body.get("port", 12345))
-    ctx = int(body.get("context", 2048))
-    memory = int(body.get("memory") or 0)
+    port = _strict_int(body.get("port"), 12345)
+    ctx = _strict_int(body.get("context"), 2048)
+    memory = _strict_int(body.get("memory"), 0)
     if not 1024 <= port <= 65535 or not 128 <= ctx <= 131072 or not 0 <= memory <= 2048:
         raise ValueError("Invalid port, context or memory budget")
     source = body.get("source", "final")
     if source not in ("base", "final", "active"):
         raise ValueError("Choose base, final or active")
-    run = sup.studio_run(body["run_dir"])
+    raw_run = body.get("run_dir")
+    if not isinstance(raw_run, str) or not raw_run.strip():
+        raise ValueError("Choose a finished run")
+    run = sup.studio_run(raw_run)
     if json_file(run / "status.json", {}).get("state") not in ("completed", "stopped"):
         raise ValueError("Choose a finished run")
     cfg = RunConfig.load(run / "run_config.json")
@@ -225,9 +241,9 @@ def plan(sup, body):
         port,
         ctx,
         memory,
-        int(body.get("legacy") or 0),
+        _strict_int(body.get("legacy"), 0),
         lazy=body.get("lazy") is True,
-        moe_mib=int(body.get("moe_mib") or 0),
+        moe_mib=_strict_int(body.get("moe_mib"), 0),
         isolated_text=body.get("isolated_text") is True,
     )
     info = dict(

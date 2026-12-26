@@ -13,7 +13,8 @@ import numpy as np
 
 from .backends import create_backend
 from .config import RunConfig
-from .data import SimpleTokenizerAdapter, prepare_dataset
+from .data import SimpleTokenizerAdapter, _ByteFallbackTokenizer, prepare_dataset
+from .eval_guard import Guard, words
 from .evaluator import run_external_engine_evaluation
 from .quant_cache import PackedBoundaryCache
 from .telemetry import Sampler, json_file
@@ -142,8 +143,14 @@ def score(backend, cache, rows, tok, cfg, enabled, n_generate, tick):
             )
             if not got:
                 raise ValueError("Generation needs all prefix shards")
+            truncated = len(got) >= cfg.eval.max_new_tokens and got[-1] != tok.eos_token_id
             comparisons.append(
-                dict(prompt=row.prompt_text, expected=row.response_text, output=tok.decode(got), truncated=got[-1] != tok.eos_token_id)
+                dict(
+                    prompt=row.prompt_text,
+                    expected=row.response_text,
+                    output=tok.decode(got),
+                    truncated=truncated,
+                )
             )
             backend._set_adapters_enabled(enabled)
         tick()
@@ -158,11 +165,24 @@ def score(backend, cache, rows, tok, cfg, enabled, n_generate, tick):
 
 
 def _identities(rows):
-    return {ex.prompt_text.strip() or ex.cache_key for ex in rows}
+    """Canonical template-stripped, word-normalized identities so chat-wrapped and plain prompts match."""
+    from .lab import strip_chat_wrappers
+
+    keys = set()
+    for ex in rows:
+        raw = ex.prompt_text.strip()
+        if not raw:
+            keys.add(("cache", ex.cache_key))
+            continue
+        unwrapped = strip_chat_wrappers(raw)
+        w = words(unwrapped)
+        keys.add(("words", w) if w else ("raw", " ".join(raw.casefold().split())))
+    return keys
 
 
 def evaluate(run, job, request, update, sampler):
     from .generation import Session, answer_bank, prompt_ids, supports
+    from .lab import strip_chat_wrappers
 
     cfg = RunConfig.load(run / "run_config.json")
     answers_only = request.get("answers_only", False)
@@ -210,6 +230,9 @@ def evaluate(run, job, request, update, sampler):
             timeout=3600 if request.get("answer_tokens") else 120,
             direct=request.get("direct") is True,
             on_answer=generated,
+            limit=request.get("limit"),
+            score=request.get("score", "exact"),
+            allow_paid_cloud=request.get("allow_paid_cloud") is True,
         )
         if report.get("status") not in ("ok", "completed", "success"):
             raise ValueError(
@@ -259,6 +282,11 @@ def evaluate(run, job, request, update, sampler):
     )
     sampler.backend = b
     tok = SimpleTokenizerAdapter.load(b.streamer.model_dir, b.spec.vocab_size)
+    approx_tok = isinstance(getattr(tok, "impl", None), _ByteFallbackTokenizer)
+    if approx_tok and (
+        b.spec.vocab_size > 4096 or not (Path(cfg.model).expanduser() / "config.json").is_file()
+    ):
+        raise ValueError("Missing working local tokenizer for fresh evaluation")
     ds = prepare_dataset(
         cfg.data, tok, val_data_path=cfg.val_data, max_seq_len=cfg.max_seq_len, seed=cfg.seed
     )
@@ -285,6 +313,31 @@ def evaluate(run, job, request, update, sampler):
             raise ValueError(
                 f"Independent data overlaps training or validation by {len(overlap)} prompt(s)"
             )
+        # Screen lexical/paraphrase/code leakage between independent holdout and train/val rows.
+        protected_holdout = [
+            dict(
+                question_content=strip_chat_wrappers(q.prompt_text),
+                reference=strip_chat_wrappers(q.response_text),
+            )
+            for q in questions
+            if strip_chat_wrappers(q.prompt_text)
+        ]
+        if protected_holdout:
+            corpus_prompts = [
+                strip_chat_wrappers(x.prompt_text)
+                for x in (ds.train + ds.val + questions)
+                if strip_chat_wrappers(x.prompt_text)
+            ]
+            guard = Guard(protected_holdout, corpus_prompts=corpus_prompts)
+            for idx, ex in enumerate(ds.train + ds.val, 1):
+                role = "training" if idx <= len(ds.train) else "validation"
+                r_idx = idx if idx <= len(ds.train) else idx - len(ds.train)
+                cand_q = strip_chat_wrappers(ex.prompt_text)
+                if cand_q or ex.response_text:
+                    guard.check(
+                        dict(prompt=cand_q, completion=ex.response_text),
+                        f"{role} row {r_idx}",
+                    )
         rows = questions[:n]
     else:
         rows = ds.val[:n]
@@ -302,7 +355,9 @@ def evaluate(run, job, request, update, sampler):
     gen = min(gen, len(rows))
     use_session = gen and supports(b, cfg)
     if not use_session and (answers_only or gen > 3):
-        raise ValueError("Answers-only and large generation banks require Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX")
+        raise ValueError(
+            "Answers-only and large generation banks require Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX"
+        )
     cache = None
     if answers_only:
         rows = rows[:gen]
@@ -416,7 +471,7 @@ def evaluate(run, job, request, update, sampler):
                         prompt=r.prompt_text,
                         expected=r.response_text,
                         output=tok.decode(ids),
-                        truncated=ids[-1] not in session.stop,
+                        truncated=not ids or ids[-1] not in session.stop,
                         tokens=len(ids),
                     )
                 )
@@ -426,6 +481,7 @@ def evaluate(run, job, request, update, sampler):
     return dict(
         scores=results,
         **(dict(generation=session.stats, answers_only=answers_only) if session else {}),
+        **({"approximate_tokenizer": True} if approx_tok else {}),
         dropped=dropped,
         rows=len(rows),
         overlap=bool(_identities(ds.train) & _identities(rows)),

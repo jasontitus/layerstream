@@ -86,6 +86,7 @@ class ModelSpec:
     min_safe_boundary: int = 0  # e.g., 20 for DeepSeek-V4.1 shared compressed KV boundary
     recommended_freeze_tail: int = 0  # e.g., 2 to protect final readout layers beneath lm_head
     native_quant: str | None = None  # Detected on-disk format: stq_175, exl3, mxfp4, gsq_rco, etc.
+    resolved: bool = True  # False when dimensions are heuristically estimated for an unknown model ID
 
     @property
     def is_moe(self) -> bool:
@@ -726,7 +727,72 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
             native_quant=native_quant,
         )
 
-    return ModelSpec(model_id=model_path_or_id)
+    return _heuristic_unrecognized_model_spec(model_path_or_id, is_local_dir=p.is_dir())
+
+
+def _heuristic_unrecognized_model_spec(model_path_or_id: str, *, is_local_dir: bool = False) -> ModelSpec:
+    """Best-effort size/family estimate for unknown HF repo IDs, always marked `resolved=False`."""
+    if is_local_dir:
+        return ModelSpec(model_id=model_path_or_id, resolved=False)
+    key = model_path_or_id.strip().lower()
+    m_type = "llama"
+    vocab = 128256
+    if "qwen4" in key:
+        m_type, vocab = "qwen4_moe" if "moe" in key or "-a" in key else "qwen4", 248320
+    elif "qwen3" in key:
+        m_type, vocab = "qwen3_moe" if "moe" in key or "-a" in key else "qwen3", 151936
+    elif "qwen2" in key or "qwen" in key:
+        m_type, vocab = "qwen2", 151936
+    elif "gemma" in key:
+        m_type, vocab = "gemma3", 262144
+    elif "mistral" in key or "mixtral" in key:
+        m_type, vocab = "mistral", 131072
+    elif "inkling" in key:
+        m_type, vocab = "inkling", 131072
+
+    size_match = re.search(r"(?<![a-z0-9])(\d+(?:\.\d+)?)b(?![a-z0-9])", key)
+    active_match = re.search(r"-a(\d+(?:\.\d+)?)b(?![a-z0-9])", key)
+    total_b = float(size_match.group(1)) if size_match else 8.0
+    active_b = float(active_match.group(1)) if active_match else total_b
+    if total_b <= 1.0:
+        layers, hidden, heads, kv = 24, 1024, 16, 4
+    elif total_b <= 2.5:
+        layers, hidden, heads, kv = 28, 1536, 16, 4
+    elif total_b <= 4.5:
+        layers, hidden, heads, kv = 36, 2048, 16, 4
+    elif total_b <= 10.0:
+        layers, hidden, heads, kv = 32, 4096, 32, 8
+    elif total_b <= 20.0:
+        layers, hidden, heads, kv = 48, 5120, 40, 8
+    elif total_b <= 40.0:
+        layers, hidden, heads, kv = 64, 5120, 64, 8
+    elif total_b <= 90.0:
+        layers, hidden, heads, kv = 80, 8192, 64, 8
+    else:
+        layers, hidden, heads, kv = 96, 12288, 96, 8
+    native_q: str | None = None
+    if "4bit" in key or "nf4" in key:
+        native_q = "nf4"
+    elif "fp8" in key:
+        native_q = "fp8"
+    elif "mxfp4" in key:
+        native_q = "mxfp4"
+    return ModelSpec(
+        model_id=model_path_or_id,
+        model_type=m_type,
+        num_layers=layers,
+        hidden_size=hidden,
+        intermediate_size=int(hidden * 3.5),
+        vocab_size=vocab,
+        num_attention_heads=heads,
+        num_key_value_heads=kv,
+        total_params_b=total_b,
+        active_params_b=min(total_b, active_b),
+        num_experts=64 if active_b < total_b else 0,
+        num_experts_per_tok=8 if active_b < total_b else 0,
+        native_quant=native_q,
+        resolved=False,
+    )
 
 
 @dataclass
@@ -1040,25 +1106,32 @@ class RunConfig:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RunConfig":
+        if not isinstance(data, dict):
+            raise ValueError("RunConfig data must be a mapping/dictionary")
         raw = dict(data)
-        cache_dict = raw.pop("cache", {}) or {}
-        eval_dict = raw.pop("eval", {}) or {}
+        cache_raw = raw.pop("cache", None)
+        eval_raw = raw.pop("eval", None)
+        if cache_raw is not None and not isinstance(cache_raw, dict):
+            raise ValueError("RunConfig 'cache' section must be a dictionary")
+        if eval_raw is not None and not isinstance(eval_raw, dict):
+            raise ValueError("RunConfig 'eval' section must be a dictionary")
+        cache_dict = cache_raw or {}
+        eval_dict = eval_raw or {}
+
+        run_fields = {f.name for f in dataclasses.fields(cls)} - {"cache", "eval"}
+        cache_fields = {f.name for f in dataclasses.fields(CacheConfig)}
+        eval_fields = {f.name for f in dataclasses.fields(EvalConfig)}
+
+        unknown: list[str] = [k for k in sorted(raw) if k not in run_fields]
+        unknown.extend(f"cache.{k}" for k in sorted(cache_dict) if k not in cache_fields)
+        unknown.extend(f"eval.{k}" for k in sorted(eval_dict) if k not in eval_fields)
+        if unknown:
+            raise ValueError(f"Unknown RunConfig field(s): {', '.join(unknown)}")
+
         cfg = cls(
-            **{k: v for k, v in raw.items() if k in {f.name for f in dataclasses.fields(cls)}},
-            cache=CacheConfig(
-                **{
-                    k: v
-                    for k, v in cache_dict.items()
-                    if k in {f.name for f in dataclasses.fields(CacheConfig)}
-                }
-            ),
-            eval=EvalConfig(
-                **{
-                    k: v
-                    for k, v in eval_dict.items()
-                    if k in {f.name for f in dataclasses.fields(EvalConfig)}
-                }
-            ),
+            **raw,
+            cache=CacheConfig(**cache_dict),
+            eval=EvalConfig(**eval_dict),
         )
         cfg.validate()
         return cfg

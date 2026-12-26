@@ -80,10 +80,62 @@ class Session:
         self.info = None
 
     def setup(self, backend, k, cfg):
+        from .optimizations import StepRNGStreams
+
+        if getattr(backend, "name", "") == "torch":
+            import torch
+
+            torch.manual_seed(cfg.seed)
+            if self.initial is None:
+                self.info = backend.setup_suffix(k, cfg)
+                self.initial = backend.snapshot_trainable_weights()
+                return dict(self.info, resident_reuse=False)
+
+            backend.restore_trainable_weights(self.initial)
+            backend._rng_streams = StepRNGStreams(cfg.seed)
+            backend._set_adapters_enabled(True)
+            param_groups = []
+            if getattr(backend, "_lora_params", None):
+                param_groups.append(
+                    {
+                        "name": "lora",
+                        "params": backend._lora_params,
+                        "lr": cfg.learning_rate,
+                        "weight_decay": cfg.weight_decay,
+                    }
+                )
+            if getattr(backend, "workspace_entry", None) is not None:
+                mixer_p = backend.workspace_entry.mixer_parameters()
+                gate_p = backend.workspace_entry.gate_parameters()
+                if mixer_p:
+                    param_groups.append(
+                        {
+                            "name": "entry_mixer",
+                            "params": mixer_p,
+                            "lr": cfg.learning_rate,
+                            "weight_decay": cfg.weight_decay,
+                        }
+                    )
+                if gate_p:
+                    param_groups.append(
+                        {
+                            "name": "entry_gates",
+                            "params": gate_p,
+                            "lr": cfg.learning_rate * cfg.gate_lr_mult,
+                            "weight_decay": 0.0,
+                        }
+                    )
+            backend.optimizer = torch.optim.AdamW(param_groups)
+            if hasattr(backend, "reset_geometry_state"):
+                backend.reset_geometry_state(cfg)
+            return dict(
+                self.info,
+                resident_reuse=True,
+                active_memory_gb=backend.active_memory_gb(),
+            )
+
         import mlx.optimizers as optim
         from mlx.utils import tree_map
-
-        from .optimizations import StepRNGStreams
 
         mx = backend.mx
         mx.random.seed(cfg.seed)

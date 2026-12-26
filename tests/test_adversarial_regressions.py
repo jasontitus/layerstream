@@ -512,3 +512,227 @@ def test_24gb_metal_memory_limit_enforcement_and_qwen4_hc_split(tmp_path: Path) 
         be._check_memory_limit("synthetic_limit_test")
 
 
+def test_rapid_tuning_reuse_lora_layers_warmstart_dpo_eswa_and_supervisor(tmp_path: Path, monkeypatch) -> None:
+    """Cover BUG-1..3, OPT-4..5, and Gate A #11 items 3, 5, 6 end-to-end on real Torch models."""
+    import os
+    import subprocess
+
+    from layerstream.backends.torch_backend import TorchStreamingBackend
+    from layerstream.config import CacheConfig, EvalConfig, RunConfig
+    from layerstream.data import IGNORE_INDEX, TokenizedExample
+    from layerstream.datasets import review as dataset_review
+    from layerstream.supervisor import JobSupervisor, read_run_snapshot
+    from layerstream.verify import inspect_export
+    from layerstream.warm import Session
+
+    mdir = tmp_path / "m4"
+    mdir.mkdir()
+    lcfg = LlamaConfig(
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=4,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=128,
+        tie_word_embeddings=False,
+    )
+    lcfg.save_pretrained(str(mdir))
+    torch.manual_seed(33)
+    sd = {k: v.to(torch.bfloat16).contiguous() for k, v in LlamaForCausalLM(lcfg).state_dict().items()}
+    s0 = {k: v for k, v in sd.items() if "embed" in k or "layers.0." in k or "layers.1." in k}
+    s3 = {k: v for k, v in sd.items() if k not in s0}
+    st_save(s0, str(mdir / "s0.safetensors"))
+    st_save(s3, str(mdir / "s3.safetensors"))
+    (mdir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: ("s0.safetensors" if k in s0 else "s3.safetensors") for k in sd}})
+    )
+
+    # 1. Causal TokenizedExample.supervised_tokens counts labels[1:] dynamically (safe under in-place mutation)
+    raw_ex = TokenizedExample("e0", "k0", "g0", [11, 22, 33], [11, 22, 33], "", "resp")
+    assert raw_ex.supervised_tokens == 2
+    raw_ex.labels[1] = IGNORE_INDEX
+    assert raw_ex.supervised_tokens == 1
+
+    # 2. Batched datasets.review parity with valid + invalid rows
+    mixed_rows = [
+        {"prompt": "Route ticket A", "completion": "BILLING"},
+        {"prompt": "Bad empty target", "completion": "   "},
+        {"prompt": "Route ticket B", "completion": "SUPPORT"},
+    ]
+    rev_bad = dataset_review(tmp_path, {"name": "mix", "rows": mixed_rows, "model": str(mdir), "objective": "sft", "limit": 64}, save=False)
+    assert rev_bad["issue_count"] == 1 and rev_bad["issues"][0]["row"] == 2
+
+    # 3. TorchStreamingBackend multi-trial setup_suffix reuse (gsq_rco -> bf16 -> lora_layers=[3]) + warmstart
+    be = TorchStreamingBackend(str(mdir), evict_page_cache=False)
+    cfg_rco = RunConfig(model=str(mdir), data="d.jsonl", output_dir=str(tmp_path / "o1"), backend="torch", boundary_layer=2, quant_mode="gsq_rco", rco_target_bpw=4.0, lora_rank=4)
+    info1 = be.setup_suffix(2, cfg_rco)
+    assert info1["rco_allocated_tensors"] > 0
+
+    cfg_sub = RunConfig(model=str(mdir), data="d.jsonl", output_dir=str(tmp_path / "o2"), backend="torch", boundary_layer=2, quant_mode="bf16", lora_rank=4, lora_layers=[3])
+    info2 = be.setup_suffix(2, cfg_sub)
+    assert all(k.startswith("model.layers.3.") for k in be.lora_modules)
+    assert info2["lora_sites"] > 0
+
+    # Export restricted lora_layers=[3], verify adapter_config.json metadata + MLX transposed warmstart + fail-closed copied==0
+    exp_dir = tmp_path / "exp_sub"
+    be.export_adapters(exp_dir, cfg_sub)
+    mlx_acfg = json.loads((exp_dir / "mlx_adapter" / "adapter_config.json").read_text())
+    assert mlx_acfg["boundary_layer"] == 2 and mlx_acfg["lora_layers"] == [3]
+    ws_mlx = be.warmstart_weights(exp_dir / "mlx_adapter")
+    assert ws_mlx["copied"] == len(be.lora_modules) * 2
+
+    empty_donor = tmp_path / "unmatched_donor.safetensors"
+    st_save({"unrelated.weight": torch.zeros((4, 4))}, str(empty_donor))
+    with pytest.raises(ValueError, match="matched 0 trainable tensors"):
+        be.warmstart_weights(empty_donor)
+
+    # Looped-SFT WorkspaceEntry warmstart from loop.safetensors + warm.Session Torch resident reuse
+    cfg_loop = RunConfig(model=str(mdir), data="d.jsonl", output_dir=str(tmp_path / "o3"), backend="torch", boundary_layer=2, objective="looped_sft", lora_rank=0)
+    sess = Session()
+    s_init = sess.setup(be, 2, cfg_loop)
+    assert s_init["resident_reuse"] is False and be.workspace_entry is not None
+    with torch.no_grad():
+        be.workspace_entry.gs.fill_(0.42)
+    exp_loop = tmp_path / "exp_loop"
+    be.export_adapters(exp_loop, cfg_loop)
+    s_reuse = sess.setup(be, 2, cfg_loop)
+    assert s_reuse["resident_reuse"] is True
+    assert float(be.workspace_entry.gs.abs().max().item()) < 0.1  # Restored initial weights!
+    ws_loop = be.warmstart_weights(exp_loop / "sushi_adapter")
+    assert ws_loop["copied"] >= len(list(be.workspace_entry.parameters()))
+    assert pytest.approx(float(be.workspace_entry.gs.reshape(-1)[0].item()), abs=1e-5) == 0.42
+
+    # 4. End-to-end lora_layers=[3] SFT run + inspect_export + cp -p timestamp-preserved weight-swap detection under require_cache=True
+    sft_p = tmp_path / "sft.jsonl"
+    sft_p.write_text("\n".join(json.dumps({"prompt": f"Q{i}", "completion": f"A{i}"}) for i in range(6)) + "\n")
+    r_sub = LayerStreamTrainer(
+        RunConfig(
+            model=str(mdir),
+            data=str(sft_p),
+            output_dir=str(tmp_path / "runs" / "sft_sub"),
+            backend="auto",
+            boundary_layer=2,
+            lora_rank=4,
+            lora_layers=[3],
+            steps=2,
+            batch_size=1,
+            grad_accum_steps=1,
+        )
+    ).run()
+    assert r_sub["state"] == "completed"
+    inspected = inspect_export(tmp_path / "runs" / "sft_sub")
+    assert inspected["layers"] == [3]
+
+    # Simulate `cp -p` weight modification preserving exact byte length and st_mtime_ns!
+    s3_path = mdir / "s3.safetensors"
+    orig_bytes = s3_path.read_bytes()
+    orig_st = s3_path.stat()
+    mutated = bytearray(orig_bytes)
+    mutated[-16:] = bytes(b ^ 0xFF for b in mutated[-16:])
+    s3_path.write_bytes(bytes(mutated))
+    os.utime(s3_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+    try:
+        with pytest.raises(ValueError, match="Local model weights changed"):
+            LayerStreamTrainer(
+                RunConfig(
+                    model=str(mdir),
+                    data=str(sft_p),
+                    output_dir=str(tmp_path / "runs" / "sft_tampered"),
+                    backend="torch",
+                    boundary_layer=2,
+                    require_cache=True,
+                    steps=1,
+                    cache=CacheConfig(cache_dir=r_sub["cache"]["cache_dir"]),
+                )
+            ).run()
+    finally:
+        s3_path.write_bytes(orig_bytes)
+        os.utime(s3_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    # 5. End-to-end two-phase `--cache-only` -> `--require-cache` DPO Trial 1 -> `--require-cache` DPO Trial 2 (`computed_rows == 0`)
+    dpo_p = tmp_path / "dpo.jsonl"
+    dpo_p.write_text(
+        "\n".join(json.dumps({"prompt": f"DP{i}", "chosen": f"Good {i}", "rejected": f"Bad {i}"}) for i in range(8)) + "\n"
+    )
+    dpo_cache_only = RunConfig(
+        model=str(mdir),
+        data=str(dpo_p),
+        output_dir=str(tmp_path / "runs" / "dpo_cache_only"),
+        backend="torch",
+        objective="dpo",
+        boundary_layer=2,
+        cache_only=True,
+        steps=1,
+    )
+    co_res = LayerStreamTrainer(dpo_cache_only).run()
+    assert co_res["state"] == "completed" and co_res["phase"] == "cache_ready"
+
+    dpo_c1 = RunConfig(
+        model=str(mdir),
+        data=str(dpo_p),
+        output_dir=str(tmp_path / "runs" / "dpo_t1"),
+        backend="torch",
+        objective="dpo",
+        boundary_layer=2,
+        lora_rank=4,
+        require_cache=True,
+        eigen_swa=True,
+        steps=2,
+        batch_size=1,
+        grad_accum_steps=1,
+        eval=EvalConfig(engine="builtin", eval_every_steps=2, max_eval_samples=4),
+        cache=CacheConfig(cache_dir=dpo_cache_only.cache.cache_dir),
+    )
+    dpo_r1 = LayerStreamTrainer(dpo_c1).run()
+    assert dpo_r1["state"] == "completed"
+    assert dpo_r1["eval_report"]["eigen_swa"]["gate_metric"] == "dpo_loss"
+
+    dpo_c2 = RunConfig(
+        model=str(mdir),
+        data=str(dpo_p),
+        output_dir=str(tmp_path / "runs" / "dpo_t2"),
+        backend="torch",
+        objective="dpo",
+        boundary_layer=2,
+        lora_rank=4,
+        learning_rate=2e-4,
+        require_cache=True,
+        eigen_swa=True,
+        steps=2,
+        batch_size=1,
+        grad_accum_steps=1,
+        eval=EvalConfig(engine="builtin", eval_every_steps=2, max_eval_samples=4),
+        cache=CacheConfig(cache_dir=dpo_cache_only.cache.cache_dir),
+    )
+    dpo_r2 = LayerStreamTrainer(dpo_c2).run()
+    assert dpo_r2["state"] == "completed"
+    ev_t2 = [json.loads(line) for line in (tmp_path / "runs" / "dpo_t2" / "events.jsonl").read_text().splitlines()]
+    dpo_ref_ev = next(e for e in ev_t2 if e["event"] == "dpo_refs_cached")
+    assert dpo_ref_ev["computed_rows"] == 0
+
+    # 6. JobSupervisor: step==0 Frozen base retained in val_curve, stat-cached list_runs updates, and Popen failure never leaks server PID
+    sup = JobSupervisor(tmp_path)
+    runs_before = sup.list_runs()
+    assert any(r["name"] == "dpo_t1" for r in runs_before)
+
+    ev_long_dir = tmp_path / "runs" / "long_val"
+    ev_long_dir.mkdir(parents=True)
+    (ev_long_dir / "run_config.json").write_text(json.dumps({"model": str(mdir), "steps": 10}))
+    (ev_long_dir / "status.json").write_text(json.dumps({"state": "completed", "step": 10}))
+    val_lines = [json.dumps({"ts": 1.0 + i, "event": "validation", "step": i, "nll": 3.0 - 0.1 * i}) for i in range(6)]
+    (ev_long_dir / "events.jsonl").write_text("\n".join(val_lines) + "\n")
+    snap_trunc = read_run_snapshot(ev_long_dir, max_events=3)
+    assert [v["step"] for v in snap_trunc["val_curve"]] == [0, 4, 5]
+
+    def _fail_popen(*args, **kwargs):
+        raise OSError("synthetic spawn failure")
+
+    monkeypatch.setattr(subprocess, "Popen", _fail_popen)
+    bad_out = tmp_path / "runs" / "spawn_fail"
+    with pytest.raises(OSError, match="synthetic spawn failure"):
+        sup.launch_run(RunConfig(model=str(mdir), data=str(sft_p), output_dir=str(bad_out)))
+    fail_st = json.loads((bad_out / "status.json").read_text())
+    assert fail_st["state"] == "failed" and fail_st["pid"] is None
+
+
+

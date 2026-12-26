@@ -93,6 +93,12 @@ def add_parser(sub):
     p.add_argument("--max-seq-len", type=int, default=128)
     p.add_argument("--tokens", type=int, help="Greedy answer limit, including the stop token")
     p.add_argument(
+        "--score",
+        choices=("exact", "label", "json", "number", "regex", "integer-call", "tool-call"),
+        default=None,
+        help="Grading rule (defaults to json for --skill json, tool-call for --skill tools, else exact)",
+    )
+    p.add_argument(
         "--cache-dir", type=Path, help="Reuse matching training and answer histories across runs"
     )
     p.add_argument(
@@ -101,7 +107,7 @@ def add_parser(sub):
     p.add_argument(
         "--test",
         action="store_true",
-        help="Also reveal the final test results. Use only after selecting a recipe.",
+        help="Also reveal the final test results once. Retires the test split in the workspace ledger.",
     )
     p.add_argument(
         "--plan-only", action="store_true", help="Check data and files without starting training"
@@ -109,7 +115,7 @@ def add_parser(sub):
     p.set_defaults(func=cmd_practice)
 
 
-def _pairs(base, adapted, *, normalize=str.strip):
+def _pairs(base, adapted, *, normalize=str.strip, matcher=None):
     """Pair actual predictions, counting unfinished predictions as misses."""
     if not base or len(base) != len(adapted):
         raise ValueError("Missing or unpaired responses")
@@ -126,12 +132,16 @@ def _pairs(base, adapted, *, normalize=str.strip):
             raise ValueError("The question banks differ, repeat prompts or lack reference text")
         seen.add(left["prompt"])
 
-        reference = normalize(left["expected"])
-        if reference is None:
-            raise ValueError("Invalid grading reference")
+        if matcher is not None:
+            def match(row, exp=left["expected"]):
+                return row["truncated"] is False and bool(matcher(exp, row["output"]))
+        else:
+            reference = normalize(left["expected"])
+            if reference is None:
+                raise ValueError("Invalid grading reference")
 
-        def match(row):
-            return row["truncated"] is False and normalize(row["output"]) == reference
+            def match(row, ref=reference):
+                return row["truncated"] is False and normalize(row["output"]) == ref
 
         detail.append(
             dict(
@@ -158,6 +168,9 @@ def _pairs(base, adapted, *, normalize=str.strip):
 
 
 def _dataset(args):
+    from .eval_guard import Guard, words
+    from .lab import strip_chat_wrappers
+
     splits = {}
     seen = {}
     for split in ("train", "validation", "test"):
@@ -175,16 +188,67 @@ def _dataset(args):
                 isinstance(row.get(k), str) and row[k].strip() for k in ("prompt", "completion")
             ):
                 raise ValueError(f"{split} must contain prompt/completion string pairs")
-            key = " ".join(row["prompt"].casefold().split())
-            if key in seen:
-                raise ValueError(f"Repeated prompt in {seen[key]} and {split}")
-            seen[key] = split
+            raw_key = " ".join(row["prompt"].casefold().split())
+            w_tokens = words(strip_chat_wrappers(row["prompt"]))
+            word_key = ("words", w_tokens) if w_tokens else ("raw", raw_key)
+            for key in dict.fromkeys((raw_key, word_key)):
+                if key in seen:
+                    raise ValueError(f"Repeated prompt in {seen[key]} and {split}")
+                seen[key] = split
             if any(
                 k in row
                 for k in ("messages", "conversations", "instruction", "text", "chosen", "rejected")
             ):
                 raise ValueError(f"Ambiguous prompt/completion record in {split}")
         splits[split] = rows
+
+    all_prompts = [
+        strip_chat_wrappers(r["prompt"])
+        for part in splits.values()
+        for r in part
+    ]
+    eval_rows = splits["validation"] + splits.get("test", [])
+    guard = Guard(
+        [
+            dict(
+                question_content=strip_chat_wrappers(r["prompt"]),
+                reference=r["completion"],
+                family=r.get("group_id"),
+            )
+            for r in eval_rows
+        ],
+        corpus_prompts=all_prompts,
+    )
+    for idx, r in enumerate(splits["train"], 1):
+        guard.check(
+            dict(
+                prompt=strip_chat_wrappers(r["prompt"]),
+                completion=r["completion"],
+                group_id=r.get("group_id"),
+            ),
+            f"train row {idx}",
+        )
+    if "test" in splits:
+        test_guard = Guard(
+            [
+                dict(
+                    question_content=strip_chat_wrappers(r["prompt"]),
+                    reference=r["completion"],
+                    family=r.get("group_id"),
+                )
+                for r in splits["test"]
+            ],
+            corpus_prompts=all_prompts,
+        )
+        for idx, r in enumerate(splits["validation"], 1):
+            test_guard.check(
+                dict(
+                    prompt=strip_chat_wrappers(r["prompt"]),
+                    completion=r["completion"],
+                    group_id=r.get("group_id"),
+                ),
+                f"validation row {idx}",
+            )
     return splits
 
 
@@ -209,9 +273,12 @@ def _stage(out, name, command):
 
 def run(args):
     from .config import lora_targets, resolve_model_spec, supports_direct_answers
-    from .data import SimpleTokenizerAdapter, tokenize_records
+    from .data import SimpleTokenizerAdapter, _ByteFallbackTokenizer, tokenize_records
+    from .lab import strip_chat_wrappers
     from .preflight import preflight
+    from .search import score_pairs, validate_references
     from .trainer import _atomic_write_json
+    from .use_cases import register_questions
 
     if not 1 <= args.steps or args.rank < 1 or not math.isfinite(args.lr) or args.lr <= 0:
         raise ValueError("Choose a positive rank, step count and learning rate")
@@ -238,9 +305,21 @@ def run(args):
     )
     if not 1 <= layers <= spec.num_layers or not 1 <= limit <= 128:
         raise ValueError("Choose a valid suffix and an answer budget between 1 and 128 tokens")
+    score_mode = getattr(args, "score", None) or (
+        "json"
+        if not args.data_dir and args.skill == "json"
+        else "tool-call"
+        if not args.data_dir and args.skill == "tools"
+        else "exact"
+    )
     k = spec.num_layers - layers
     splits = _dataset(args)
+    validate_references(
+        score_mode, splits["train"], splits["validation"] + splits.get("test", [])
+    )
     tok = SimpleTokenizerAdapter.load(model, spec.vocab_size)
+    if isinstance(getattr(tok, "impl", None), _ByteFallbackTokenizer):
+        raise ValueError("Choose a model with its local tokenizer for repeatable comparisons")
     total = 0
     used = 0
     identities = set()
@@ -276,6 +355,18 @@ def run(args):
         raise ValueError(" ".join(plan["compatibility"]["issues"]))
     if not plan["fits_in_memory"] or plan["boundary_layer"] != k:
         raise ValueError("Requested layers exceed the fit estimate. Review practice --plan-only.")
+
+    ledger = out.parent / ".practice-exposure.sqlite3"
+    exposed = [
+        dict(question_content=strip_chat_wrappers(r["prompt"]), family=r.get("group_id"))
+        for r in splits["train"] + splits["validation"]
+    ]
+    holdout = [
+        dict(question_content=strip_chat_wrappers(r["prompt"]), family=r.get("group_id"))
+        for r in splits.get("test", [])
+    ]
+    register_questions(ledger, exposed, holdout, finish=False)
+
     previous = None
     if args.compare:
         previous = json.loads((args.compare / "practice.json").read_text())
@@ -307,6 +398,7 @@ def run(args):
         rank=args.rank,
         lora_sites=args.lora_sites or "default",
         lr=args.lr,
+        score=score_mode,
         skill="custom" if args.data_dir else args.skill,
         seconds=times,
         cache=str(cache),
@@ -360,6 +452,8 @@ def run(args):
     summary["precache"] = json.loads((out / "status.json").read_text()).get("precache")
     summary["exports"] = training["exports"]
     for name in ("validation", "test") if args.test else ("validation",):
+        if name == "test":
+            register_questions(ledger, exposed, holdout, finish=True)
         command = [
             "eval",
             out,
@@ -379,14 +473,21 @@ def run(args):
             raise ValueError("Evaluation must cover all independent prompts")
         scores = report["scores"]
         final = scores["final"]["comparisons"]
-        summary[name] = _pairs(scores["base"]["comparisons"], final)
+        summary[name] = score_pairs(
+            scores["base"]["comparisons"],
+            final,
+            score_mode=score_mode,
+            meta_rows=splits[name],
+        )
         if previous and name == "validation":
-            summary["vs_previous"] = _pairs(old, final)
+            summary["vs_previous"] = score_pairs(
+                old, final, score_mode=score_mode, meta_rows=splits[name]
+            )
         _atomic_write_json(out / "practice.json", summary)
         for key in [name] + (["vs_previous"] if previous and name == "validation" else []):
             r = summary[key]
             print(
-                f"{key}   {r['before']} → {r['after']} of {r['questions']} completed exact matches, "
+                f"{key}   {r['before']} → {r['after']} of {r['questions']} completed matches, "
                 f"{r['wins']} gained, {r['regressions']} lost, {r['capped_before']} → {r['capped_after']} capped"
             )
     print(out / "practice.json")

@@ -1,4 +1,4 @@
-"""Opt-in, write-only deployment feedback and local Studio review."""
+"""Opt-in, write-only deployment feedback and local Studio/CLI review."""
 
 from __future__ import annotations
 
@@ -146,7 +146,12 @@ def _list(db):
             (site["deployment"], 2 * WINDOW),
         ).fetchall()
         n = max(1, len(rows) // 2)
-        sites.append(dict(site, recent=_window(rows[:n]), prior=_window(rows[n : 2 * n])))
+        recent = _window(rows[:n])
+        prior = _window(rows[n : 2 * n])
+        entry = dict(site, recent=recent, prior=prior)
+        if recent and prior:
+            entry["pass_delta_pct"] = round(recent["pass_pct"] - prior["pass_pct"], 2)
+        sites.append(entry)
     pending = db.execute("""SELECT id,created,deployment FROM events
         WHERE status='pending' ORDER BY id LIMIT 100""")
     return dict(sites=sites, pending=[dict(r) for r in pending])
@@ -212,6 +217,39 @@ def _serve(args):
         server.serve_forever()
 
 
+def _cmd_feedback(args):
+    from .supervisor import JobSupervisor
+
+    try:
+        ws = Path(args.workspace).expanduser().resolve(strict=True)
+        sup = JobSupervisor(ws)
+        op = args.feedback_op
+        if op == "list":
+            res = handle(sup, "list", {})
+        elif op == "open":
+            res = handle(sup, "open", dict(id=int(args.id)))
+        elif op == "review":
+            res = handle(
+                sup,
+                "review",
+                dict(
+                    id=int(args.id),
+                    kind=args.kind,
+                    reviewer=args.reviewer,
+                    answer=args.answer,
+                ),
+            )
+        elif op == "export":
+            res = lab.handle(sup, "export", dict(kind=args.kind))
+        else:
+            raise ValueError(f"Unknown feedback command {op!r}")
+        print(json.dumps(res, ensure_ascii=False, allow_nan=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"error": str(exc)}))
+        return 1
+
+
 def add_commands(sub):
     parser = sub.add_parser("collect-feedback", help="Collect deployment ratings for local review")
     parser.add_argument("--workspace", default=".")
@@ -224,3 +262,27 @@ def add_commands(sub):
         "--allow-text", action="store_true", help="Allow explicitly shared failed examples"
     )
     parser.set_defaults(func=_serve)
+
+    fb = sub.add_parser(
+        "feedback", help="Inspect, review, and export local failure feedback into tuning datasets (JSON)"
+    )
+    fb.add_argument("--workspace", default=".")
+    fb_sub = fb.add_subparsers(dest="feedback_op", required=True)
+
+    fb_list = fb_sub.add_parser("list", help="List deployment pass-rate trends and pending failures")
+    fb_list.set_defaults(func=_cmd_feedback)
+
+    fb_open = fb_sub.add_parser("open", help="Inspect a pending failure prompt and response")
+    fb_open.add_argument("id", type=int)
+    fb_open.set_defaults(func=_cmd_feedback)
+
+    fb_rev = fb_sub.add_parser("review", help="Convert a pending failure into SFT, DPO, regression, or dismiss")
+    fb_rev.add_argument("id", type=int)
+    fb_rev.add_argument("--kind", required=True, choices=("dismiss", "sft", "dpo", "regression"))
+    fb_rev.add_argument("--reviewer", default="cli")
+    fb_rev.add_argument("--answer", default="")
+    fb_rev.set_defaults(func=_cmd_feedback)
+
+    fb_exp = fb_sub.add_parser("export", help="Export reviewed SFT, DPO, or regression examples to JSONL")
+    fb_exp.add_argument("--kind", required=True, choices=("sft", "dpo", "regression"))
+    fb_exp.set_defaults(func=_cmd_feedback)

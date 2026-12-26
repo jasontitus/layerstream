@@ -61,9 +61,37 @@ def _pid_alive(pid: int | None) -> bool:
         return False
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=256)
 def _journal(path):
     return Journal()
+
+
+_JSON_META_LOCK = threading.Lock()
+_JSON_META_CACHE: dict[Path, tuple[int, int, Any]] = {}
+
+
+def _cached_json_file(path: Path, default: Any = None, *, extract_key: str | None = None) -> Any:
+    """Stat-keyed `(st_mtime_ns, st_size)` JSON reader avoiding O(N) re-parses in `list_runs()`."""
+    try:
+        st = path.stat()
+    except OSError:
+        return default
+    sig = (st.st_mtime_ns, st.st_size)
+    cache_key = (path, extract_key) if extract_key is not None else path
+    with _JSON_META_LOCK:
+        hit = _JSON_META_CACHE.get(cache_key)
+        if hit is not None and hit[0] == sig[0] and hit[1] == sig[1]:
+            val = hit[2]
+            return dict(val) if isinstance(val, dict) else val
+    parsed = json_file(path, None)
+    if parsed is None:
+        return default
+    stored = parsed.get(extract_key) if (extract_key is not None and isinstance(parsed, dict)) else parsed
+    with _JSON_META_LOCK:
+        if len(_JSON_META_CACHE) > 2048:
+            _JSON_META_CACHE.clear()
+        _JSON_META_CACHE[cache_key] = (sig[0], sig[1], stored)
+    return dict(stored) if isinstance(stored, dict) else stored
 
 
 def tail(path):
@@ -75,8 +103,12 @@ def tail(path):
         return ""
 
 
-def _state(run):
-    st = json_file(run / "status.json", {"state": "unknown"})
+def _state(run, *, use_stat_cache: bool = False):
+    st = (
+        _cached_json_file(run / "status.json", {"state": "unknown"})
+        if use_stat_cache
+        else json_file(run / "status.json", {"state": "unknown"})
+    )
     node = st.get("node")
     live = st.get("state") in LIVE
     if node and node != "local":
@@ -143,6 +175,15 @@ def read_run_snapshot(run_dir: str | Path, max_events: int = 400) -> dict[str, A
         and source.name == json_file(source / "manifest.json", {}).get("version")
     ):
         test_path = source / "test.jsonl"
+    all_vals = [e for e in events if e.get("event") == "validation"]
+    val_curve = all_vals[-max_events:] if max_events > 0 else []
+    if (
+        max_events > 0
+        and all_vals
+        and all_vals[0].get("step") == 0
+        and (not val_curve or val_curve[0].get("step") != 0)
+    ):
+        val_curve = [all_vals[0], *val_curve[-(max_events - 1) :]] if max_events > 1 else [all_vals[0]]
     return dict(
         bank=json_file(rdir / "questions.json"),
         run_dir=str(rdir),
@@ -153,7 +194,7 @@ def read_run_snapshot(run_dir: str | Path, max_events: int = 400) -> dict[str, A
         plan=json_file(rdir / "fit_plan.json", status.get("plan")),
         eval_report=json_file(rdir / "eval_report.json", status.get("eval_report")),
         train_curve=[e for e in events if e.get("event") == "train_step"][-max_events:],
-        val_curve=[e for e in events if e.get("event") == "validation"][-max_events:],
+        val_curve=val_curve,
         recent_events=events[-80:],
         log_tail=tail(rdir / "worker.log"),
         telemetry=history(events, samples, status, cfg, start, max(peak, sample_peak)),
@@ -286,18 +327,29 @@ class JobSupervisor:
             job = run / "evaluations" / name
             job.mkdir(parents=True)
             record = dict(
-                id=name, request=request, created=time.time(), state="initializing", pid=os.getpid()
+                id=name, request=request, created=time.time(), state="initializing", pid=None
             )
             _atomic_write_json(job / "status.json", record)
-            with (job / "worker.log").open("a") as log:
-                proc = subprocess.Popen(
-                    [sys.executable, "-m", "layerstream.studio_eval", str(job)],
-                    cwd=self.workspace_dir,
-                    env=_worker_env(),
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
+            try:
+                with (job / "worker.log").open("a") as log:
+                    proc = subprocess.Popen(
+                        [sys.executable, "-m", "layerstream.studio_eval", str(job)],
+                        cwd=self.workspace_dir,
+                        env=_worker_env(),
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        start_new_session=True,
+                    )
+            except Exception as exc:
+                record.update(state="failed", error=str(exc))
+                _atomic_write_json(job / "status.json", record)
+                raise
+
+            cur_job_st = json_file(job / "status.json", record)
+            if not cur_job_st.get("pid"):
+                cur_job_st["pid"] = proc.pid
+                _atomic_write_json(job / "status.json", cur_job_st)
+            record["pid"] = proc.pid
 
             if launch:
                 self._serving_jobs.add(job)
@@ -320,38 +372,111 @@ class JobSupervisor:
             return dict(id=name, pid=proc.pid)
 
     def list_runs(self) -> list[dict[str, Any]]:
-        found: set[Path] = set()
-        for search_root in (self.runs_root,):
-            if not search_root.is_dir():
-                continue
-            for sf in search_root.glob("*/run_config.json"):
-                if not sf.parent.is_symlink() and not sf.parent.name.startswith("."):
-                    try:
-                        found.add(self.studio_run(sf.parent))
-                    except ValueError:
-                        continue
+        import stat as _stat
 
-        items: list[dict[str, Any]] = []
-        for rdir in sorted(found, key=lambda p: p.stat().st_mtime, reverse=True):
-            st, alive = _state(rdir)
-            cfg = json_file(rdir / "run_config.json", {})
-            items.append(
-                {
-                    "run_dir": str(rdir),
-                    "name": rdir.name,
-                    "bank_id": json_file(rdir / "questions.json", {}).get("id"),
-                    "state": st.get("state", "unknown"),
-                    "phase": st.get("phase", ""),
-                    "model": st.get("model") or cfg.get("model", ""),
-                    "objective": st.get("objective") or cfg.get("objective", "sft"),
-                    "step": st.get("step", 0),
-                    "total_steps": st.get("total_steps") or cfg.get("steps", 0),
-                    "best_val_nll": st.get("best_val_nll"),
-                    "updated_at": st.get("updated_at", rdir.stat().st_mtime),
-                    "alive": alive,
-                    "node": st.get("node") or "local",
-                }
+        if not self.runs_root.is_dir() or self.runs_root.is_symlink():
+            return []
+
+        control_names = (
+            "run_config.json",
+            "status.json",
+            "worker.log",
+            "stop.request",
+            "evaluations",
+            "checkpoints",
+        )
+        found: list[tuple[int, float, Path, tuple[int, int], tuple[int, int] | None, tuple[int, int] | None]] = []
+        try:
+            entries = list(os.scandir(self.runs_root))
+        except OSError:
+            return []
+
+        for entry in entries:
+            ename = entry.name
+            if ename.startswith(".") or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            rdir_str = entry.path
+            try:
+                cfg_lst = os.lstat(f"{rdir_str}/run_config.json")
+            except OSError:
+                continue
+            if not _stat.S_ISREG(cfg_lst.st_mode):
+                continue
+            bad_link = False
+            st_sig: tuple[int, int] | None = None
+            for cname in control_names[1:]:
+                try:
+                    clst = os.lstat(f"{rdir_str}/{cname}")
+                except OSError:
+                    continue
+                if _stat.S_ISLNK(clst.st_mode):
+                    bad_link = True
+                    break
+                if cname == "status.json" and _stat.S_ISREG(clst.st_mode):
+                    st_sig = (clst.st_mtime_ns, clst.st_size)
+            if bad_link:
+                continue
+            q_sig: tuple[int, int] | None = None
+            try:
+                qlst = os.lstat(f"{rdir_str}/questions.json")
+                if _stat.S_ISREG(qlst.st_mode):
+                    q_sig = (qlst.st_mtime_ns, qlst.st_size)
+            except OSError:
+                pass
+            try:
+                dir_st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            found.append(
+                (
+                    dir_st.st_mtime_ns,
+                    dir_st.st_mtime,
+                    Path(rdir_str),
+                    (cfg_lst.st_mtime_ns, cfg_lst.st_size),
+                    st_sig,
+                    q_sig,
+                )
             )
+
+        found.sort(key=lambda item: item[0], reverse=True)
+        items: list[dict[str, Any]] = []
+        for _, mtime, rdir, cfg_sig, st_sig, q_sig in found:
+            row_cache_key = ("__run_row__", rdir)
+            combined_sig = (cfg_sig, st_sig, q_sig)
+            cached_row: dict[str, Any] | None = None
+            with _JSON_META_LOCK:
+                hit = _JSON_META_CACHE.get(row_cache_key)
+                if hit is not None and hit[0] == combined_sig:
+                    cached_row = dict(hit[2])
+
+            if cached_row is not None and cached_row.get("state") not in LIVE:
+                items.append(cached_row)
+                continue
+
+            st, alive = _state(rdir, use_stat_cache=True)
+            cfg = _cached_json_file(rdir / "run_config.json", {})
+            bank_id = _cached_json_file(rdir / "questions.json", None, extract_key="id") if q_sig is not None else None
+            row = {
+                "run_dir": str(rdir),
+                "name": rdir.name,
+                "bank_id": bank_id,
+                "state": st.get("state", "unknown"),
+                "phase": st.get("phase", ""),
+                "model": st.get("model") or cfg.get("model", ""),
+                "objective": st.get("objective") or cfg.get("objective", "sft"),
+                "step": st.get("step", 0),
+                "total_steps": st.get("total_steps") or cfg.get("steps", 0),
+                "best_val_nll": st.get("best_val_nll"),
+                "updated_at": st.get("updated_at", mtime),
+                "alive": alive,
+                "node": st.get("node") or "local",
+            }
+            if row["state"] not in LIVE:
+                with _JSON_META_LOCK:
+                    if len(_JSON_META_CACHE) > 2048:
+                        _JSON_META_CACHE.clear()
+                    _JSON_META_CACHE[row_cache_key] = (combined_sig, 0, dict(row))
+            items.append(row)
         return items
 
     def launch_run(self, config: RunConfig, *, resume: bool = False) -> dict[str, Any]:
@@ -370,16 +495,14 @@ class JobSupervisor:
                     raise RuntimeError(f"Run at {out_dir} is already active (PID {st.get('pid')})")
 
             cfg_path = config.save(out_dir / "run_config.json")
-            _atomic_write_json(
-                existing_status,
-                dict(
-                    state="initializing",
-                    phase="launching",
-                    node="local",
-                    updated_at=time.time(),
-                    pid=os.getpid(),
-                ),
+            init_status = dict(
+                state="initializing",
+                phase="launching",
+                node="local",
+                updated_at=time.time(),
+                pid=None,
             )
+            _atomic_write_json(existing_status, init_status)
             log_path = out_dir / "worker.log"
             cmd = [
                 sys.executable,
@@ -392,16 +515,31 @@ class JobSupervisor:
             if resume:
                 cmd.append("--resume")
 
-            with log_path.open("a", encoding="utf-8") as log_fh:
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    cwd=str(self.workspace_dir),
-                    env=_worker_env(),
-                    start_new_session=True,
+            try:
+                with log_path.open("a", encoding="utf-8") as log_fh:
+                    proc = subprocess.Popen(
+                        cmd,
+                        stdout=log_fh,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        cwd=str(self.workspace_dir),
+                        env=_worker_env(),
+                        start_new_session=True,
+                    )
+            except Exception as exc:
+                init_status.update(
+                    state="failed",
+                    phase="error",
+                    error=str(exc),
+                    updated_at=time.time(),
                 )
+                _atomic_write_json(existing_status, init_status)
+                raise
+
+            cur_st = json_file(existing_status, init_status)
+            if not cur_st.get("pid"):
+                cur_st["pid"] = proc.pid
+                _atomic_write_json(existing_status, cur_st)
             self._children[str(out_dir)] = proc
 
             def watch():

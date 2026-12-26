@@ -70,15 +70,42 @@ def load_suite(path):
         ):
             raise ValueError(f"Duplicate question, invalid split or shared family at row {i}")
         kind = rec["kind"]
-        if kind not in ("exact", "contains", "number", "json"):
-            raise ValueError("Use exact, contains, number or json grading")
-        if kind == "number" and (
-            not -1e100 <= float(rec["reference"]) <= 1e100
-            or not 0 <= float(rec.get("tolerance", 0)) <= 1e100
-        ):
-            raise ValueError("Invalid numeric rule")
-        if kind == "json" and not any(k.strip() for k in rec["reference"].split(",")):
-            raise ValueError("Specify JSON keys")
+        if kind not in ("exact", "label", "contains", "number", "json", "json_subset", "regex", "tool_call"):
+            raise ValueError("Use exact, label, contains, number, json, json_subset, regex or tool_call grading")
+        if kind == "number":
+            try:
+                ref_num = float(rec["reference"])
+                tol_num = float(rec.get("tolerance", 0))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("Invalid numeric rule") from exc
+            if not -1e100 <= ref_num <= 1e100 or not 0 <= tol_num <= 1e100:
+                raise ValueError("Invalid numeric rule")
+        if kind == "json":
+            ref_trim = rec["reference"].strip()
+            if ref_trim.startswith(("{", "[")):
+                from .lab import _json
+
+                _json(ref_trim)
+            elif not any(k.strip() for k in rec["reference"].split(",")):
+                raise ValueError("Specify JSON keys or a reference JSON object/array")
+        if kind == "json_subset":
+            from .lab import _json
+
+            parsed_ref = _json(rec["reference"].strip())
+            if not isinstance(parsed_ref, dict) or not parsed_ref:
+                raise ValueError("Specify a non-empty JSON object for json_subset")
+        if kind == "regex":
+            import re as _re
+
+            try:
+                _re.compile(rec["reference"])
+            except _re.error as exc:
+                raise ValueError("Invalid regex pattern") from exc
+        if kind == "tool_call":
+            from .lab import parse_tool_call
+
+            if parse_tool_call(rec["reference"]) is None:
+                raise ValueError("Invalid tool_call reference")
         seen.add(words(rec["id"]))
         prompts.add(key)
         rows.append(
@@ -89,7 +116,7 @@ def load_suite(path):
                 reference=rec["reference"],
                 use_case=rec["use_case"],
                 split=split,
-                rule={k: rec[k] for k in ("kind", "reference", "tolerance") if k in rec},
+                rule={k: rec[k] for k in ("kind", "reference", "tolerance", "subset") if k in rec},
             )
         )
     dev, hold = ([q for q in rows if q["split"] == s] for s in ("dev", "holdout"))
@@ -121,12 +148,13 @@ def measure(rows, base, after):
         grouped[case].append(row["question_id"])
     report = []
     for case, questions in grouped.items():
-        passed = failed = unfinished = gains = losses = changed = 0
+        base_passed = passed = failed = unfinished = gains = losses = changed = 0
         completed_pass = lost_to_limit = 0
         for key in questions:
             orig, curr = base[key], after[key]
             won = curr["grade"].startswith("passed")
             prior = orig["grade"].startswith("passed")
+            base_passed += prior
             passed += won
             failed += not won and curr["grade"] != "unfinished"
             unfinished += curr["grade"] == "unfinished"
@@ -147,6 +175,7 @@ def measure(rows, base, after):
                 pass_to_cap=lost_to_limit,
                 wins=gains,
                 regressions=losses,
+                net_passed_delta=passed - base_passed,
                 changed=changed,
             )
         )

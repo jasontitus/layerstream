@@ -262,3 +262,42 @@ def test_audit_hardening_bounds_unaligned_and_mach_probe():
     with pytest.raises(ValueError, match="alias"):
         cblas_lora_dw_accum_np(x8, x8, x8, x8, 1.0, same, same)
 
+
+def test_cross_platform_simd_lscache_quantizers_zero_bit_diff(monkeypatch):
+    """Verify Linux AVX2 / macOS NEON C11 quantizers match pure NumPy reference bit-for-bit across all edge cases."""
+    from layerstream.cpu_accel import (
+        compile_cpu_accel,
+        fast_host_memory_gb,
+        is_neon_codec_enabled,
+        neon_quantize_activation_block,
+    )
+
+    if sys.platform in ("darwin", "linux"):
+        shlib = compile_cpu_accel()
+        assert shlib is not None and shlib.is_file()
+        probe = fast_host_memory_gb()
+        assert probe is not None and probe[0] > 0.1 and probe[1] >= 0.0
+        assert is_neon_codec_enabled() is True
+
+    rng = np.random.default_rng(2027)
+    for shape in ((17, 4, 66), (513, 1537), (64, 2048)):
+        x = (rng.standard_normal(shape) * 140.0).astype(np.float32)
+        flat = x.reshape(-1)
+        flat[0] = np.nan
+        flat[1] = np.inf
+        flat[2] = -np.inf
+        flat[3] = 0.0
+        flat[4] = -0.0
+        for mode in ("fp8", "int4", "bf16"):
+            monkeypatch.setenv("LAYERSTREAM_NEON_CODEC", "0")
+            assert is_neon_codec_enabled() is False
+            ref_bytes, ref_meta = quantize_activation_block(x, mode=mode, group_size=32)
+
+            monkeypatch.setenv("LAYERSTREAM_NEON_CODEC", "1")
+            got_res = neon_quantize_activation_block(x, mode=mode, group_size=32)
+            assert got_res is not None
+            got_bytes, got_meta = got_res
+            assert got_meta == ref_meta
+            assert got_bytes == ref_bytes
+
+
