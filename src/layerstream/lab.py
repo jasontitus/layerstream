@@ -89,31 +89,153 @@ def _json(value):
     return json.loads(value, parse_constant=_invalid_constant)
 
 
+def _canonical_literal(val):
+    if isinstance(val, bool):
+        return ("bool", val)
+    if isinstance(val, int):
+        return ("int", val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError("Non-finite float literal")
+        return ("float", val)
+    if isinstance(val, str):
+        return ("str", val)
+    if val is None:
+        return ("none", None)
+    if isinstance(val, (list, tuple)):
+        return ("seq", tuple(_canonical_literal(x) for x in val))
+    if isinstance(val, dict):
+        return ("map", tuple(sorted((str(k), _canonical_literal(v)) for k, v in val.items())))
+    raise ValueError("Unsupported literal")
+
+
+def _json_subset_match(expected_obj, actual_obj):
+    if isinstance(expected_obj, dict):
+        if not isinstance(actual_obj, dict):
+            return False
+        return all(
+            k in actual_obj and _json_subset_match(v, actual_obj[k])
+            for k, v in expected_obj.items()
+        )
+    if isinstance(expected_obj, list):
+        if not isinstance(actual_obj, list) or len(expected_obj) != len(actual_obj):
+            return False
+        return all(_json_subset_match(a, b) for a, b in zip(expected_obj, actual_obj))
+    return _canonical_literal(expected_obj) == _canonical_literal(actual_obj)
+
+
+def parse_tool_call(text):
+    """Parse a single literal call like `dispatch(101, queue='PAY')` as data without code execution."""
+    import ast
+
+    if not isinstance(text, str) or not text.strip() or len(text) > 16000:
+        return None
+    try:
+        expr = ast.parse(text.strip(), mode="eval").body
+    except (SyntaxError, ValueError, RecursionError):
+        return None
+    if not isinstance(expr, ast.Call) or any(isinstance(a, ast.Starred) for a in expr.args):
+        return None
+    parts = []
+    cur = expr.func
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    parts.append(cur.id)
+    fn_name = ".".join(reversed(parts))
+    if any(kw.arg is None for kw in expr.keywords):
+        return None
+    kw_names = [kw.arg for kw in expr.keywords]
+    if len(set(kw_names)) != len(kw_names):
+        return None
+    try:
+        pos = tuple(_canonical_literal(ast.literal_eval(a)) for a in expr.args)
+        kws = tuple(
+            sorted((kw.arg, _canonical_literal(ast.literal_eval(kw.value))) for kw in expr.keywords)
+        )
+    except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+        return None
+    return fn_name, pos, kws
+
+
 def grade(output, rule):
     """Grade generated text, separate from teacher-forced question-bank metrics."""
     kind = rule.get("kind", "none")
     if kind == "none":
         return None
-    answer = _text(output, 32000)
+    if not isinstance(output, str):
+        raise ValueError("Expected string output")
     expected = _text(rule.get("reference", ""), required=kind not in ("json", "judge"))
+    # Validate rule syntax before returning early on empty/overlong candidate text.
+    if kind == "number":
+        delta = _number(rule.get("tolerance", 0), 0, 1e100)
+        value = _number(expected, -1e100, 1e100)
+    elif kind == "json_subset":
+        ref_json = _json(expected)
+        if not isinstance(ref_json, dict):
+            raise ValueError("json_subset reference must be a JSON object")
+    elif kind == "regex":
+        try:
+            pattern = re.compile(expected)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex rule: {exc}") from exc
+    elif kind == "tool_call":
+        ref_call = parse_tool_call(expected)
+        if ref_call is None:
+            raise ValueError("Invalid tool_call reference")
+    elif kind not in ("exact", "label", "contains", "json", "judge"):
+        raise ValueError("Unknown grading rule")
+
+    answer = output.strip()
+    if not answer:
+        return dict(passed=False, reason="empty")
+    if len(answer) > 32000:
+        return dict(passed=False, reason="overlong")
+
     if kind == "exact":
         passed = answer == expected
+    elif kind == "label":
+        passed = "\n" not in answer and answer.strip("\"'`").casefold() == expected.strip("\"'`").casefold()
     elif kind == "contains":
         passed = expected.casefold() in answer.casefold()
     elif kind == "number":
-        delta = _number(rule.get("tolerance", 0), 0, 1e100)
-        value = _number(expected, -1e100, 1e100)
         try:
             passed = abs(_number(answer, -1e100, 1e100) - value) <= delta
         except ValueError:
             passed = False
     elif kind == "json":
-        keys = [k.strip() for k in expected.split(",") if k.strip()]
+        ref_trimmed = expected.strip()
+        is_json_value = ref_trimmed.startswith(("{", "["))
+        ref_obj = None
+        if is_json_value:
+            try:
+                ref_obj = _json(ref_trimmed)
+            except ValueError:
+                is_json_value = False
         try:
             obj = _json(answer)
-            passed = isinstance(obj, dict) and all(k in obj for k in keys)
+            if is_json_value:
+                if rule.get("subset") is True:
+                    passed = _json_subset_match(ref_obj, obj)
+                else:
+                    passed = _canonical_literal(obj) == _canonical_literal(ref_obj)
+            else:
+                keys = [k.strip() for k in expected.split(",") if k.strip()]
+                passed = isinstance(obj, dict) and all(k in obj for k in keys)
         except ValueError:
             passed = False
+    elif kind == "json_subset":
+        try:
+            obj = _json(answer)
+            passed = isinstance(obj, dict) and _json_subset_match(ref_json, obj)
+        except ValueError:
+            passed = False
+    elif kind == "regex":
+        passed = bool(pattern.search(answer))
+    elif kind == "tool_call":
+        passed = parse_tool_call(answer) == ref_call
     elif kind == "judge":
         rubric = _text(rule["rubric"], 4000)
         payload = {"question": _text(rule["prompt"]), "candidate": answer, "reference": expected}
@@ -133,9 +255,75 @@ def grade(output, rule):
         if not isinstance(result, dict) or type(result.get("passed")) is not bool:
             raise ValueError("Judge must return a JSON object containing boolean passed")
         return dict(passed=result["passed"], reason=_text(result["reason"], 4000))
-    else:
-        raise ValueError("Unknown grading rule")
     return dict(passed=passed)
+
+
+_WRAPPER_PATTERNS = (
+    re.compile(
+        r"(?:<\|im_start\|>user|<\|user\|>)\n(.*?)(?:<\|im_end\|>|\n<\|(?:im_start\|>)?(?:user|assistant|tool|system)\|?>|$)",
+        re.S,
+    ),
+    re.compile(r"<\|message_user\|><\|content_text\|>(.*?)(?:<\|end_message\|>|$)", re.S),
+    re.compile(r"<｜User｜>(.*?)(?:<｜Assistant｜>|$)", re.S),
+    re.compile(r"<\|start_header_id\|>user<\|end_header_id\|>\s*(.*?)(?:<\|eot_id\|>|$)", re.S),
+    re.compile(r"\[INST\]\s*(.*?)\s*\[/INST\]", re.S),
+)
+_ALPACA_RE = re.compile(
+    r"### Instruction:\s*(.*?)(?:\n+### Input:\s*(.*?))?(?:\n+### Response:|$)", re.S
+)
+_AUTOTUNE_DIRECTIVES = ("Reply with just the label.\n", "Return only compact JSON.\n")
+
+
+def extract_user_turns(value: str) -> list[str]:
+    """Extract inner user turns across ChatML/Qwen4, Inkling-2-Mini, DeepSeek-V4.1, Llama, and Alpaca."""
+    if not isinstance(value, str) or not value:
+        return []
+    turns: list[str] = []
+    for pat in _WRAPPER_PATTERNS:
+        for m in pat.finditer(value):
+            inner = m.group(1).strip()
+            if inner:
+                turns.append(inner)
+    for m in _ALPACA_RE.finditer(value):
+        inst = (m.group(1) or "").strip()
+        inp = (m.group(2) or "").strip()
+        if inst:
+            turns.append(inst)
+        if inp:
+            turns.append(inp)
+        if inst and inp:
+            turns.append(f"{inst}\n{inp}")
+    return turns
+
+
+def strip_chat_wrappers(value: str, *, instructions: tuple[str, ...] = ()) -> str:
+    """Return unwrapped user question text with template delimiters and known task prefixes removed."""
+    if not isinstance(value, str):
+        return ""
+    alpaca_match = _ALPACA_RE.search(value)
+    if alpaca_match:
+        inst = (alpaca_match.group(1) or "").strip()
+        inp = (alpaca_match.group(2) or "").strip()
+        cur = f"{inst}\n{inp}".strip() if (inst and inp) else (inp or inst)
+    else:
+        turns = extract_user_turns(value)
+        cur = turns[-1] if turns else value.strip()
+    for inst in instructions:
+        if inst and cur.startswith(inst):
+            rest = cur[len(inst) :].lstrip()
+            if rest:
+                cur = rest
+    for marker in _AUTOTUNE_DIRECTIVES:
+        if marker in cur:
+            after = cur.split(marker, 1)[1].strip()
+            if after:
+                cur = after
+    for suffix in ("\nAnswer:", "\nReply with just the label.", "\nReturn only compact JSON."):
+        if cur.endswith(suffix):
+            trimmed = cur[: -len(suffix)].strip()
+            if trimmed:
+                cur = trimmed
+    return cur.strip()
 
 
 def _prompt(value):
@@ -143,22 +331,59 @@ def _prompt(value):
     return hashlib.sha256(" ".join(value.casefold().split()).encode()).digest()
 
 
-def _prompts(row):
+def _word_prompt(value):
+    from .eval_guard import words
+
+    w = words(value)
+    if not w:
+        return None
+    return hashlib.sha256(("words:" + " ".join(w)).encode()).digest()
+
+
+def _fingerprints_for_text(value: str, *, instructions: tuple[str, ...] = ()):
+    if not isinstance(value, str) or not value.strip():
+        return
+    candidates = [value, strip_chat_wrappers(value, instructions=instructions), *extract_user_turns(value)]
+    for inst in instructions:
+        if inst:
+            for c in list(candidates):
+                if c.startswith(inst):
+                    rest = c[len(inst) :].lstrip()
+                    if rest:
+                        candidates.append(rest)
+    for marker in _AUTOTUNE_DIRECTIVES:
+        for c in list(candidates):
+            if marker in c:
+                after = c.split(marker, 1)[1].strip()
+                if after:
+                    candidates.append(after)
+    for cand in dict.fromkeys(candidates):
+        if not cand.strip():
+            continue
+        yield _prompt(cand)
+        wp = _word_prompt(cand)
+        if wp is not None:
+            yield wp
+
+
+def _prompts(row, *, instructions: tuple[str, ...] = ()):
     for key in ("messages", "conversations", "chosen"):
         if isinstance(row.get(key), list):
             for turn in row[key]:
-                if turn.get("role", turn.get("from")) in ("user", "human"):
-                    yield _prompt(turn.get("content", turn.get("value", "")))
+                if isinstance(turn, dict) and turn.get("role", turn.get("from")) in ("user", "human"):
+                    yield from _fingerprints_for_text(
+                        turn.get("content", turn.get("value", "")),
+                        instructions=instructions,
+                    )
     for key in ("question", "prompt", "instruction", "input", "text"):
         value = row.get(key)
         if isinstance(value, str):
-            yield _prompt(value)
-            for match in re.finditer(
-                r"(?:<\|im_start\|>user|<\|user\|>)\n(.*?)(?:<\|im_end\|>|\n<\|assistant\|>|$)",
-                value,
-                re.S,
-            ):
-                yield _prompt(match.group(1))
+            yield from _fingerprints_for_text(value, instructions=instructions)
+    if isinstance(row.get("instruction"), str) and isinstance(row.get("input"), str):
+        inst = row["instruction"].strip()
+        inp = row["input"].strip()
+        if inst and inp:
+            yield from _fingerprints_for_text(f"{inst}\n{inp}", instructions=instructions)
 
 
 def _held_rows(path):
@@ -175,32 +400,59 @@ def _protected(supervisor, *, independent_only=False):
     """Collect actual held-out prompts. Do not send any of them to the client."""
     result = set()
     workspace = supervisor.workspace_dir
-    files = set()
+    files: dict[Path, tuple[str, ...]] = {}
     splits = ("test",) if independent_only else ("val", "test")
+
+    def add_file(p: Path, insts: tuple[str, ...] = ()):
+        if p.is_file() and not p.is_symlink():
+            prev = files.get(p, ())
+            files[p] = tuple(dict.fromkeys([*prev, *insts]))
+
     for item in datasets.library(workspace):
-        files.update(Path(item["paths"][name]) for name in splits)
+        for name in splits:
+            add_file(Path(item["paths"][name]))
     for run in supervisor.list_runs():
         root = Path(run["run_dir"])
         if not independent_only:
             for row in json_file(root / "questions.json", {}).get("rows", []):
                 result.update(_prompts(row))
         for path in (root / f"{s}.jsonl" for s in splits):
-            if path.is_file():
-                files.add(path)
+            add_file(path)
         cfg = json_file(root / "run_config.json", {})
         if cfg.get("val_data") and not independent_only:
-            path = workspace / Path(cfg["val_data"]).expanduser()
-            if path.exists():
-                files.add(path)
+            add_file(workspace / Path(cfg["val_data"]).expanduser())
         for status in (root / "evaluations").glob("*/status.json"):
             dataset = (json_file(status, {}).get("request") or {}).get("dataset")
             if dataset:
-                path = workspace / Path(dataset).expanduser()
-                if path.exists():
-                    files.add(path)
-    for path in files:
+                add_file(workspace / Path(dataset).expanduser())
+
+    autotune_root = workspace / "runs" / "autotune"
+    if autotune_root.is_dir() and not autotune_root.is_symlink():
+        for plan_file in autotune_root.glob("*/plan.json"):
+            if plan_file.is_symlink():
+                continue
+            folder = plan_file.parent
+            plan = json_file(plan_file, {})
+            insts = tuple(
+                s
+                for s in (plan.get("instruction", ""), plan.get("original_instruction", ""))
+                if isinstance(s, str) and s.strip()
+            )
+            add_file(folder / "test.jsonl", insts)
+            add_file(folder / "search" / "test.jsonl", insts)
+            if not independent_only:
+                add_file(folder / "val.jsonl", insts)
+                add_file(folder / "search" / "validation.jsonl", insts)
+
+    if not independent_only:
+        exp_root = workspace / "runs" / ".experiments"
+        if exp_root.is_dir() and not exp_root.is_symlink():
+            for val_file in exp_root.glob("*/val.jsonl"):
+                add_file(val_file)
+
+    for path, insts in files.items():
         for row in _held_rows(path):
-            result.update(_prompts(row))
+            result.update(_prompts(row, instructions=insts))
     return result
 
 

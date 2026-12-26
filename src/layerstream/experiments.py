@@ -590,20 +590,72 @@ def _comparisons(plan):
         if len(base["questions"]) != len(t["questions"]):
             continue
         delta = [round(b["nll"] - a["nll"], 6) for a, b in zip(base["questions"], t["questions"])]
-        results.append(
+        gen_delta = None
+        nll_gen_disagree = False
+        if base.get("answers") and t.get("answers") and len(base["answers"]) == len(t["answers"]):
+            def _ans_matches(rows):
+                return sum(
+                    not r.get("adapter_truncated", True)
+                    and str(r.get("adapter_output", "")).strip() == str(r.get("expected", "")).strip()
+                    for r in rows
+                )
+
+            gen_delta = _ans_matches(t["answers"]) - _ans_matches(base["answers"])
+            nll_diff = round(t["nll"] - base["nll"], 6)
+            nll_gen_disagree = (nll_diff < -1e-4 and gen_delta < 0) or (
+                nll_diff > 1e-4 and gen_delta > 0
+            )
+        t_exact = t.get("exact", sum(bool(q.get("exact")) for q in t["questions"]))
+        base_exact = base.get("exact", sum(bool(q.get("exact")) for q in base["questions"]))
+        entry = dict(
+            label=t["label"],
+            seed=t["seed"],
+            rate=t["rate"],
+            rank=t["rank"],
+            difference=round(t["nll"] - base["nll"], 6),
+            exact=t_exact - base_exact,
+            better=sum(d < 0 for d in delta),
+            worse=sum(d > 0 for d in delta),
+            delta=delta,
+        )
+        if gen_delta is not None:
+            entry["generated_exact_delta"] = gen_delta
+            entry["nll_generation_disagreement"] = nll_gen_disagree
+        results.append(entry)
+    return results
+
+
+def _variant_ranking(plan, comparisons):
+    """Rank data variants across matched (seed, rank, rate) controls so poison versions are visible."""
+    if not plan.get("trials"):
+        return []
+    control_label = plan["trials"][0]["label"]
+    by_label = defaultdict(list)
+    for comp in comparisons:
+        by_label[comp["label"]].append(comp)
+    summary = [
+        dict(
+            label=control_label,
+            is_control=True,
+            paired=len({(c["seed"], c["rank"], c["rate"]) for c in comparisons}),
+            mean_nll_delta=0.0,
+            mean_exact_delta=0.0,
+            disagreements=0,
+        )
+    ]
+    for label, rows in by_label.items():
+        summary.append(
             dict(
-                label=t["label"],
-                seed=t["seed"],
-                rate=t["rate"],
-                rank=t["rank"],
-                difference=round(t["nll"] - base["nll"], 6),
-                exact=t["exact"] - base["exact"],
-                better=sum(d < 0 for d in delta),
-                worse=sum(d > 0 for d in delta),
-                delta=delta,
+                label=label,
+                is_control=False,
+                paired=len(rows),
+                mean_nll_delta=round(statistics.fmean(r["difference"] for r in rows), 6),
+                mean_exact_delta=round(statistics.fmean(r["exact"] for r in rows), 4),
+                disagreements=sum(bool(r.get("nll_generation_disagreement")) for r in rows),
             )
         )
-    return results
+    summary.sort(key=lambda item: (item["mean_nll_delta"], -item["mean_exact_delta"], item["label"]))
+    return summary
 
 
 def _report(supervisor, folder):
@@ -615,6 +667,7 @@ def _report(supervisor, folder):
         plan["id"] not in getattr(supervisor, "experiment_ids", set()) or plan["paused"]
     )
     report["comparisons"] = _comparisons(plan)
+    report["variant_ranking"] = _variant_ranking(plan, report["comparisons"])
     for trial in report["trials"]:
         if trial["state"] == "assigned":
             status, _ = _state(Path(trial["attempts"][-1]["path"]))
@@ -787,12 +840,14 @@ def _recommend(plan, history, budget):
         ranks=list(dict.fromkeys((leader[0], challenger[0]))),
         rates=list(dict.fromkeys((leader[1], challenger[1]))),
     )
+    variant_ranking = _variant_ranking(plan, _comparisons(plan))
     return dict(
         settings=settings,
         reference=params(reference),
         leader=params(leader),
         challenger=params(challenger),
         comparisons=comparisons,
+        variant_ranking=variant_ranking,
         reason=reason,
         sources=sorted(contributors),
         updates=cost * pairs,

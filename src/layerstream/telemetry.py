@@ -8,6 +8,7 @@ import os
 import threading
 import time
 from collections import deque
+from itertools import pairwise
 from statistics import median
 
 import psutil
@@ -124,65 +125,181 @@ def json_file(path, default=None):
     return default
 
 
+_NUMERIC_EVENT_KEYS = (
+    "step",
+    "total_steps",
+    "completed_stages",
+    "total_stages",
+    "input_tokens",
+    "expected_input_tokens",
+    "active_memory_gb",
+    "memory_limit_gb",
+    "host_free",
+    "host_total",
+    "swap",
+)
+_MILESTONE_EVENTS = {"plan_ready", "evaluation_complete", "validation", "suffix_ready"}
+_MILESTONE_BYTES = (b'"validation"', b'"plan_ready"', b'"evaluation_complete"', b'"suffix_ready"')
+
+
+def _parse_valid_record(line: bytes) -> dict | None:
+    try:
+        e = json.loads(line)
+    except ValueError:
+        return None
+    if not isinstance(e, dict) or not finite(e.get("ts")):
+        return None
+    # A partial record or a non-numeric step should not break live views.
+    if any(k in e and e[k] is not None and not finite(e[k]) for k in _NUMERIC_EVENT_KEYS):
+        return None
+    return e
+
+
 class Journal:
-    """Incrementally tail one file. Retain high-water marks and bounded chart history."""
+    """Incrementally tail one file. Retain high-water marks, milestones, and bounded chart history."""
 
     def __init__(self):
         self.offset = 0
         self.identity = None
         self.start = None
         self.items = deque(maxlen=4096)
+        self._seq = 0
+        self._seq_items = deque(maxlen=4096)
+        self._step0_pin = None
+        self._session_pins = deque(maxlen=256)
+        self._validation_pins = deque(maxlen=512)
+        self._cached = ()
         self.peak = 0
         self.lock = threading.RLock()
 
+    def _reset(self, ident):
+        self.start = None
+        self.items.clear()
+        self._seq = 0
+        self._seq_items.clear()
+        self._step0_pin = None
+        self._session_pins.clear()
+        self._validation_pins.clear()
+        self._cached = ()
+        self.offset = self.peak = 0
+        self.identity = ident
+
+    def _record_meta(self, e: dict) -> None:
+        if self.start is None:
+            self.start = e["ts"]
+        if finite(e.get("peak_memory_gb")):
+            self.peak = max(self.peak, e["peak_memory_gb"])
+
+    def _pin_milestone(self, seq: int, cleaned: dict) -> None:
+        typ = cleaned.get("event")
+        if typ == "validation" and cleaned.get("step") == 0 and self._step0_pin is None:
+            self._step0_pin = (seq, cleaned)
+        elif typ in ("plan_ready", "evaluation_complete") or (
+            typ == "validation" and cleaned.get("step") == 0
+        ):
+            self._session_pins.append((seq, cleaned))
+        elif typ in ("validation", "suffix_ready"):
+            self._validation_pins.append((seq, cleaned))
+
+    def _append_valid(self, e: dict, cleaned: dict | None = None) -> None:
+        self._record_meta(e)
+        c = _clean(e) if cleaned is None else cleaned
+        self._seq += 1
+        seq = self._seq
+        if c.get("event") in _MILESTONE_EVENTS:
+            self._pin_milestone(seq, c)
+        self.items.append(c)
+        self._seq_items.append((seq, c))
+
+    def _rebuild_cache(self) -> None:
+        if not self._seq_items:
+            self._cached = ()
+            return
+        first_tail_seq = self._seq_items[0][0]
+        if first_tail_seq == 1:
+            self._cached = tuple(item for _, item in self._seq_items)
+            return
+        pinned = {}
+        if self._step0_pin is not None and self._step0_pin[0] < first_tail_seq:
+            pinned[self._step0_pin[0]] = self._step0_pin[1]
+        for seq, item in self._session_pins:
+            if seq < first_tail_seq:
+                pinned[seq] = item
+        for seq, item in self._validation_pins:
+            if seq < first_tail_seq:
+                pinned[seq] = item
+        if not pinned:
+            self._cached = tuple(item for _, item in self._seq_items)
+            return
+        prefix = [pinned[k] for k in sorted(pinned)]
+        prefix.extend(item for _, item in self._seq_items)
+        self._cached = tuple(prefix)
+
     def read(self, path):
         with self.lock:
+            try:
+                st_fast = os.stat(path)
+            except FileNotFoundError:
+                return [], None, 0
+            if (
+                self.identity == (st_fast.st_dev, st_fast.st_ino)
+                and self.offset == st_fast.st_size
+            ):
+                return list(self._cached), self.start, self.peak
             try:
                 with path.open("rb") as f:
                     st = os.fstat(f.fileno())
                     ident = (st.st_dev, st.st_ino)
                     if self.identity != ident or self.offset > st.st_size:
-                        self.start = None
-                        self.items.clear()
-                        self.offset = self.peak = 0
-                        self.identity = ident
+                        self._reset(ident)
+                    if self.offset == st.st_size:
+                        return list(self._cached), self.start, self.peak
                     f.seek(self.offset)
-                    for line in f:
-                        if not line.endswith(b"\n"):
-                            break
-                        self.offset += len(line)
-                        try:
-                            e = json.loads(line)
-                        except ValueError:
-                            continue
-                        if not isinstance(e, dict) or not finite(e.get("ts")):
-                            continue
-                        # A partial record or a non-numeric step should not break live views.
-                        if any(
-                            k in e and e[k] is not None and not finite(e[k])
-                            for k in (
-                                "step",
-                                "total_steps",
-                                "completed_stages",
-                                "total_stages",
-                                "input_tokens",
-                                "expected_input_tokens",
-                                "active_memory_gb",
-                                "memory_limit_gb",
-                                "host_free",
-                                "host_total",
-                                "swap",
-                            )
-                        ):
-                            continue
-                        if self.start is None:
-                            self.start = e["ts"]
-                        if finite(e.get("peak_memory_gb")):
-                            self.peak = max(self.peak, e["peak_memory_gb"])
-                        self.items.append(_clean(e))
+                    chunk = f.read()
+                    end = chunk.rfind(b"\n")
+                    if end < 0:
+                        return list(self._cached), self.start, self.peak
+                    complete = chunk[: end + 1].splitlines()
+                    self.offset += end + 1
+                    if len(complete) <= 4200:
+                        for line in complete:
+                            e = _parse_valid_record(line)
+                            if e is not None:
+                                self._append_valid(e)
+                    else:
+                        # Cold-open / large catch-up: locate the last 4,096 valid records first so
+                        # prefix lines only parse when needed for start, peak_memory_gb, or milestones.
+                        tail_valid = []
+                        cutoff = 0
+                        for idx in range(len(complete) - 1, -1, -1):
+                            e = _parse_valid_record(complete[idx])
+                            if e is not None:
+                                tail_valid.append((e, _clean(e)))
+                                if len(tail_valid) == 4096:
+                                    cutoff = idx
+                                    break
+                        tail_valid.reverse()
+                        for idx in range(cutoff):
+                            line = complete[idx]
+                            has_peak = b"peak_memory_gb" in line
+                            has_milestone = any(m in line for m in _MILESTONE_BYTES)
+                            if self.start is not None and not has_peak and not has_milestone:
+                                continue
+                            e = _parse_valid_record(line)
+                            if e is None:
+                                continue
+                            self._record_meta(e)
+                            if e.get("event") in _MILESTONE_EVENTS:
+                                self._seq += 1
+                                self._pin_milestone(self._seq, _clean(e))
+                        if self._seq == 0 and cutoff > 0:
+                            self._seq = 1
+                        for e, c in tail_valid:
+                            self._append_valid(e, c)
+                    self._rebuild_cache()
             except FileNotFoundError:
                 return [], None, 0
-            return list(self.items), self.start, self.peak
+            return list(self._cached), self.start, self.peak
 
 
 def estimate(events, status, config, now):
@@ -204,7 +321,7 @@ def estimate(events, status, config, now):
         left = last.get("total_stages", 0) - last["completed_stages"]
         observations = [
             (b["ts"] - a["ts"]) / (b["completed_stages"] - a["completed_stages"])
-            for a, b in zip(rows, rows[1:])
+            for a, b in pairwise(rows)
             if b["completed_stages"] > a["completed_stages"]
         ]
         scope = "Cache ready"
@@ -232,7 +349,7 @@ def estimate(events, status, config, now):
         # Normalize for sequence length when a representative dataset mean is known.
         lengths = [e.get("input_tokens") for e in rows[-20:]]
         mean = last.get("expected_input_tokens")
-        if mean and all(lengths):
+        if mean and all(finite(t) and t > 0 for t in lengths):
             observations = [s * (0.5 + 0.5 * mean / t) for s, t in zip(observations, lengths)]
         overhead = 0
         for event, period in (
@@ -242,7 +359,7 @@ def estimate(events, status, config, now):
             period = max(1, period)
             costs = []
             processed = False
-            for prev, e in zip(events, events[1:]):
+            for prev, e in pairwise(events):
                 if e.get("event") != event:
                     continue
                 processed |= e.get("step") == last["step"] and e["ts"] >= last["ts"]

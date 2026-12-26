@@ -1,8 +1,13 @@
 """Paired Python repairs. Keep all test outputs outside the generated program."""
 
+from __future__ import annotations
+
 import json
 import random
 import re
+import subprocess
+import sys
+import tempfile
 
 from .livecodebench import run_case
 
@@ -146,7 +151,7 @@ def cases(project):
 
 
 def program(project, blocks):
-    # Module names are fixed. Only Docker evaluates the submission.
+    # Module names are fixed. Distinguish syntax, contract, mutation, and unused-method violations.
     modules = list(zip(["domain", "service"][-len(blocks) :], blocks, strict=True))
     return f"""import sys, types, json
 args=json.load(sys.stdin)
@@ -160,17 +165,23 @@ for name,src in {modules!r}:
         raise SystemExit(0)
     exec(compiled,module.__dict__)
 domain=sys.modules[{"domain" if len(blocks) == 2 else "service"!r}]
-cls=getattr(domain,{PROJECTS[project][-1]!r})
+cls=getattr(domain,{PROJECTS[project][-1]!r},None)
 operation={"change" if project == "holds" else "at"!r}
-original=getattr(cls,operation)
+original=getattr(cls,operation,None) if cls is not None else None
+run_fn=getattr(module,"run",None)
+if cls is None or not callable(original) or not callable(run_fn):
+    print("CONTRACT")
+    raise SystemExit(0)
 calls=[]
 def trace(*a,**kw):
     calls.append(1)
     return original(*a,**kw)
 setattr(cls,operation,trace)
 before=json.dumps(args,sort_keys=True)
-answer=module.run(*args)
-assert before==json.dumps(args,sort_keys=True)
+answer=run_fn(*args)
+if before!=json.dumps(args,sort_keys=True):
+    print("MUTATED")
+    raise SystemExit(0)
 if all(args) and not calls:
     print("UNUSED")
     raise SystemExit(0)
@@ -178,21 +189,45 @@ print(json.dumps(answer,sort_keys=True,allow_nan=False))
 """
 
 
-def grade(project, split, answer):
+def local_isolated_run_case(code: str, method: str | None, raw: str, *, timeout: float = 5.0) -> str | None:
+    """Isolated local `python -I -S` runner for explicitly trusted/synthetic contract probe tests."""
+    del method
+    with tempfile.TemporaryDirectory(prefix="ls-probe-") as tmpdir:
+        try:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-S", "-c", code],
+                input=raw,
+                capture_output=True,
+                text=True,
+                cwd=tmpdir,
+                env={"LC_ALL": "C.UTF-8"},
+                timeout=timeout,
+            )
+        except (subprocess.TimeoutExpired, OSError):
+            return None
+        if proc.returncode != 0:
+            return None
+        return proc.stdout
+
+
+def grade(project, split, answer, *, runner=None):
+    """Grade a single-file or split-module repair submission (`runner='local'` opts into isolated python -I -S)."""
     if answer["finish_reason"] != "stop":
         return {"grade": "unfinished"}
     blocks = re.findall(r"```(?:python3?|py)?[ \t]*\r?\n(.*?)```", answer["text"], re.S | re.I)
     if len(blocks) != 1 + int(split):
         return {"grade": "format"}
+    exec_case = local_isolated_run_case if runner == "local" else (runner or run_case)
     code = program(project, blocks)
     passed = 0
     ran = 0
     for raw, expected in cases(project):
-        output = run_case(code, None, raw)
+        output = exec_case(code, None, raw)
         if output is None:
             continue
-        if output.strip() in {"UNUSED", "SYNTAX"}:
-            return {"grade": output.strip().lower()}
+        tag = output.strip()
+        if tag in {"UNUSED", "SYNTAX", "CONTRACT", "MUTATED"}:
+            return {"grade": tag.lower()}
         ran += 1
         try:
             actual = json.loads(output)

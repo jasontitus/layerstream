@@ -15,6 +15,7 @@ from pathlib import Path
 import psutil
 
 from . import datasets, search, tune_data
+from .lab import strip_chat_wrappers
 from .quant_cache import default_shared_cache_dir
 from .shards import SafetensorsShardStreamer
 from .telemetry import json_file
@@ -70,6 +71,16 @@ def options(workspace):
     )
 
 
+def _step_budgets(n_train: int, depth: str) -> tuple[int, int]:
+    """Ensure confirm always runs strictly more updates than screen and covers >=1 epoch up to 384."""
+    if depth == "quick":
+        screen = min(24, max(2, n_train // 2)) if n_train < 48 else 24
+    else:
+        screen = min(48, max(2, n_train // 2)) if n_train <= 48 else 48
+    confirm = min(384, max(48, 2 * n_train if n_train <= 64 else n_train, screen + 16))
+    return screen, confirm
+
+
 def _args(workspace, folder, plan):
     from .cli import build_parser
 
@@ -81,7 +92,9 @@ def _args(workspace, folder, plan):
     if cache.resolve() != cache:
         raise ValueError("Use a local cache directory")
     depth = plan["depth"]
-    steps = min(192, max(48, plan["counts"]["train"]))
+    screen_steps, steps = _step_budgets(plan["counts"]["train"], depth)
+    fmt = plan.get("format", "plain")
+    score_mode = "json" if fmt == "json" else "label" if fmt == "label" else "exact"
     args = [
         "search",
         "--model",
@@ -101,20 +114,35 @@ def _args(workspace, folder, plan):
         "--steps",
         steps,
         "--screen-steps",
-        24 if depth == "quick" else 48,
+        screen_steps,
         "--rates",
         "0.0001",
         "0.0003",
         "--target-memory-gb",
         plan["memory"],
+        "--score",
+        score_mode,
     ]
+    if plan.get("max_regressions") is not None:
+        args.extend(["--max-regressions", plan["max_regressions"]])
     if depth != "quick":
         args.extend(["--scan-layers", "--confirm-top", 2])
     if depth == "thorough":
         args.extend(["--ranks", 4, 8])
     if plan["final"]:
+        if not plan["counts"].get("test"):
+            raise ValueError("Final check requires held-out test questions")
         args.extend(["--test-data", folder / "test.jsonl", "--min-test-gain", plan["goal"]])
     return build_parser().parse_args(list(map(str, args)))
+
+
+def _active_rows(workspace, plan):
+    """Load split rows excluding any training sources omitted by the plan."""
+    rows = tune_data.load_rows(workspace, plan)
+    excluded = set(plan.get("exclude", []) or [])
+    if excluded:
+        rows["train"] = [r for r in rows["train"] if r.get("source") not in excluded]
+    return rows
 
 
 def _review(workspace, body):
@@ -127,10 +155,23 @@ def _review(workspace, body):
     excluded = body.get("exclude", [])
     if not isinstance(excluded, list) or not all(isinstance(x, str) for x in excluded):
         raise ValueError("Choose training sources to omit")
+    max_reg_raw = body.get("max_regressions")
+    max_regressions = None
+    if max_reg_raw is not None:
+        if isinstance(max_reg_raw, bool) or int(max_reg_raw) < 0:
+            raise ValueError("Use a non-negative integer for max_regressions")
+        max_regressions = int(max_reg_raw)
     info = tune_data.snapshot(workspace, body)
+    is_final = body.get("final") is True
     goal = int(body.get("goal", 1))
-    if not 1 <= goal <= info["counts"]["test"]:
-        raise ValueError("Set the required gain between one and the number of final questions")
+    n_test = info["counts"].get("test", 0)
+    if is_final and n_test < 1:
+        raise ValueError("Final check requires at least one held-out test question")
+    if n_test > 0:
+        if not 1 <= goal <= n_test:
+            raise ValueError("Set the required gain between one and the number of final questions")
+    elif goal < 1:
+        raise ValueError("Set the required gain to at least one")
     rows = tune_data.load_rows(workspace, info)
     if set(excluded).difference(info["sources"]):
         raise ValueError("Choose existing training sources to omit")
@@ -154,38 +195,47 @@ def _review(workspace, body):
     key = uuid.uuid4().hex[:16]
     folder = root(workspace) / key
     folder.mkdir(parents=True, mode=0o700)
-    for split, part in rows.items():
-        search.dump_rows(folder / (split + ".jsonl"), part)
-    plan = dict(
-        info,
-        id=key,
-        created=time.time(),
-        depth=depth,
-        memory=memory,
-        exclude=excluded,
-        final=body.get("final") is True,
-        goal=goal,
-        limit=max(64, 32 * ((longest + 31) // 32)),
-    )
-    args = _args(workspace, folder, plan)
-    details = search.search(args, describe=True)
-    fit = details["plan"]
-    disk = shutil.disk_usage(workspace).free / 2**30
-    if disk < fit["cache_disk_gb"]:
-        raise ValueError("Insufficient disk space for the training cache")
-    plan.update(
-        groups=details["groups"],
-        max_trials=details["max_trials"],
-        steps=details["steps"],
-        rates=details["rates"],
-        adapters=details["adapters"],
-        cache=str(args.cache_dir),
-        cache_gb=fit["cache_disk_gb"],
-        disk_free_gb=round(disk, 1),
-        peak_gb=max(fit["training_peak_gb"], fit["precache_peak_gb"]),
-        hashes={s: datasets.digest((folder / (s + ".jsonl")).read_text()) for s in datasets.SPLITS},
-    )
-    write(folder / "plan.json", plan)
+    try:
+        for split, part in rows.items():
+            search.dump_rows(folder / (split + ".jsonl"), part)
+        plan = dict(
+            info,
+            id=key,
+            created=time.time(),
+            depth=depth,
+            memory=memory,
+            exclude=excluded,
+            final=is_final,
+            goal=goal,
+            max_regressions=max_regressions,
+            limit=max(64, 32 * ((longest + 31) // 32)),
+        )
+        args = _args(workspace, folder, plan)
+        details = search.search(args, describe=True)
+        fit = details["plan"]
+        disk = shutil.disk_usage(workspace).free / 2**30
+        if disk < fit["cache_disk_gb"]:
+            raise ValueError("Insufficient disk space for the training cache")
+        plan.update(
+            groups=details["groups"],
+            max_trials=details["max_trials"],
+            steps=details["steps"],
+            screen_steps=details.get("screen_steps"),
+            score=details.get("score"),
+            rates=details["rates"],
+            adapters=details["adapters"],
+            cache=str(args.cache_dir),
+            cache_gb=fit["cache_disk_gb"],
+            disk_free_gb=round(disk, 1),
+            peak_gb=max(fit["training_peak_gb"], fit["precache_peak_gb"]),
+            hashes={
+                s: datasets.digest((folder / (s + ".jsonl")).read_text()) for s in datasets.SPLITS
+            },
+        )
+        write(folder / "plan.json", plan)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
     return plan
 
 
@@ -221,8 +271,20 @@ def _verify(plan, folder):
 
 
 def _exposure(workspace, plan, rows, finish):
+    insts = tuple(
+        s
+        for s in (plan.get("instruction", ""), plan.get("original_instruction", ""))
+        if isinstance(s, str) and s.strip()
+    )
+
     def bank(data):
-        return [dict(question_content=r["source_id"], family=r.get("group_id")) for r in data]
+        entries = []
+        for r in data:
+            entries.append(dict(question_content=r["source_id"], family=r.get("group_id")))
+            raw_q = strip_chat_wrappers(r.get("prompt", ""), instructions=insts)
+            if raw_q:
+                entries.append(dict(question_content=raw_q, family=r.get("group_id")))
+        return entries
 
     register_questions(
         root(workspace) / "exposure.sqlite3",
@@ -243,7 +305,7 @@ def _worker(key):
             plan["final"] = True
         _verify(plan, folder)
         args = _args(workspace, folder, plan)
-        rows = tune_data.load_rows(workspace, plan)
+        rows = _active_rows(workspace, plan)
         search.search(
             args,
             finish_only=finishing,
@@ -283,6 +345,7 @@ def launch(workspace, key, *, finishing=False):
             report = json_file(folder / "search/search.json", {})
             if (
                 report.get("decision") != "development_only"
+                or not plan["counts"].get("test")
                 or (folder / "final.log").exists()
                 or json_file(folder / "result.json", {}).get("state") != "Complete"
             ):
@@ -290,9 +353,17 @@ def launch(workspace, key, *, finishing=False):
             plan["final"] = True
         elif (folder / "job.json").exists() or (folder / "search").exists():
             raise ValueError("This plan already started. Open the results or review a new plan.")
-        rows = tune_data.load_rows(workspace, plan)
+        rows = _active_rows(workspace, plan)
+        insts = tuple(
+            s
+            for s in (plan.get("instruction", ""), plan.get("original_instruction", ""))
+            if isinstance(s, str) and s.strip()
+        )
         tune_data.split_history(
-            workspace, (r for part in rows.values() for r in part), reserve=True
+            workspace,
+            (r for part in rows.values() for r in part),
+            reserve=True,
+            instructions=insts,
         )
         _exposure(workspace, plan, rows, False)
         with (folder / ("final.log" if finishing else "worker.log")).open("xb") as log:
@@ -367,18 +438,26 @@ def status(workspace, key):
                 "omit",
                 "seconds",
                 "unique_rows",
+                "paired_two_sided_p",
+                "slices",
             )
         }
         for t in report.get("trials", [])
     ]
     can_check = False
-    if state == "Complete" and report.get("decision") == "development_only" and not previous:
+    if (
+        state == "Complete"
+        and report.get("decision") == "development_only"
+        and not previous
+        and plan["counts"].get("test", 0) > 0
+    ):
         try:
-            rows = tune_data.load_rows(workspace, plan)
+            rows = _active_rows(workspace, plan)
             _exposure(workspace, dict(plan, final=True), dict(rows, train=[], val=[]), False)
             can_check = True
         except ValueError:
             pass
+    diagnosis = report.get("diagnosis")
     return dict(
         can_check=can_check,
         plan=plan,
@@ -391,6 +470,8 @@ def status(workspace, key):
         error=result.get("error"),
         trials=trials,
         run_dir=str(out),
+        diagnosis=diagnosis,
+        next_actions=(diagnosis or {}).get("next_actions", []),
         **{
             k: report.get(k)
             for k in (
@@ -427,6 +508,38 @@ def history(workspace):
     return sorted(items, key=lambda item: item["created"], reverse=True)
 
 
+def diagnose(workspace, key, *, trial_name=None):
+    """Return prompt-free failure taxonomy, slice breakdown, and next-trial actions for a finished trial."""
+    folder = directory(workspace, key)
+    s = status(workspace, key)
+    report = json_file(folder / "search" / "search.json", {})
+    chosen = (
+        trial_name
+        or s.get("winner")
+        or s.get("screen_leader")
+        or (s["trials"][-1]["name"] if s["trials"] else None)
+    )
+    if (
+        not chosen
+        or not re.fullmatch(r"(?:screen|confirm)-[a-z]+(?:-\d+)?", chosen)
+        or not any(t["name"] == chosen for t in s["trials"])
+    ):
+        raise ValueError("Choose a finished trial to diagnose")
+    ans_file = folder / "search" / chosen / "answers.json"
+    if ans_file.resolve() != ans_file or not ans_file.is_file():
+        raise ValueError("Trial answer file unavailable")
+    answers = json_file(ans_file, {}).get("answers", [])
+    trial_rec = next(t for t in report.get("trials", s["trials"]) if t["name"] == chosen)
+    return search.diagnose_trial(
+        trial_rec,
+        answers,
+        score_mode=report.get("score", s["plan"].get("score", "exact")),
+        effects=report.get("effects") or {},
+        min_dev_gain=report.get("min_dev_gain", 1),
+        stop_reason=report.get("stop_reason"),
+    )
+
+
 def action(workspace, op, body):
     if op == "options":
         return options(workspace)
@@ -445,6 +558,8 @@ def action(workspace, op, body):
         return launch(workspace, key, finishing=op == "final")
     if op == "status":
         return status(workspace, key)
+    if op == "diagnose":
+        return diagnose(workspace, key, trial_name=body.get("trial"))
     folder = directory(workspace, key)
     if op == "stop":
         proc = _process(folder)

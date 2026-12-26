@@ -443,5 +443,99 @@ def test_search_promotion_resets_budget_and_keeps_test_sealed(tmp_path, monkeypa
         args.output = tmp_path / "again"
         with pytest.raises(ValueError, match="untouched"):
             s.search(args)
+        # Even switching to a brand-new cache directory in the same workspace parent cannot re-burn holdout!
+        args.cache_dir = tmp_path / "fresh-cache"
+        args.output = tmp_path / "again-2"
+        with pytest.raises(ValueError, match="untouched"):
+            s.search(args)
     else:
         assert not stages and report["winner"] is None and "test" not in report
+
+
+def test_structured_scorers_slices_and_diagnosis():
+    from layerstream.search import diagnose_trial, score_pairs, validate_references
+
+    base = [
+        dict(prompt="p1", expected='{"a":1,"b":true}', output='{"a":1,"b":1}', truncated=False),
+        dict(prompt="p2", expected='{"a":2,"b":false}', output='{"b":false,"a":2}', truncated=False),
+    ]
+    adapted = [
+        dict(prompt="p1", expected='{"a":1,"b":true}', output='{ "b": true, "a": 1 }', truncated=False),
+        dict(prompt="p2", expected='{"a":2,"b":false}', output='```json\n{"a":2,"b":false}\n```', truncated=False),
+    ]
+    meta = [dict(use_case="billing"), dict(use_case="routing")]
+    res = score_pairs(base, adapted, score_mode="json", meta_rows=meta)
+    assert res["before"] == 1 and res["after"] == 1 and res["wins"] == 1 and res["regressions"] == 1
+    assert res["slices"]["billing"] == dict(total=1, before=0, after=1, wins=1, regressions=0)
+    assert res["slices"]["routing"] == dict(total=1, before=1, after=0, wins=0, regressions=1)
+
+    diag = diagnose_trial(
+        dict(name="confirm-all", slices=res["slices"], paired_two_sided_p=res["paired_two_sided_p"]),
+        res["answers"],
+        score_mode="json",
+        effects={"bad_src": -2, "good_src": 1},
+    )
+    assert diag["failure_counts"]["format_wrapper_noise"] == 1
+    assert diag["regressed_slices"] == ["routing"]
+    actions = {x["action"] for x in diag["next_actions"]}
+    assert {"tighten_format_contract", "reduce_churn", "inspect_or_exclude_source"} <= actions
+
+    # Tool-call, label, number, and regex modes
+    from layerstream.search import normalize_number
+
+    assert normalize_number("1e-12") != normalize_number("0")
+    assert normalize_number("2") == normalize_number("2.00") == 2.0
+    tc_base = [dict(prompt="q", expected='dispatch(101, queue="PAY", urgent=True)', output="none", truncated=False)]
+    tc_good = [dict(prompt="q", expected='dispatch(101, queue="PAY", urgent=True)', output="dispatch(101, urgent=True, queue='PAY')", truncated=False)]
+    tc_bad_bool = [dict(prompt="q", expected='dispatch(101, queue="PAY", urgent=True)', output="dispatch(101, urgent=1, queue='PAY')", truncated=False)]
+    assert score_pairs(tc_base, tc_good, score_mode="tool-call")["after"] == 1
+    assert score_pairs(tc_base, tc_bad_bool, score_mode="tool-call")["after"] == 0
+    validate_references("regex", [{"completion": "A"}], [{"completion": r"^A|B$"}])
+    with pytest.raises(ValueError, match="regex"):
+        validate_references("regex", [], [{"completion": "[bad"}])
+
+
+def test_stratified_draft_and_byte_fallback_rejection(tmp_path, monkeypatch):
+    import layerstream.search as s
+    from layerstream.data import SimpleTokenizerAdapter, _ByteFallbackTokenizer
+
+    pool = (
+        [dict(prompt=f"maj_{i}", completion="COMMON", source="A") for i in range(40)]
+        + [dict(prompt=f"min1_{i}", completion="RARE_1", source="A") for i in range(3)]
+        + [dict(prompt=f"min2_{i}", completion="RARE_2", source="B") for i in range(3)]
+    )
+    labels = [r["source"] for r in pool]
+    picked = draft(pool, labels, 12, 42)
+    picked_classes = {pool[i]["completion"] for i in picked}
+    assert picked_classes == {"COMMON", "RARE_1", "RARE_2"}
+
+    # Byte-fallback tokenizer must be rejected unconditionally in search.py!
+    spec = SimpleNamespace(
+        model_type="qwen4", native_quant="stq_4", vocab_size=512, num_layers=40, min_safe_boundary=0
+    )
+    monkeypatch.setattr(s, "resolve_model_spec", lambda *_: spec)
+    monkeypatch.setattr("layerstream.qwen_pack.check_bf16", lambda *_: {})
+    monkeypatch.setattr(
+        SimpleTokenizerAdapter,
+        "load",
+        lambda *_: SimpleTokenizerAdapter(_ByteFallbackTokenizer(512)),
+    )
+    s.dump_rows(tmp_path / "tr", [dict(prompt="p1", completion="a"), dict(prompt="p2", completion="b")])
+    s.dump_rows(tmp_path / "va", [dict(prompt="v1", completion="a")])
+    parser = argparse.ArgumentParser()
+    s.add_search(parser.add_subparsers())
+    a = parser.parse_args(
+        [
+            "search",
+            "--model",
+            str(tmp_path),
+            "--data",
+            str(tmp_path / "tr"),
+            "--val-data",
+            str(tmp_path / "va"),
+            "--output",
+            str(tmp_path / "out"),
+        ]
+    )
+    with pytest.raises(ValueError, match="local tokenizer"):
+        s.search(a)

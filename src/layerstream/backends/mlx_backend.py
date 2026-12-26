@@ -880,10 +880,9 @@ class MLXStreamingBackend(StreamingBackend):
                 h0 = emb_mod(ids)
                 if self._has_hc_mixer and self._hc_count > 1:
                     h0 = mx.tile(h0, (1, 1, self._hc_count))
-                work_buf.write(ckey, _mlx_bf16_to_u16(mx, h0[0]))
+                work_buf.write_u16(ckey, _mlx_bf16_to_u16(mx, h0[0]))
 
             del emb_mod
-            gc.collect()
             mx.clear_cache()
             self._check_memory_limit("precache_embed_tokens")
             if purge_during_stream:
@@ -920,10 +919,9 @@ class MLXStreamingBackend(StreamingBackend):
                     mask = None if self._layer_kw_qwen4 else create_attention_mask(h_mx)
                     ids_mx = mx.array([ex.input_ids], dtype=mx.int32) if self._layer_kw_qwen4 else None
                     h_out = self._call_decoder_layer(layer, h_mx, mask, input_ids=ids_mx, cache=None)
-                    work_buf.write(ckey, _mlx_bf16_to_u16(mx, h_out[0]))
+                    work_buf.write_u16(ckey, _mlx_bf16_to_u16(mx, h_out[0]))
 
                 del layer
-                gc.collect()
                 mx.clear_cache()
                 self._check_memory_limit(f"precache_layer_{lidx}")
                 if purge_during_stream:
@@ -953,6 +951,7 @@ class MLXStreamingBackend(StreamingBackend):
             cache.flush_index()
         finally:
             work_buf.cleanup()
+            gc.collect()
 
         return {
             "newly_cached": len(uncached),
@@ -1750,6 +1749,7 @@ class MLXStreamingBackend(StreamingBackend):
         adapter_enabled: bool = True,
         track_questions: bool = False,
         loop_depth: int | None = None,
+        return_per_example: bool = False,
     ) -> dict[str, Any]:
         mx = self.mx
         self._set_adapters_enabled(adapter_enabled)
@@ -1757,6 +1757,7 @@ class MLXStreamingBackend(StreamingBackend):
         total_nll = 0.0
         total_sup = 0
         questions = []
+        row_nlls: list[dict[str, Any]] | None = [] if return_per_example else None
         use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
         pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in examples]) if use_pf else None
         try:
@@ -1771,7 +1772,9 @@ class MLXStreamingBackend(StreamingBackend):
                 loss = float(nll_sum.item())
                 total_nll += loss
                 if matches is not None:
-                    questions.append(dict(nll=round(loss / max(1,n_sup), 6), exact=bool(matches) and all(matches)))
+                    questions.append(dict(nll=round(loss / max(1, n_sup), 6), exact=bool(matches) and all(matches)))
+                if row_nlls is not None:
+                    row_nlls.append({"example_id": ex.example_id, "cache_key": ex.cache_key, "nll_sum": loss, "supervised_tokens": n_sup})
                 total_sup += n_sup
         finally:
             if pf is not None:
@@ -1781,6 +1784,7 @@ class MLXStreamingBackend(StreamingBackend):
         mean_nll = total_nll / max(1, total_sup)
         return {
             **({"questions": questions} if questions else {}),
+            **({"row_nlls": row_nlls} if row_nlls is not None else {}),
             "nll": round(mean_nll, 6),
             "perplexity": round(math.exp(min(20.0, mean_nll)), 4),
             "supervised_tokens": total_sup,
@@ -2134,12 +2138,17 @@ class MLXStreamingBackend(StreamingBackend):
         scale_val = (config.lora_alpha / float(config.lora_rank)) if config.lora_rank > 0 else 0.0
         # mlx_lm wraps `model.layers[-num_layers:]`, so `num_layers` MUST span from `boundary_layer` to `N`!
         mlx_num_layers = int(self.spec.num_layers - self.boundary_layer)
+        sorted_layers = sorted(layer_set)
+        full_suffix_layers = list(range(self.boundary_layer, self.spec.num_layers))
+        is_restricted_layers = bool(sorted_layers and sorted_layers != full_suffix_layers)
 
         (mlx_dir / "adapter_config.json").write_text(
             json.dumps(
                 {
                     "fine_tune_type": "lora",
                     "num_layers": mlx_num_layers,
+                    "boundary_layer": self.boundary_layer,
+                    **({"lora_layers": sorted_layers} if is_restricted_layers else {}),
                     "lora_parameters": {
                         "rank": config.lora_rank,
                         "alpha": config.lora_alpha,
@@ -2164,7 +2173,7 @@ class MLXStreamingBackend(StreamingBackend):
                     # q/k/v into fused linear attention paths in some layers.
                     "target_modules": sorted({path for _, path in self.lora_paths}),
                     "bias": "none",
-                    "layers_to_transform": sorted(layer_set),
+                    "layers_to_transform": sorted_layers,
                 },
                 indent=2,
             )
@@ -2176,6 +2185,7 @@ class MLXStreamingBackend(StreamingBackend):
             "boundary_layer": self.boundary_layer,
             "rank": config.lora_rank,
             "scale": scale_val,
+            **({"lora_layers": sorted_layers} if is_restricted_layers else {}),
         }
         if self.workspace_entry is not None and self.loop_core_range is not None:
             loop_flat = {k: v for k, v in tree_flatten(self.workspace_entry.parameters())}

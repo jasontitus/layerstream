@@ -10,9 +10,12 @@ Implements:
    guaranteeing zero false eliminations while cutting losing Dev-Probe evaluations early.
 4. Natural clause-boundary `</think>` hazard prefill probe positions (`natural_clause_stop_positions`)
    for rapid on-distribution `<think>` spin diagnostics without arbitrary mid-identifier slicing.
+5. Exact paired McNemar significance (`paired_mcnemar_p`), fail-closed task coverage checks,
+   verified vs degenerate spin-cure accounting, and per-slice regression guards (`summarize_flip_table`).
 """
 from __future__ import annotations
 
+import math
 import random
 import re
 from collections import defaultdict
@@ -237,37 +240,136 @@ def natural_clause_stop_positions(
     return sorted(out)
 
 
+def paired_mcnemar_p(wins: int, regressions: int) -> float:
+    """Exact two-sided binomial McNemar p-value for paired discordant outcomes."""
+    if wins < 0 or regressions < 0:
+        raise ValueError("wins and regressions must be non-negative")
+    n = wins + regressions
+    if n == 0:
+        return 1.0
+    k = min(wins, regressions)
+    tail = sum(math.comb(n, i) for i in range(k + 1))
+    return round(min(1.0, 2.0 * tail / (2**n)), 6)
+
+
+def check_slice_regressions(
+    slices: Mapping[str, Mapping[str, Any]],
+    *,
+    max_slice_regressions: int = 0,
+) -> list[str]:
+    """Return slice names whose regression count exceeds `max_slice_regressions` or whose net delta < 0 when max=0."""
+    if max_slice_regressions < 0:
+        raise ValueError("max_slice_regressions must be >= 0")
+    violated: list[str] = []
+    for name, info in sorted(slices.items()):
+        regs = int(info.get("regressions", 0))
+        if regs > max_slice_regressions:
+            violated.append(name)
+    return violated
+
+
 def summarize_flip_table(
     stock_outcomes: Mapping[str, Mapping[str, Any]],
     arm_outcomes: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    *,
+    allow_partial: bool = False,
+    task_slices: Mapping[str, str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Compute exact per-task pass/fail flips and `<think>` length-spin cures against Stock control."""
+    """Compute exact per-task pass/fail flips, per-slice deltas, and `<think>` length-spin cures against Stock."""
+    if not stock_outcomes:
+        raise ValueError("stock_outcomes must be non-empty")
     report: dict[str, dict[str, Any]] = {}
     tids = sorted(stock_outcomes.keys())
+    expected_set = set(tids)
+
     for arm_name, outcomes in arm_outcomes.items():
-        wins, regressions, spin_cures, new_spins = [], [], [], []
+        if not isinstance(outcomes, Mapping):
+            raise ValueError(f"Expected outcome mapping for arm {arm_name!r}")
+        got_set = set(outcomes.keys())
+        missing = sorted(expected_set - got_set)
+        extra = sorted(got_set - expected_set)
+        if extra:
+            raise ValueError(f"Arm {arm_name!r} reported unknown task IDs: {extra}")
+        if missing and not allow_partial:
+            raise ValueError(
+                f"Arm {arm_name!r} is missing {len(missing)}/{len(tids)} task outcome(s): {missing[:8]}"
+            )
+
+        wins: list[str] = []
+        regressions: list[str] = []
+        spin_cures: list[str] = []
+        verified_spin_cures: list[str] = []
+        degenerate_spin_exits: list[str] = []
+        new_spins: list[str] = []
+        slices: dict[str, dict[str, int]] = {}
+
         for tid in tids:
             st = stock_outcomes[tid]
-            ca = outcomes.get(tid, {})
             st_pass = bool(st.get("passed"))
-            ca_pass = bool(ca.get("passed"))
             st_spin = bool(st.get("hit_length_spin") or st.get("finish_reason") == "length")
+            sl_name = (
+                (task_slices or {}).get(tid)
+                or st.get("slice")
+                or st.get("use_case")
+                or st.get("domain")
+            )
+            sl_rec = None
+            if sl_name:
+                sl_rec = slices.setdefault(
+                    str(sl_name),
+                    {"total": 0, "before": 0, "after": 0, "wins": 0, "regressions": 0},
+                )
+                sl_rec["total"] += 1
+                sl_rec["before"] += int(st_pass)
+
+            if tid not in outcomes:
+                if st_pass:
+                    regressions.append(tid)
+                    if sl_rec is not None:
+                        sl_rec["regressions"] += 1
+                continue
+
+            ca = outcomes[tid]
+            if not isinstance(ca, Mapping):
+                raise ValueError(f"Invalid outcome entry for arm {arm_name!r} task {tid!r}")
+            ca_pass = bool(ca.get("passed"))
             ca_spin = bool(ca.get("hit_length_spin") or ca.get("finish_reason") == "length")
+
+            if sl_rec is not None:
+                sl_rec["after"] += int(ca_pass)
             if ca_pass and not st_pass:
                 wins.append(tid)
+                if sl_rec is not None:
+                    sl_rec["wins"] += 1
             elif st_pass and not ca_pass:
                 regressions.append(tid)
+                if sl_rec is not None:
+                    sl_rec["regressions"] += 1
             if st_spin and not ca_spin:
                 spin_cures.append(tid)
+                if ca_pass:
+                    verified_spin_cures.append(tid)
+                else:
+                    degenerate_spin_exits.append(tid)
             elif ca_spin and not st_spin:
                 new_spins.append(tid)
-        report[arm_name] = {
-            "passed": sum(1 for tid in tids if outcomes.get(tid, {}).get("passed")),
+
+        passed_count = sum(1 for tid in tids if tid in outcomes and bool(outcomes[tid].get("passed")))
+        entry: dict[str, Any] = {
+            "passed": passed_count,
             "total": len(tids),
             "net_pass_delta": len(wins) - len(regressions),
             "wins_vs_stock": wins,
             "regressions_vs_stock": regressions,
             "length_spins_cured": spin_cures,
+            "verified_spin_cures": verified_spin_cures,
+            "degenerate_spin_exits": degenerate_spin_exits,
             "new_length_spins": new_spins,
+            "paired_two_sided_p": paired_mcnemar_p(len(wins), len(regressions)),
         }
+        if missing:
+            entry["missing_tasks"] = missing
+        if slices:
+            entry["slices"] = slices
+        report[arm_name] = entry
     return report

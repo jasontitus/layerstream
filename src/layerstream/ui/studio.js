@@ -62,6 +62,10 @@ const pages = [
   'Lab',
   'Cluster',
 ];
+const navGroups = [
+  ['Problem tuning', ['Auto-tune', 'Data', 'Training', 'Experiments', 'Evaluations', 'Lab']],
+  ['System', ['Dashboard', 'Performance', 'Cluster']],
+];
 let page = 'Dashboard',
   selected = '',
   snap = null,
@@ -73,7 +77,10 @@ let page = 'Dashboard',
   toastTimer,
   planVersion = 0,
   priorEval = '',
-  draft = false;
+  draft = false,
+  comparison = null,
+  requestedComparison = '',
+  bankFilter = 'all';
 const entry = new URLSearchParams(location.search);
 let initialView = true;
 const live = (st) => ['running', 'initializing', 'queued'].includes(st);
@@ -87,13 +94,14 @@ const opts = (items) =>
     .join('');
 const badge = (x) => `<span class="pill ${esc(x)}">${esc(x)}</span>`;
 const meter = (x, c = 'mint') =>
-  `<div class="meter"><i style="width:${pct(x)}%;background:var(--${c})"></i></div>`;
+  `<div class="meter"><i style="width:${pct(x)}%;background:var(--${esc(c)})"></i></div>`;
 const metric = (label, v, unit, sub, ic = 'progress') =>
-  `<div class="metric"><div class="row between muted">${esc(label)}${icon(ic)}</div><div class="big">${esc(v)} <span class="unit">${esc(unit)}</span></div><div class="sub">${sub}</div></div>`;
+  `<div class="metric"><div class="row between muted">${esc(label)}${icon(ic)}</div><div class="big">${esc(v)} <span class="unit">${esc(unit)}</span></div><div class="sub">${esc(sub)}</div></div>`;
 const panel = (title, body) => `<div class="panel"><h2>${esc(title)}</h2>${body}</div>`;
 const table = (headers, rows) =>
   `<div class="scroll"><table><thead><tr>${headers.map((x) => '<th>' + esc(x) + '</th>').join('')}</tr></thead><tbody>${rows.join('')}</tbody></table></div>`;
-const tr = (items, cls = '') => `<tr class="${cls}">${items.map((x) => '<td>' + x + '</td>').join('')}</tr>`;
+const tr = (items, cls = '') =>
+  `<tr class="${esc(cls)}">${items.map((x) => '<td>' + x + '</td>').join('')}</tr>`;
 const line = (a, b) =>
   `<div class="row between line"><span class="muted">${esc(a)}</span><strong>${esc(b)}</strong></div>`;
 const alertBox = (s) => `<div class="alert">${esc(s)}</div>`;
@@ -105,6 +113,7 @@ function toast(text, error = false) {
   toastTimer = setTimeout(() => ($('toast').hidden = true), 5500);
 }
 async function api(path, data) {
+  const tokenMeta = document.querySelector('meta[name=layerstream-token]');
   const r = await fetch(
     '/api/' + path,
     data
@@ -112,19 +121,29 @@ async function api(path, data) {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
-            'X-LayerStream-Token': document.querySelector('meta[name=layerstream-token]').content,
+            'X-LayerStream-Token': tokenMeta ? tokenMeta.content : '',
           },
           body: JSON.stringify(data),
         }
       : {},
   );
-  const value = await r.json();
-  if (!r.ok) throw Error(value.error || r.statusText);
+  const raw = await r.text();
+  let value = {};
+  if (raw) {
+    try {
+      value = JSON.parse(raw);
+    } catch {
+      if (r.ok) throw Error('Invalid JSON response from Studio server');
+    }
+  }
+  if (!r.ok) throw Error(value?.error || r.statusText || 'Request failed');
   return value;
 }
-function modal(title, html, action, accept = 'Confirm') {
+function modal(title, html, action, accept = 'Confirm', wide = false) {
+  $('dialog').classList.toggle('wide', Boolean(wide));
   $('promptTitle').textContent = title;
   $('promptBody').innerHTML = html;
+  $('promptBody').scrollTop = 0;
   $('accept').textContent = accept;
   $('modal').onsubmit = async (e) => {
     e.preventDefault();
@@ -142,18 +161,45 @@ function modal(title, html, action, accept = 'Confirm') {
   $('dialog').showModal();
 }
 $('cancel').onclick = () => $('dialog').close();
+function nodeStateKey(node, counts) {
+  const parent = node.closest('[data-item-key]')?.dataset.itemKey || '';
+  const summary = node.tagName === 'DETAILS' ? node.querySelector(':scope > summary')?.textContent.trim() : '';
+  const base = [parent, node.tagName, node.id, node.dataset.key, summary].filter(Boolean).join('|');
+  const n = (counts.get(base) || 0) + 1;
+  counts.set(base, n);
+  return base + '#' + n;
+}
 function change(id, html) {
   const el = $(id);
   if (el._html === html) return;
-  const old = el.querySelector('.scroll'),
-    pos = old ? [old.scrollTop, old.scrollLeft] : null;
-  const expanded = [...el.querySelectorAll('details')].map((x) => x.open);
+  const dCounts = new Map(),
+    expanded = new Map();
+  el.querySelectorAll('details').forEach((x) => expanded.set(nodeStateKey(x, dCounts), x.open));
+  const sCounts = new Map(),
+    scrolls = new Map();
+  el.querySelectorAll('.scroll, pre').forEach((x) => {
+    if (x.scrollTop || x.scrollLeft) scrolls.set(nodeStateKey(x, sCounts), [x.scrollTop, x.scrollLeft]);
+  });
+  const cursors = new Map();
+  el.querySelectorAll('svg[data-plot]').forEach((svg) => {
+    const cur = svg.querySelector('.cursor')?.getAttribute('transform');
+    if (cur) cursors.set(svg.dataset.plot, cur);
+  });
   el.innerHTML = html;
   el._html = html;
-  el.querySelectorAll('details').forEach((x, i) => {
-    if (expanded[i] !== undefined) x.open = expanded[i];
+  const dCountsNew = new Map();
+  el.querySelectorAll('details').forEach((x) => {
+    const k = nodeStateKey(x, dCountsNew);
+    if (expanded.has(k)) x.open = expanded.get(k);
   });
-  if (pos) el.querySelector('.scroll')?.scrollTo(pos[1], pos[0]);
+  const sCountsNew = new Map();
+  el.querySelectorAll('.scroll, pre').forEach((x) => {
+    const pos = scrolls.get(nodeStateKey(x, sCountsNew));
+    if (pos) x.scrollTo(pos[1], pos[0]);
+  });
+  cursors.forEach((transform, plotId) => {
+    el.querySelector(`svg[data-plot="${CSS.escape(plotId)}"] .cursor`)?.setAttribute('transform', transform);
+  });
 }
 function updateSelect(el, options, desired) {
   if (el.dataset.options !== options) {
@@ -162,7 +208,7 @@ function updateSelect(el, options, desired) {
     el.dataset.options = options;
     if ([...el.options].some((o) => o.value === v)) el.value = v;
   }
-  if (desired != null) el.value = desired;
+  if (desired != null && [...el.options].some((o) => o.value === desired)) el.value = desired;
 }
 function show(name) {
   page = pages.includes(name) ? name : 'Dashboard';
@@ -188,7 +234,13 @@ function show(name) {
   render();
   window.scrollTo(0, 0);
 }
-$('nav').innerHTML = pages.map((p) => `<button data-page="${p}">${icon(p)}${p}</button>`).join('');
+$('nav').innerHTML = navGroups
+  .map(
+    ([group, items]) =>
+      `<div class="nav-group">${esc(group)}</div>` +
+      items.map((p) => `<button data-page="${esc(p)}">${icon(p)}${esc(p)}</button>`).join(''),
+  )
+  .join('');
 $('nav').onclick = (e) => {
   const b = e.target.closest('button');
   if (b) {
@@ -197,21 +249,24 @@ $('nav').onclick = (e) => {
   }
 };
 function selectRun(dir) {
-  if (dir === selected) return;
+  if (!dir || dir === selected) return;
   selected = dir;
   snap = null;
   priorEval = '';
   comparison = null;
   requestedComparison = '';
+  bankFilter = 'all';
   $('bankStep').value = '';
   $('bankBox').hidden = true;
   $('evaluate').reset();
   engineFields();
   $('tip').hidden = true;
+  if (page === 'Lab') window.showLab?.();
   render();
   connect();
 }
 $('run').onchange = (e) => selectRun(e.target.value);
+window.addEventListener('pagehide', () => stream?.close());
 function connect() {
   stream?.close();
   const current = selected;
@@ -239,7 +294,12 @@ function connect() {
     nodes = data.nodes;
     $('conn').className = 'good';
     $('conn').textContent = 'Live';
-    updateSelect($('run'), opts(runs.map((r) => [r.run_dir, r.name])), current);
+    $('run').disabled = !runs.length;
+    updateSelect(
+      $('run'),
+      runs.length ? opts(runs.map((r) => [r.run_dir, r.name])) : opts([['', 'No runs yet']]),
+      current,
+    );
     updateSelect(
       field('node'),
       opts(
@@ -257,7 +317,8 @@ function connect() {
     }
     const changedRun = !snap && data.active_run;
     snap = data.active_run || null;
-    if (changedRun && page === 'Experiments') window.showExperiments();
+    if (changedRun && page === 'Experiments') window.syncExperimentTemplate?.();
+    if (changedRun && page === 'Lab') window.showLab?.();
     if (initialView) {
       initialView = false;
       if (entry.has('view')) show(entry.get('view'));
@@ -328,19 +389,25 @@ document.addEventListener('pointermove', (e) => {
     tip.hidden = true;
     return;
   }
-  const { sets, l, w, r, x0, x1, type, unit } = plots.get(svg.dataset.plot);
+  const plot = plots.get(svg.dataset.plot),
+    ctm = svg.getScreenCTM?.();
+  if (!plot || !ctm) {
+    tip.hidden = true;
+    return;
+  }
+  const { sets, l, w, r, x0, x1, type, unit } = plot;
   const x = Math.max(
     l,
-    Math.min(w - r, new DOMPoint(e.clientX, e.clientY).matrixTransform(svg.getScreenCTM().inverse()).x),
+    Math.min(w - r, new DOMPoint(e.clientX, e.clientY).matrixTransform(ctm.inverse()).x),
   );
   const pos = x0 + ((x - l) * (x1 - x0)) / (w - l - r);
-  svg.querySelector('.cursor').setAttribute('transform', `translate(${x},0)`);
+  svg.querySelector('.cursor')?.setAttribute('transform', `translate(${x},0)`);
   tip.innerHTML =
     (type === 'step' ? 'Step ' + Math.round(pos) : time(pos)) +
     sets
       .map((s) => {
         const [at, v] = s.data.reduce((a, p) => (Math.abs(p[0] - pos) < Math.abs(a[0] - pos) ? p : a));
-        return `<div style="color:var(--${s.color})">${esc(s.label)} · ${fmt(v, 3)} ${unit} <small>${type === 'step' ? '@ ' + at : time(at)}</small></div>`;
+        return `<div style="color:var(--${esc(s.color)})">${esc(s.label)} · ${fmt(v, 3)} ${esc(unit)} <small>${type === 'step' ? '@ ' + at : time(at)}</small></div>`;
       })
       .join('');
   tip.hidden = false;
@@ -369,6 +436,7 @@ function standardRun(c) {
   return c.objective === 'sft' && !c.train_full_suffix && !['stq_175', 'stq_270'].includes(c.quant_mode);
 }
 
+const exportReports = new Map();
 function nextSteps(s) {
   const c = s.config;
   const exports = s.status.exports || s.eval_report?.exports || {};
@@ -386,6 +454,7 @@ function nextSteps(s) {
     ['DeepSeek', exports.deepseek],
   ].filter(([, path]) => typeof path === 'string' && path);
   const compare = standardRun(c) && cachedAnswers(s) && !c.cache?.purge_prefix_shards;
+  const savedExportReport = exportReports.get(s.run_dir) || '';
   return `<div class="panel">
     <div class="row between">
       <h2>${paths.length ? 'Adapter exported' : 'Training complete'}</h2>
@@ -397,9 +466,9 @@ function nextSteps(s) {
     </div>
     ${
       paths.length
-        ? `<details class="export"><summary>Adapter files and verification</summary>
+        ? `<details class="export" data-key="export-verify"><summary>Adapter files and verification</summary>
       ${paths.map(([name, path]) => line(name, path)).join('')}
-      ${standardRun(c) || deepseek ? '<button type="button" data-action="inspect">Check adapter files</button><div id="exportReport" role="status"></div>' : ''}
+      ${standardRun(c) || deepseek ? `<button type="button" data-action="inspect">Check adapter files</button><div id="exportReport" role="status">${savedExportReport}</div>` : ''}
       ${
         deepseek
           ? '<p>DeepSeek checks reload during export. Built-in evaluation scores reference answers. Generation requires the full model and a compatible external runner.</p>'
@@ -415,12 +484,15 @@ function nextSteps(s) {
 }
 
 async function inspectExport(button) {
-  const report = $('exportReport');
+  const runDir = selected;
+  if (!runDir) return;
   button.disabled = true;
-  report.textContent = 'Checking exported tensors and metadata…';
+  const pendingHtml = '<p class="muted">Checking exported tensors and metadata…</p>';
+  exportReports.set(runDir, pendingHtml);
+  if ($('exportReport')) $('exportReport').innerHTML = pendingHtml;
   try {
-    const r = await api('inspect-export', { run_dir: selected });
-    report.innerHTML =
+    const r = await api('inspect-export', { run_dir: runDir });
+    const outHtml =
       line(
         'Integrity',
         r.integrity === 'legacy_unsealed' ? 'Copies agree · no original checksum' : 'Checksums match',
@@ -432,8 +504,12 @@ async function inspectExport(button) {
       esc(r.deployment) +
       '</p>' +
       r.warnings.map(alertBox).join('');
+    exportReports.set(runDir, outHtml);
+    if (selected === runDir && $('exportReport')) $('exportReport').innerHTML = outHtml;
   } catch (e) {
-    report.innerHTML = alertBox(e.message);
+    const errHtml = alertBox(e.message);
+    exportReports.set(runDir, errHtml);
+    if (selected === runDir && $('exportReport')) $('exportReport').innerHTML = errHtml;
   } finally {
     button.disabled = false;
   }
@@ -515,7 +591,7 @@ function render() {
       nextSteps(s) +
         `<div class="kpis">
  ${metric('Progress', pre ? fmt(pct(ratio), 0) + '%' : integer(step), pre ? 'cached' : '/ ' + integer(total), pre ? 'Building boundary cache' : c.cache_only ? 'Cache only' : integer(st.suffix?.trainable_params) + ' trainable params')}
- ${metric('Elapsed time', duration(m.elapsed), '', eta ? esc(eta.scope) + ' · ' + time(eta.finish) : p.elapsed_sec != null ? 'Cache · ' + duration(p.elapsed_sec) : esc(st.phase), 'clock')}
+ ${metric('Elapsed time', duration(m.elapsed), '', eta ? eta.scope + ' · ' + time(eta.finish) : p.elapsed_sec != null ? 'Cache · ' + duration(p.elapsed_sec) : st.phase, 'clock')}
  ${metric('Measured peak', fmt(m.peak), 'GiB', m.limit ? 'of ' + fmt(m.limit, 1) + ' GiB limit' : 'Device allocation', 'chip')}
  ${metric('Best validation', fmt(st.best_val_nll, 4), 'NLL', st.best_step ? 'Step ' + integer(st.best_step) + ' · Latest ' + fmt(final?.nll, 4) : 'Lower is better', 'loss')}</div>${trialTiming(st.timings)}${bankSummary(s)}<div class="charts">${loss}${memory}</div>`,
     );
@@ -600,11 +676,12 @@ $('search').oninput = $('filter').onchange = renderRuns;
 function fields(id, specs) {
   $(id).innerHTML = specs
     .map(([name, label, value = '', options = 'text', wide = false]) => {
-      const a = 'name="' + name + '"';
+      const a = 'name="' + esc(name) + '"';
       const input = Array.isArray(options)
         ? `<select ${a}>${opts(options)}</select>`
-        : `<input ${a} type="${options}" value="${esc(value)}" ${options === 'number' ? 'step="any"' : ''} autocomplete="off">`;
-      return `<label class="${wide ? 'wide ' : ''}${options === 'checkbox' ? 'check' : ''}">${options === 'checkbox' ? input + label : label + input}</label>`;
+        : `<input ${a} type="${esc(options)}" value="${esc(value)}" ${options === 'number' ? 'step="any"' : ''} autocomplete="off">`;
+      const text = esc(label);
+      return `<label class="${wide ? 'wide ' : ''}${options === 'checkbox' ? 'check' : ''}">${options === 'checkbox' ? input + text : text + input}</label>`;
     })
     .join('');
 }
@@ -825,6 +902,9 @@ async function discover(initial = false) {
     starterModel = qwen4?.[0] || (choices.length === 1 ? choices[0][0] : '');
     $('localModel').innerHTML = opts([['', 'Enter a path or model ID…'], ...choices]);
     if (!draft && !field('model').value) field('model').value = starterModel;
+    if (!$('dsModel').value && (starterModel || choices[0]?.[0])) {
+      $('dsModel').value = starterModel || choices[0][0];
+    }
     syncModel();
     if (page === 'Training') plan();
     if (!initial) toast(integer(choices.length) + ' local model folders found');
@@ -1234,8 +1314,23 @@ function scores(entries) {
     }),
   );
 }
-const answerPages = new Map();
+const answerPages = new Map(),
+  answerFilters = new Map(),
+  comparisonCache = new Map();
 function pageAnswers(e) {
+  const filterBtn = e.target.closest('button[data-answer-filter]');
+  if (filterBtn && snap) {
+    answerFilters.set(filterBtn.dataset.job, filterBtn.dataset.answerFilter);
+    answerPages.set(filterBtn.dataset.job, 0);
+    renderEval(snap);
+    return;
+  }
+  const corrBtn = e.target.closest('button[data-correct-job]');
+  if (corrBtn) {
+    const item = comparisonCache.get(corrBtn.dataset.correctJob)?.[Number(corrBtn.dataset.correctIdx)];
+    if (item) window.openFeedbackCorrection?.(item);
+    return;
+  }
   const button = e.target.closest('button[data-answer-page]');
   if (!button || !snap) return;
   answerPages.set(button.dataset.job, Number(button.dataset.answerPage));
@@ -1244,12 +1339,114 @@ function pageAnswers(e) {
 $('history').addEventListener('click', pageAnswers);
 $('results').addEventListener('click', pageAnswers);
 function questionText(prompt) {
-  const start = '<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\n';
-  const end = '<|im_end|>\n<|im_start|>assistant\n<think>';
-  if (!prompt?.startsWith(start) || !prompt.endsWith(end)) return prompt;
-  const text = prompt.slice(start.length, -end.length);
-  return text.includes('<|im_start|>') ? prompt : text;
+  const raw = String(prompt ?? '');
+  if (!raw) return '';
+  if (raw.includes('<|im_start|>user\n')) {
+    const body = raw.split('<|im_start|>user\n').at(-1).split('<|im_end|>')[0];
+    if (body) return body;
+  }
+  if (raw.includes('<|message_user|><|content_text|>')) {
+    const body = raw.split('<|message_user|><|content_text|>').at(-1).split('<|end_message|>')[0];
+    if (body) return body;
+  }
+  if (raw.includes('<｜User｜>')) {
+    const body = raw.split('<｜User｜>').at(-1).split('<｜Assistant｜>')[0];
+    if (body) return body;
+  }
+  if (raw.includes('<|start_header_id|>user<|end_header_id|>')) {
+    const body = raw.split('<|start_header_id|>user<|end_header_id|>').at(-1).split('<|eot_id|>')[0].trim();
+    if (body) return body;
+  }
+  return raw;
 }
+function cleanAnswerText(value, prompt = '') {
+  const s = String(value ?? '').trim();
+  return prompt.includes('<think>') ? s.replace(/^<\/think>/, '').trim() : s;
+}
+function canonicalJson(v) {
+  if (Array.isArray(v)) return '[' + v.map(canonicalJson).join(',') + ']';
+  if (v && typeof v === 'object') {
+    return (
+      '{' +
+      Object.keys(v)
+        .sort()
+        .map((k) => JSON.stringify(k) + ':' + canonicalJson(v[k]))
+        .join(',') +
+      '}'
+    );
+  }
+  return JSON.stringify(v);
+}
+function classifyFailure(expected, output, truncated = false, prompt = '') {
+  if (truncated) return { code: 'truncated', label: 'Truncated at token limit', tone: 'warn' };
+  const out = cleanAnswerText(output, prompt);
+  if (!out) return { code: 'empty', label: 'Empty output', tone: 'bad' };
+  if (expected == null || String(expected).trim() === '') return null;
+  const exp = cleanAnswerText(expected, prompt);
+  if (!exp) return null;
+  if (out === exp) return { code: 'match', label: 'Matched', tone: 'good' };
+  if (out.toLowerCase().replace(/\s+/g, ' ') === exp.toLowerCase().replace(/\s+/g, ' ')) {
+    return { code: 'case_ws', label: 'Case / whitespace only', tone: 'warn' };
+  }
+  if ((exp.startsWith('{') && exp.endsWith('}')) || (exp.startsWith('[') && exp.endsWith(']'))) {
+    let expObj,
+      expValid = false;
+    try {
+      expObj = JSON.parse(exp);
+      expValid = true;
+    } catch {}
+    if (expValid) {
+      if (out.includes('```')) return { code: 'wrapper', label: 'Markdown fence around JSON', tone: 'warn' };
+      try {
+        const outObj = JSON.parse(out);
+        if (canonicalJson(outObj) === canonicalJson(expObj)) {
+          return { code: 'case_ws', label: 'JSON key order / formatting', tone: 'warn' };
+        }
+        if (
+          expObj &&
+          typeof expObj === 'object' &&
+          !Array.isArray(expObj) &&
+          outObj &&
+          typeof outObj === 'object' &&
+          !Array.isArray(outObj) &&
+          Object.keys(expObj).some((k) => !(k in outObj))
+        ) {
+          return { code: 'missing_keys', label: 'Missing JSON keys', tone: 'bad' };
+        }
+        return { code: 'json_value', label: 'Wrong JSON value', tone: 'bad' };
+      } catch {
+        return { code: 'invalid_json', label: 'Invalid JSON syntax', tone: 'bad' };
+      }
+    }
+  }
+  if (out.includes(exp) && out.length > exp.length) {
+    return { code: 'wrapper', label: 'Extra wrapper text', tone: 'warn' };
+  }
+  return { code: 'mismatch', label: 'Wrong value / label', tone: 'bad' };
+}
+function diagBadge(diag) {
+  return diag ? `<span class="diag-tag ${esc(diag.tone)}">${esc(diag.label)}</span>` : '';
+}
+function filterBarHtml(items, active, attrName, extraAttrs = '') {
+  return (
+    '<div class="filter-bar" role="group" aria-label="Filter results">' +
+    items
+      .map(
+        ([key, label, count]) =>
+          `<button type="button" class="filter-pill" ${attrName}="${esc(key)}" ${extraAttrs} aria-pressed="${active === key}">${esc(label)}${count == null ? '' : ' · ' + integer(count)}</button>`,
+      )
+      .join('') +
+    '</div>'
+  );
+}
+window.questionText = questionText;
+window.classifyFailure = classifyFailure;
+window.diagBadge = diagBadge;
+window.filterBarHtml = filterBarHtml;
+window.openFeedbackCorrection = (item) => {
+  show('Lab');
+  window.prefillLabFeedback?.(item);
+};
 function answerSummary(pairs) {
   const measured = pairs
     .map(([label, base, trial]) => [label, pairedStats(base, trial)])
@@ -1307,9 +1504,93 @@ function answerPair(rows, expected) {
 function comparisons(entries, id) {
   const first = entries[0]?.[1]?.comparisons || [];
   if (!first.length) return '';
-  const size = 3;
-  const start = Math.max(0, Math.min(answerPages.get(id) || 0, first.length - 1));
-  const end = Math.min(start + size, first.length);
+  const hasBase = entries[0][0] === 'base' && entries.length > 1;
+  const primary = entries.at(-1)?.[1]?.comparisons || first;
+  const primaryKey = entries.at(-1)?.[0] || entries[0][0];
+  const classified = first.map((r, idx) => {
+    const cand = primary[idx] || {};
+    const hasRef = typeof r.expected === 'string' && cleanAnswerText(r.expected, r.prompt) !== '';
+    const baseMatch =
+      hasBase &&
+      hasRef &&
+      !r.truncated &&
+      typeof r.output === 'string' &&
+      cleanAnswerText(r.output, r.prompt) === cleanAnswerText(r.expected, r.prompt);
+    const candMatch =
+      hasRef &&
+      !cand.truncated &&
+      typeof cand.output === 'string' &&
+      cleanAnswerText(cand.output, r.prompt) === cleanAnswerText(r.expected, r.prompt);
+    const outcome = !hasRef
+      ? cand.truncated
+        ? 'capped'
+        : 'unlabeled'
+      : hasBase
+        ? candMatch && !baseMatch
+          ? 'fixed'
+          : !candMatch && baseMatch
+            ? 'lost'
+            : candMatch
+              ? 'correct'
+              : 'missed'
+        : candMatch
+          ? 'correct'
+          : 'missed';
+    const diag =
+      !cand.pending && typeof cand.output === 'string' && outcome !== 'correct' && outcome !== 'fixed'
+        ? classifyFailure(r.expected, cand.output, Boolean(cand.truncated), r.prompt)
+        : null;
+    return { idx, row: r, cand, outcome, diag, capped: Boolean(cand.truncated || r.truncated) };
+  });
+  comparisonCache.set(
+    id,
+    classified.map((c) => ({
+      source: (snap?.name || 'run') + ' · ' + primaryKey,
+      prompt: questionText(c.row.prompt),
+      expected: c.row.expected ? cleanAnswerText(c.row.expected, c.row.prompt) : '',
+      rejected: typeof c.cand.output === 'string' ? cleanAnswerText(c.cand.output, c.row.prompt) : '',
+    })),
+  );
+  const activeFilter = answerFilters.get(id) || 'all';
+  const matchesFilter = (c) =>
+    activeFilter === 'all' ||
+    (activeFilter === 'lost' && c.outcome === 'lost') ||
+    (activeFilter === 'missed' && (c.outcome === 'missed' || c.outcome === 'lost')) ||
+    (activeFilter === 'fixed' && c.outcome === 'fixed') ||
+    (activeFilter === 'capped' && c.capped);
+  const filtered = classified.filter(matchesFilter);
+  const clusterCounts = new Map();
+  for (const c of classified) {
+    if (c.diag && c.diag.code !== 'match') {
+      clusterCounts.set(c.diag.label, [c.diag.tone, (clusterCounts.get(c.diag.label)?.[1] || 0) + 1]);
+    }
+  }
+  const clusterHtml = clusterCounts.size
+    ? '<div class="row">' +
+      [...clusterCounts.entries()]
+        .map(([label, [tone, n]]) => `<span class="diag-tag ${esc(tone)}">${esc(label)} · ${integer(n)}</span>`)
+        .join('') +
+      '</div>'
+    : '';
+  const pills = filterBarHtml(
+    [
+      ['all', 'All', classified.length],
+      ...(hasBase
+        ? [
+            ['lost', 'Lost', classified.filter((c) => c.outcome === 'lost').length],
+            ['fixed', 'Fixed', classified.filter((c) => c.outcome === 'fixed').length],
+          ]
+        : []),
+      ['missed', 'Missed', classified.filter((c) => c.outcome === 'missed' || c.outcome === 'lost').length],
+      ['capped', 'Token cap', classified.filter((c) => c.capped).length],
+    ],
+    activeFilter,
+    'data-answer-filter',
+    `data-job="${esc(id)}"`,
+  );
+  const size = 4;
+  const start = Math.max(0, Math.min(answerPages.get(id) || 0, Math.max(0, filtered.length - 1)));
+  const end = Math.min(start + size, filtered.length);
   const answer = ([key, result], index) => {
     const label = key === 'base' ? 'Frozen base' : key === 'final' ? 'Final adapter' : key;
     const row = result.comparisons?.[index];
@@ -1330,11 +1611,19 @@ function comparisons(entries, id) {
     return `<div><strong>${esc(label)}</strong>${typeof grade === 'string' ? ' · ' + esc(grade) : ''}<pre>${esc(output)}</pre>${note}</div>`;
   };
   const button = (label, index, off) =>
-    `<button data-job="${esc(id)}" data-answer-page="${index}" ${off ? 'disabled' : ''}>${label}</button>`;
+    `<button type="button" data-job="${esc(id)}" data-answer-page="${index}" ${off ? 'disabled' : ''}>${esc(label)}</button>`;
   const nav =
-    first.length > size
-      ? `<div class="row">${button('Previous', start - size, !start)}${integer(start + 1)}–${integer(end)} of ${integer(first.length)}${button('Next', end, end === first.length)}</div>`
+    filtered.length > size
+      ? `<div class="row">${button('Previous', Math.max(0, start - size), !start)}${integer(start + 1)}–${integer(end)} of ${integer(filtered.length)}${button('Next', end, end >= filtered.length)}</div>`
       : '';
+  const outcomeTag = (o) =>
+    ({
+      fixed: '<span class="diag-tag good">Fixed</span>',
+      lost: '<span class="diag-tag bad">Lost</span>',
+      correct: '<span class="diag-tag good">Correct</span>',
+      missed: '<span class="diag-tag bad">Missed</span>',
+      capped: '<span class="diag-tag warn">Token cap</span>',
+    })[o] || '';
   return (
     '<div class="row between"><h3>Generated answers</h3>' +
     nav +
@@ -1346,15 +1635,19 @@ function comparisons(entries, id) {
             .map(([key, result]) => [key === 'final' ? 'Final' : key, first, result.comparisons]),
         )
       : '') +
-    first
-      .slice(start, end)
-      .map(
-        (r, i) =>
-          `<div class="answer-pair"><strong>Question ${integer(start + i + 1)}${r.question_id ? ' · ' + esc(String(r.question_id)) : ''}</strong><pre>${esc(questionText(r.prompt))}</pre>
-        <div class="fields">${entries.map((entry) => answer(entry, start + i)).join('')}</div>
+    pills +
+    clusterHtml +
+    (filtered.length
+      ? filtered
+          .slice(start, end)
+          .map(
+            ({ idx, row: r, outcome, diag }) =>
+              `<div class="answer-pair" data-item-key="${esc(id + '-q-' + idx)}"><div class="row between"><div class="row"><strong>Question ${integer(idx + 1)}${r.question_id ? ' · ' + esc(String(r.question_id)) : ''}</strong>${outcomeTag(outcome)}${diagBadge(diag)}</div>${outcome === 'lost' || outcome === 'missed' ? `<button type="button" data-correct-job="${esc(id)}" data-correct-idx="${idx}">Add correction</button>` : ''}</div><pre>${esc(questionText(r.prompt))}</pre>
+        <div class="fields">${entries.map((entry) => answer(entry, idx)).join('')}</div>
         ${r.expected == null ? '' : `<details><summary>Reference answer</summary><pre>${esc(String(r.expected).replace(/^<\/think>/, ''))}</pre></details>`}</div>`,
-      )
-      .join('')
+          )
+          .join('')
+      : '<p class="muted">No answers match this filter.</p>')
   );
 }
 function savedAnswers(b, run) {
@@ -1397,7 +1690,7 @@ function generationStats(stats) {
   return (
     line('Answers requested', integer(stats.questions)) +
     line('Answers reused', integer(stats.answer_hits)) +
-    Object.entries(stats.seconds || {}).map(([label, t]) => line(esc(label) + ' generation', fmt(t, 2) + ' s')).join('') +
+    Object.entries(stats.seconds || {}).map(([label, t]) => line(label + ' generation', fmt(t, 2) + ' s')).join('') +
     '<details><summary>Generation cache</summary>' +
     line('Frozen layer passes', integer(stats.prefix_passes)) +
     line('Histories reused', integer(stats.hits)) +
@@ -1556,7 +1849,7 @@ function renderEval(s) {
             line('Rows reused', r.reused) +
             table(
               ['Question', 'Base NLL', 'Adapter NLL', 'Change'],
-              r.questions.map((q, i) =>
+              r.questions.map((q) =>
                 tr([esc(q.id), fmt(q.base, 4), fmt(q.final, 4), fmt(q.final - q.base, 4)]),
               ),
             );
@@ -1572,7 +1865,7 @@ function renderEval(s) {
         if (r?.external) content += externalResults(r.external, s.evaluations.slice(index + 1));
         if (!j.report && j.state === 'completed')
           content += '<p>Archived on disk in evaluations/' + esc(j.id) + '</p>';
-        return `<div class="panel"><div class="row between"><h2>${esc(j.request?.engine)} · ${date(j.created)}</h2>${badge(j.state)}</div>${content}</div>`;
+        return `<div class="panel" data-item-key="${esc(j.id)}"><div class="row between"><h2>${esc(j.request?.engine)} · ${date(j.created)}</h2>${badge(j.state)}</div>${content}</div>`;
       })
       .join(''),
   );
@@ -1585,12 +1878,13 @@ $('evaluate').onsubmit = async (e) => {
     extra = d.get('extra').trim();
   const request = { run_dir: selected, engine };
   if (engine === 'builtin') {
+    const genMode = d.get('generate');
     Object.assign(request, {
       checkpoints: d.getAll('checkpoint'),
       dataset: d.get('dataset').trim() || null,
       limit: Number(d.get('limit')),
-      generate: Number(d.get('count') ?? d.get('scope') ?? 0),
-      answers_only: d.get('generate') === 'answers',
+      generate: !genMode || genMode === '0' ? 0 : Number(d.get('count') ?? d.get('scope') ?? 0),
+      answers_only: genMode === 'answers',
       tokens: Number(d.get('tokens') ?? 16),
     });
     if (!request.checkpoints.length) return toast('Choose a checkpoint or the final export', true);
@@ -1812,7 +2106,7 @@ function renderCluster() {
               'Compute memory free',
               fmt(h.accelerator_free_gb, 1) + ' / ' + fmt(h.accelerator_total_gb, 1) + ' GiB',
             ) +
-            meter(1 - h.accelerator_free_gb / h.accelerator_total_gb) +
+            meter(h.accelerator_total_gb > 0 ? 1 - h.accelerator_free_gb / h.accelerator_total_gb : 0) +
             line('RAM available', fmt(n.host_free, 1) + ' GiB') +
             line('Disk available', fmt(h.disk_free_gb, 1) + ' GiB') +
             line('Assignment', active.join(', ') || n.current || (n.queued ? 'Queued' : 'Idle')) +
@@ -1973,8 +2267,6 @@ function externalWarning(c) {
 $('useTest').onclick = () => {
   if (snap?.test_path) $('evaluate').elements.dataset.value = snap.test_path;
 };
-let comparison = null,
-  requestedComparison = '';
 const traced = (s) =>
   s?.val_curve.filter((v) => v.questions?.length === s.bank?.rows.length && v.questions?.length) || [];
 const exact = (v) => v.questions.filter((q) => q.exact).length;
@@ -1992,6 +2284,20 @@ function bankSummary(s) {
     '</strong><button data-action="bank">Review questions</button></div>'
   );
 }
+$('questionScores').addEventListener('click', (e) => {
+  const fBtn = e.target.closest('button[data-bank-filter]');
+  if (fBtn && snap) {
+    bankFilter = fBtn.dataset.bankFilter;
+    renderBank(snap);
+    return;
+  }
+  const traceBtn = e.target.closest('button[data-trace-q]');
+  if (traceBtn && snap) {
+    const qIdx = traceBtn.dataset.traceQ === '' ? null : Number(traceBtn.dataset.traceQ);
+    show('Lab');
+    window.traceAttribution?.(selected, requestedComparison || '', qIdx);
+  }
+});
 $('bankStep').onchange = () => renderBank(snap);
 $('compareRun').onchange = async (e) => {
   const id = e.target.value,
@@ -2082,34 +2388,77 @@ function renderBank(s) {
   }
   const gains = current.questions.filter((q, i) => q.nll < reference.questions[i].nll).length;
   const losses = current.questions.filter((q, i) => q.nll > reference.questions[i].nll).length;
-  summary +=
-    '<p><span class="good">' +
-    gains +
-    ' lower loss</span> · <span class="warn">' +
-    losses +
-    ' higher loss</span></p>';
-  const rows = s.bank.rows.map((r, i) => {
+  const canTrace = s.config.objective === 'sft' && ['completed', 'stopped'].includes(s.status.state);
+  const items = s.bank.rows.map((r, i) => {
     const a = reference.questions[i],
       b = current.questions[i];
-    const label =
+    const outcome =
       a.exact === b.exact
         ? b.exact
-          ? 'Still correct'
-          : 'Still missed'
+          ? 'correct'
+          : 'missed'
         : b.exact
-          ? 'New match'
-          : 'Lost match';
-    const prompt = r.prompt.split('<|im_start|>user\n').at(-1).split('<|im_end|>')[0] || 'Text completion';
+          ? 'gained'
+          : 'lost';
+    const label = {
+      correct: 'Still correct',
+      missed: 'Still missed',
+      gained: 'New match',
+      lost: 'Lost match',
+    }[outcome];
+    const prompt = questionText(r.prompt) || 'Text completion';
     const delta = b.nll - a.nll;
-    return tr([
-      '<details><summary>' +
+    return { i, r, a, b, outcome, label, prompt, delta };
+  });
+  const counts = {
+    lost: items.filter((x) => x.outcome === 'lost').length,
+    missed: items.filter((x) => x.outcome === 'missed' || x.outcome === 'lost').length,
+    gained: items.filter((x) => x.outcome === 'gained').length,
+    worse: items.filter((x) => x.delta > 0).length,
+  };
+  summary +=
+    '<p><span class="good">' +
+    integer(counts.gained) +
+    ' new match</span> · <span class="' +
+    (counts.lost ? 'bad' : 'muted') +
+    '">' +
+    integer(counts.lost) +
+    ' lost match</span> · <span class="good">' +
+    integer(gains) +
+    ' lower loss</span> · <span class="warn">' +
+    integer(losses) +
+    ' higher loss</span></p>';
+  const pills = filterBarHtml(
+    [
+      ['all', 'All', items.length],
+      ['lost', 'Lost match', counts.lost],
+      ['missed', 'Missed', counts.missed],
+      ['gained', 'New match', counts.gained],
+      ['worse', 'Higher loss', counts.worse],
+    ],
+    bankFilter,
+    'data-bank-filter',
+  );
+  const visible = items.filter(
+    (x) =>
+      bankFilter === 'all' ||
+      (bankFilter === 'lost' && x.outcome === 'lost') ||
+      (bankFilter === 'missed' && (x.outcome === 'missed' || x.outcome === 'lost')) ||
+      (bankFilter === 'gained' && x.outcome === 'gained') ||
+      (bankFilter === 'worse' && x.delta > 0),
+  );
+  const rows = visible.map(({ i, r, a, b, label, prompt, delta }) =>
+    tr([
+      `<div data-item-key="bank-q-${i}"><details><summary>` +
+        (i + 1) +
+        '. ' +
         esc(prompt.slice(0, 72)) +
         (prompt.length > 72 ? '…' : '') +
         '</summary><pre>' +
         esc(r.prompt) +
         '</pre><p>Reference</p><pre>' +
         esc(r.answer) +
-        '</pre></details>',
+        '</pre></details></div>',
       '<span class="' + (b.exact ? 'good' : a.exact ? 'bad' : 'muted') + '">' + label + '</span>',
       fmt(a.nll, 3),
       fmt(b.nll, 3),
@@ -2119,36 +2468,43 @@ function renderBank(s) {
         (delta > 0 ? '+' : '') +
         fmt(delta, 3) +
         '</span>',
-    ]);
-  });
+      canTrace ? `<button type="button" data-trace-q="${i}">Attribution</button>` : '—',
+    ]),
+  );
   if (s.bank.rows.some((r) => r.overlap) || comparison?.bank.rows.some((r) => r.overlap))
     summary += alertBox(
       'Some questions also appear in training. Use separate examples to assess generalization.',
     );
   change(
     'questionScores',
-    '<p>' +
+    '<div class="row between"><p>' +
       esc(left) +
       ' → ' +
       esc(s.name) +
       ' · step ' +
       integer(current.step) +
-      '</p><h2>' +
+      '</p>' +
+      (canTrace ? '<button type="button" data-trace-q="">Trace in Attribution</button>' : '') +
+      '</div><h2>' +
       exact(reference) +
       ' → ' +
       exact(current) +
       ' exact matches out of ' +
-      rows.length +
+      items.length +
       '</h2>' +
       summary +
+      pills +
       '<p>Lower loss means the reference answer became more likely. An exact match requires every next token, including the ending, to match. Expand a question to see its reference.</p>' +
-      table(['Question', 'Result', 'Prior loss', 'Now', 'Change'], rows) +
+      (rows.length
+        ? table(['Question', 'Result', 'Prior loss', 'Now', 'Change', 'Diagnose'], rows)
+        : '<p class="muted">No questions match this filter.</p>') +
       '<p>Tracks up to 32 validation questions. Use New evaluation below to generate free-form answers. Compare runs with identical questions and settings to isolate data changes.</p>',
   );
 }
 
 let examples = [],
   offset = 0,
+  focusedRow = -1,
   revision = 0,
   reviewed,
   edited = false;
@@ -2171,6 +2527,7 @@ function datasetDraft() {
 function editedData() {
   revision++;
   reviewed = null;
+  focusedRow = -1;
   edited = true;
   $('audit').textContent = '';
   $('saveData').disabled = true;
@@ -2181,11 +2538,14 @@ function drawExamples() {
   const hits = examples
     .map((r, i) => i)
     .filter((i) => !q || JSON.stringify(examples[i]).toLowerCase().includes(q));
-  if (offset >= hits.length) offset = 0;
+  if (offset < 0 || offset >= hits.length) offset = 0;
   $('numRows').textContent = integer(hits.length) + ' examples';
   const tags = new Map();
-  for (const k of ['test', 'bank']) for (const i of reviewed?.[k] || []) tags.set(i, k);
-  for (const x of reviewed?.issues || []) tags.set(x.row, 'review');
+  // datasets.py emits 1-indexed row numbers in reviewed.bank, reviewed.test, and reviewed.issues[].row.
+  for (const k of ['test', 'bank']) {
+    for (const rowNum of reviewed?.[k] || []) tags.set(rowNum - 1, k);
+  }
+  for (const x of reviewed?.issues || []) tags.set(x.row - 1, 'review');
   $('rowList').innerHTML =
     hits
       .slice(offset, offset + 8)
@@ -2199,13 +2559,19 @@ function drawExamples() {
             r.question ||
             r.input ||
             JSON.stringify(r);
+        const rawTag = tags.get(i) || (reviewed?.counts ? 'train' : r.split || 'draft');
+        const normalizedTag = rawTag === 'val' ? 'bank' : rawTag;
         return (
           '<button data-index="' +
           i +
+          '" class="' +
+          (focusedRow === i ? 'row-focus' : '') +
           '"><span class="muted">' +
           (i + 1) +
-          ' · ' +
-          esc(tags.get(i) || (reviewed?.counts ? 'train' : r.split || 'draft')) +
+          '</span> &nbsp; <span class="split-tag ' +
+          esc(normalizedTag) +
+          '">' +
+          esc(rawTag) +
           '</span> &nbsp; ' +
           esc(String(preview).slice(0, 150)) +
           '</button>'
@@ -2218,16 +2584,22 @@ function drawExamples() {
         : 'Add examples here or import a dataset. Start with at least three independent prompts.') +
       '</p>';
   $('paging').hidden = hits.length <= 8;
-  $('prevRows').disabled = offset === 0;
+  $('prevRows').disabled = offset <= 0;
   $('nextRows').disabled = offset + 8 >= hits.length;
   $('rowPage').textContent = offset + 1 + '–' + Math.min(hits.length, offset + 8) + ' of ' + hits.length;
 }
+window.focusDataRow = (i) => {
+  focusedRow = i;
+  offset = Math.max(0, Math.floor(i / 8) * 8);
+  drawExamples();
+  $('rowList').querySelector(`button[data-index="${i}"]`)?.focus();
+};
 $('rowSearch').oninput = () => {
   offset = 0;
   drawExamples();
 };
 $('prevRows').onclick = () => {
-  offset -= 8;
+  offset = Math.max(0, offset - 8);
   drawExamples();
 };
 $('nextRows').onclick = () => {
@@ -2334,7 +2706,7 @@ $('importData').onclick = async () => {
 function resetData(rows = [], info = {}) {
   const defaults = {
     name: 'my-examples',
-    model: field('model').value || snap?.config.model || '',
+    model: field('model').value || snap?.config.model || starterModel || '',
     limit: Number(field('max_seq_len').value) || snap?.config.max_seq_len || 512,
     objective: 'sft',
     seed: 42,
@@ -2348,6 +2720,7 @@ function resetData(rows = [], info = {}) {
   $('dsObjective').onchange();
   examples = rows;
   offset = 0;
+  focusedRow = -1;
   editedData();
   edited = false;
 }
@@ -2371,7 +2744,7 @@ $('practiceDraft').onclick = () =>
     const ticket = revision;
     const { rows } = await api('datasets/practice', { skill });
     if (ticket !== revision) throw Error('Draft changed. Load the sample again.');
-    resetData(rows, { name: 'practice-' + skill, model: field('model').value || $('dsModel').value });
+    resetData(rows, { name: 'practice-' + skill, model: field('model').value || $('dsModel').value || starterModel });
     edited = true;
     $('audit').textContent = 'Review the sample, then check the data to save a version for training.';
   });
@@ -2458,6 +2831,7 @@ async function checkData() {
     const a = await api('datasets/review', datasetDraft());
     if (ticket !== revision) return;
     reviewed = a;
+    if ((a.approximate || a.overlong > 0) && $('dsSplitSettings')) $('dsSplitSettings').open = true;
     drawExamples();
     $('audit').innerHTML =
       (a.approximate

@@ -7,10 +7,12 @@
     draftPlan = null,
     stage = 0,
     current = null,
+    lastStatus = null,
     timer,
     view = 0;
   const stages = ['Pick', 'Prepare', 'Review', 'Results'];
-  const score = (a, b, n) => `<div class="tune-score">${a} → <span>${b}</span> / ${n} correct</div>`;
+  const score = (a, b, n) =>
+    `<div class="tune-score">${integer(a)} → <span>${integer(b)}</span> / ${integer(n)} correct</div>`;
   const notice = (text = '') => {
     id('Notice').textContent = text;
     id('Notice').hidden = !text;
@@ -47,6 +49,7 @@
       ...list.map((p) => [p.id, p.name + ' · ' + p.state + ' · ' + date(p.created)]),
     ]);
     id('History').hidden = !list.length;
+    return list;
   }
   async function options() {
     const o = await call('options');
@@ -295,7 +298,7 @@
     id('Instruction').value =
       p.original_instruction ??
       p.instruction.replace(/(?:^|\n)(?:Reply with just the label\.|Return only compact JSON\.)$/, '');
-    id('Model').value = p.model;
+    id('Model').value = [...id('Model').options].some((o) => o.value === p.model) ? p.model : '';
     id('Path').value = p.model;
     id('Model').onchange();
   }
@@ -310,6 +313,58 @@
       map();
       step(1);
     });
+  }
+  function diagnosisPanel(s) {
+    const d = s.diagnosis || s.diagnose_answers;
+    const actions = d?.next_actions || s.next_actions;
+    const buckets = d?.buckets || d?.failures || d?.failure_counts;
+    const regSlices = d?.regressed_slices;
+    const weakSlices = d?.weakest_slices;
+    const bias = d?.dominant_label_bias;
+    if (!buckets && !actions?.length && !regSlices?.length && !weakSlices?.length && !bias) return '';
+    let content = '';
+    if (buckets && typeof buckets === 'object') {
+      const entries = Array.isArray(buckets) ? buckets : Object.entries(buckets).filter(([, n]) => n > 0);
+      if (entries.length) {
+        content +=
+          '<div class="row">' +
+          entries
+            .map(([k, v]) => {
+              const label = typeof k === 'string' ? k.replaceAll('_', ' ') : String(v?.kind || '');
+              const count = typeof v === 'number' ? v : v?.count;
+              return `<span class="diag-tag warn">${esc(label)}${Number.isFinite(count) ? ' · ' + integer(count) : ''}</span>`;
+            })
+            .join('') +
+          '</div>';
+      }
+    }
+    if (Array.isArray(regSlices) && regSlices.length) {
+      content +=
+        '<p class="bad">Regressed slices: ' +
+        regSlices.map((sl) => esc(typeof sl === 'string' ? sl : sl?.slice || JSON.stringify(sl))).join(' · ') +
+        '</p>';
+    }
+    if (Array.isArray(weakSlices) && weakSlices.length) {
+      content +=
+        '<p class="warn">Weakest slices: ' +
+        weakSlices.map((sl) => esc(typeof sl === 'string' ? sl : sl?.slice || JSON.stringify(sl))).join(' · ') +
+        '</p>';
+    }
+    if (bias) {
+      const biasText =
+        typeof bias === 'string'
+          ? bias
+          : bias.label
+            ? `Predicted "${bias.label}" on ${bias.predicted ?? '?'} rows vs ${bias.expected ?? '?'} expected`
+            : JSON.stringify(bias);
+      content += '<p class="warn">Label bias: ' + esc(biasText) + '</p>';
+    }
+    if (Array.isArray(actions) && actions.length) {
+      content += actions
+        .map((item) => '<p>• ' + esc(typeof item === 'string' ? item : item?.summary || item?.reason || JSON.stringify(item)) + '</p>')
+        .join('');
+    }
+    return content ? panel('Failure diagnosis & recommended next steps', content) : '';
   }
   function comparison(s) {
     const t = s.test,
@@ -333,7 +388,7 @@
             : 'These final questions were previously used. Bring a fresh test set for a new independent check.'
           : 'No confirmed setting improved enough. The final set was left unused.';
     const recipe = s.development_recipe;
-    return `<div class="panel"><h2>${headline}</h2>
+    return `<div class="panel"><h2>${esc(headline)}</h2>
       ${t ? score(t.before, t.after, t.questions) : trial ? score(trial.stock, trial.correct, p.counts.val) : ''}
       <p>${esc(message)}</p>
       ${recipe ? line('Selected training groups', recipe.sources.join(' · ')) + line('Settings', 'Layers ' + recipe.layers.join(', ') + ' · rank ' + recipe.rank + ' · learning rate ' + recipe.rate) : ''}
@@ -344,30 +399,41 @@
   }
   function results(s, refresh = false) {
     if (!refresh) step(3);
+    lastStatus = s;
     const p = (current = s.plan);
     const complete = s.state === 'Complete';
     const state = s.state.startsWith('Running ') ? 'Comparing settings' : s.state;
-    const progress = s.progress,
+    const progress = s.progress || {},
       cache = progress.precache_progress;
+    const stepInfo =
+      progress.step && progress.total_steps
+        ? ' · step ' + integer(progress.step) + ' / ' + integer(progress.total_steps)
+        : progress.done && progress.total
+          ? ' · ' + integer(progress.done) + ' / ' + integer(progress.total)
+          : '';
     const detail = progress.variant
       ? (progress.variant === 'base' ? 'Original' : 'Tuned') +
         ' · ' +
-        (progress.phase || 'Generating answers').replaceAll('_', ' ')
+        (progress.phase || 'Generating answers').replaceAll('_', ' ') +
+        stepInfo
       : cache && progress.phase === 'precaching_frozen_layers'
-        ? 'Preparing reusable training data · ' + cache.completed_stages + ' / ' + cache.total_stages
+        ? 'Preparing reusable training data · ' +
+          integer(cache.completed_stages) +
+          ' / ' +
+          integer(cache.total_stages)
         : progress.phase && progress.phase !== 'idle'
-          ? progress.phase.replaceAll('_', ' ')
+          ? progress.phase.replaceAll('_', ' ') + stepInfo
           : '';
     const rows = s.trials.map((t) =>
       tr(
         [
           esc(t.omit ? 'Without ' + t.omit : 'All groups'),
-          esc(t.adapter.layers.join(', ')),
-          t.adapter.rank,
-          t.lr,
-          t.stock + ' → ' + t.correct + ' / ' + p.counts.val,
-          '+' + t.gained + ' / −' + t.lost,
-          (t.stock_capped ?? '–') + ' → ' + t.capped,
+          esc((t.adapter?.layers || []).join(', ')),
+          esc(t.adapter?.rank),
+          esc(t.lr),
+          integer(t.stock) + ' → ' + integer(t.correct) + ' / ' + integer(p.counts.val),
+          '+' + integer(t.gained) + ' / −' + integer(t.lost),
+          (t.stock_capped == null ? '–' : integer(t.stock_capped)) + ' → ' + integer(t.capped),
           duration(t.seconds),
           `<button data-trial="${esc(t.name)}">Answers</button>`,
         ],
@@ -377,16 +443,16 @@
     const effects = (s.contrasts || []).map((c) =>
       tr([
         esc(c.group),
-        c.steps,
-        c.gained.length,
-        c.lost.length,
-        c.net > 0 ? 'Helped by ' + c.net : c.net < 0 ? 'Hurt by ' + -c.net : 'No net change',
+        integer(c.steps),
+        integer(c.gained?.length ?? 0),
+        integer(c.lost?.length ?? 0),
+        c.net > 0 ? 'Helped by ' + integer(c.net) : c.net < 0 ? 'Hurt by ' + integer(-c.net) : 'No net change',
       ]),
     );
     const body = `<div class="panel">
       <div class="row between"><h2>${esc(p.name)} · ${esc(state)}</h2>${s.active ? '<button id="tuneStop">Stop search</button>' : ''}</div>
-      <p>${s.trials.length} trials complete${complete ? '' : ' of up to ' + p.max_trials} · ${duration(s.elapsed)} elapsed · ${esc(short(p.model))}</p>
-      ${s.active ? meter((100 * s.trials.length) / p.max_trials) + '<p>' + esc(detail) + '</p>' : ''}
+      <p>${integer(s.trials.length)} trials complete${complete ? '' : ' of up to ' + integer(p.max_trials)} · ${duration(s.elapsed)} elapsed · ${esc(short(p.model))}</p>
+      ${s.active ? meter(p.max_trials ? s.trials.length / p.max_trials : 0) + '<p>' + esc(detail) + '</p>' : ''}
       ${s.error ? alertBox(s.error) : ''}
       ${!s.active && !complete ? '<button id="tuneRevise">Review and retry</button>' : ''}
       ${complete ? line('Cache preparation', duration(s.cache_s)) + (s.test ? line('Final check', duration(s['test-answers_s'])) : '') : ''}
@@ -394,6 +460,7 @@
     change(
       'tuneResults',
       (complete ? comparison(s) : '') +
+        diagnosisPanel(s) +
         body +
         (effects.length
           ? panel(
@@ -416,7 +483,7 @@
       id('Stop').onclick = () =>
         modal(
           'Stop this search?',
-          '<p>Completed comparisons and reusable cache entries stay on this Mac.</p>',
+          '<p>Completed comparisons and reusable cache entries stay on this machine.</p>',
           async () => {
             await call('stop', { id: p.id });
           },
@@ -427,7 +494,7 @@
         modal(
           'Run the final test?',
           '<p>Compare this adapter against the original model on ' +
-            p.counts.test +
+            integer(p.counts.test) +
             ' reserved questions. No additional training. The questions can only be used once.</p>',
           async () => {
             results(await call('final', { id: p.id }));
@@ -459,39 +526,180 @@
       if (ticket === view) timer = setTimeout(() => poll(key, ticket), 5000);
     }
   }
+  function trialDisplay(t) {
+    return (
+      t.name +
+      ' · ' +
+      (t.omit ? 'Without ' + t.omit : 'All groups') +
+      ' · r' +
+      (t.adapter?.rank ?? '?') +
+      ' · lr ' +
+      t.lr +
+      ' (' +
+      t.correct +
+      ' correct)'
+    );
+  }
+  async function openAnswersModal(initialTrial) {
+    const searchId = current.id;
+    const trialList = lastStatus?.trials || [];
+    const answerBank = new Map();
+    answerBank.set(initialTrial, await call('answers', { id: searchId, trial: initialTrial }));
+    let primaryTrial = initialTrial,
+      peerTrial = '',
+      filter = 'all';
+
+    function outcomeOf(r) {
+      if (r.before_match === r.after_match) return r.after_match ? 'correct' : 'missed';
+      return r.after_match ? 'fixed' : 'lost';
+    }
+    const labelMap = {
+      correct: 'Still correct',
+      missed: 'Still missed',
+      fixed: 'Fixed',
+      lost: 'Lost',
+    };
+    const toneMap = {
+      correct: 'good',
+      fixed: 'good',
+      missed: 'bad',
+      lost: 'bad',
+    };
+    const extractQ = (r) => (window.questionText ? window.questionText(r.prompt) : r.prompt);
+
+    function renderModalBody() {
+      const answers = answerBank.get(primaryTrial) || [];
+      const peerAnswers = peerTrial ? answerBank.get(peerTrial) || [] : null;
+      const items = answers.map((r, i) => {
+        const peer = peerAnswers?.[i] || null;
+        const outcome = outcomeOf(r);
+        const diag =
+          !r.after_match && window.classifyFailure
+            ? window.classifyFailure(r.expected, r.after, Boolean(r.after_capped), r.prompt)
+            : null;
+        const differs = Boolean(peer && (peer.after !== r.after || peer.after_capped !== r.after_capped));
+        return { i, r, peer, outcome, diag, differs, capped: Boolean(r.after_capped || r.before_capped || peer?.after_capped) };
+      });
+      const clusters = new Map();
+      for (const x of items) {
+        if (x.diag && x.diag.code !== 'match') {
+          clusters.set(x.diag.label, [x.diag.tone, (clusters.get(x.diag.label)?.[1] || 0) + 1]);
+        }
+      }
+      const clusterRow = clusters.size
+        ? '<div class="row">' +
+          [...clusters.entries()]
+            .map(([lbl, [tone, n]]) => `<span class="diag-tag ${esc(tone)}">${esc(lbl)} · ${integer(n)}</span>`)
+            .join('') +
+          '</div>'
+        : '';
+      const filterDefs = [
+        ['all', 'All', items.length],
+        ['lost', 'Lost', items.filter((x) => x.outcome === 'lost').length],
+        ['missed', 'Still missed', items.filter((x) => x.outcome === 'missed').length],
+        ['fixed', 'Fixed', items.filter((x) => x.outcome === 'fixed').length],
+        ['capped', 'Cut short', items.filter((x) => x.capped).length],
+        ...(peerAnswers ? [['diff', 'Trials differ', items.filter((x) => x.differs).length]] : []),
+      ];
+      const pills = window.filterBarHtml
+        ? window.filterBarHtml(filterDefs, filter, 'data-tune-filter')
+        : '';
+      const visible = items.filter(
+        (x) =>
+          filter === 'all' ||
+          (filter === 'lost' && x.outcome === 'lost') ||
+          (filter === 'missed' && x.outcome === 'missed') ||
+          (filter === 'fixed' && x.outcome === 'fixed') ||
+          (filter === 'capped' && x.capped) ||
+          (filter === 'diff' && x.differs),
+      );
+      const otherTrials = trialList.filter((t) => t.name !== primaryTrial);
+      const peerSelect =
+        otherTrials.length > 0
+          ? '<div class="fields"><label>Inspecting trial<select id="tunePrimaryTrial">' +
+            opts(trialList.map((t) => [t.name, trialDisplay(t)])) +
+            '</select></label><label>Compare against trial<select id="tunePeerTrial">' +
+            opts([['', 'Original model only'], ...otherTrials.map((t) => [t.name, trialDisplay(t)])]) +
+            '</select></label></div>'
+          : '';
+      const listHtml = visible.length
+        ? visible
+            .map(({ i, r, peer, outcome, diag }) => {
+              const qText = extractQ(r);
+              const peerOutcome = peer ? outcomeOf(peer) : '';
+              return `<details ${visible.length <= 6 || outcome === 'lost' ? 'open' : ''}><summary><span class="diag-tag ${toneMap[outcome]}">${labelMap[outcome]}</span> ${diag ? window.diagBadge(diag) + ' ' : ''}${peer ? `<span class="diag-tag ${toneMap[peerOutcome]}">Peer: ${labelMap[peerOutcome]}</span> ` : ''}Q${i + 1} · ${esc(qText.slice(0, 110))}</summary>
+                <pre>${esc(qText)}</pre>
+                <div class="trial-compare-grid">
+                  <div><strong>Expected</strong><pre>${esc(r.expected)}</pre></div>
+                  <div><strong>Original</strong>${r.before_capped ? ' <span class="warn">(cut short)</span>' : ''}<pre>${esc(r.before || '(empty)')}</pre></div>
+                  <div><strong>${esc(primaryTrial)}</strong>${r.after_capped ? ' <span class="warn">(cut short)</span>' : ''}<pre>${esc(r.after || '(empty)')}</pre></div>
+                  ${peer ? `<div><strong>${esc(peerTrial)}</strong>${peer.after_capped ? ' <span class="warn">(cut short)</span>' : ''}<pre>${esc(peer.after || '(empty)')}</pre></div>` : ''}
+                </div>
+                ${!r.after_match ? `<div class="row"><button type="button" data-tune-correct="${i}">Add correction in Lab</button></div>` : ''}</details>`;
+            })
+            .join('')
+        : '<p class="muted">No answers match this filter.</p>';
+
+      $('promptTitle').textContent = 'Generated answers · ' + primaryTrial;
+      $('promptBody').innerHTML = peerSelect + pills + clusterRow + listHtml;
+      if ($('tunePrimaryTrial')) {
+        $('tunePrimaryTrial').value = primaryTrial;
+        $('tunePrimaryTrial').onchange = async (ev) => {
+          const next = ev.target.value;
+          if (!answerBank.has(next)) answerBank.set(next, await call('answers', { id: searchId, trial: next }));
+          primaryTrial = next;
+          if (peerTrial === primaryTrial) peerTrial = '';
+          renderModalBody();
+        };
+      }
+      if ($('tunePeerTrial')) {
+        $('tunePeerTrial').value = peerTrial;
+        $('tunePeerTrial').onchange = async (ev) => {
+          const next = ev.target.value;
+          if (next && !answerBank.has(next)) {
+            answerBank.set(next, await call('answers', { id: searchId, trial: next }));
+          }
+          peerTrial = next;
+          if (!peerTrial && filter === 'diff') filter = 'all';
+          renderModalBody();
+        };
+      }
+      $('promptBody').onclick = (ev) => {
+        const fBtn = ev.target.closest('button[data-tune-filter]');
+        if (fBtn) {
+          filter = fBtn.dataset.tuneFilter;
+          renderModalBody();
+          return;
+        }
+        const cBtn = ev.target.closest('button[data-tune-correct]');
+        if (cBtn) {
+          const row = (answerBank.get(primaryTrial) || [])[Number(cBtn.dataset.tuneCorrect)];
+          if (row) {
+            $('dialog').close();
+            window.openFeedbackCorrection?.({
+              source: (current?.name || 'Auto-tune') + ' · ' + primaryTrial,
+              prompt: extractQ(row),
+              expected: row.expected,
+              rejected: row.after,
+            });
+          }
+        }
+      };
+    }
+
+    modal('Generated answers · ' + primaryTrial, '<p class="muted">Loading…</p>', async () => {}, 'Done', true);
+    renderModalBody();
+  }
   id('Results').onclick = (e) => {
     const trial = e.target.closest('button')?.dataset.trial;
     if (!trial) return;
-    attempt(async () => {
-      const answers = await call('answers', { id: current.id, trial });
-      const label = (r) =>
-        r.before_match === r.after_match
-          ? r.after_match
-            ? 'Still correct'
-            : 'Still missed'
-          : r.after_match
-            ? 'Fixed'
-            : 'Lost';
-      const question = (r) =>
-        r.prompt
-          .split('<|im_start|>user\n')
-          .pop()
-          .split('<|message_user|><|content_text|>')
-          .pop()
-          .split(/<\|im_end\|>|<\|end_message\|>/)[0];
-      const html = answers
-        .map(
-          (r) => `<details><summary>${label(r)} · ${esc(question(r).slice(0, 150))}</summary>
-        <pre>${esc(question(r))}</pre>${line('Expected', r.expected)}${line('Original', r.before + (r.before_capped ? ' (cut short)' : ''))}${line('Tuned', r.after + (r.after_capped ? ' (cut short)' : ''))}</details>`,
-        )
-        .join('');
-      modal('Generated answers', html, async () => {}, 'Done');
-    });
+    attempt(() => openAnswersModal(trial));
   };
   function fresh() {
     files = [];
     excluded = [];
     current = null;
+    lastStatus = null;
     draftPlan = null;
     id('Name').value = 'My examples';
     id('Instruction').value = '';
@@ -545,8 +753,16 @@
   window.showTuning = () =>
     attempt(async () => {
       clearTimeout(timer);
-      await Promise.all([options(), history()]);
+      const [, list] = await Promise.all([options(), history()]);
       id('Model').onchange();
+      if (stage === 0 && !files.length && !current) {
+        const activeSearch = (list || []).find((p) => p.state === 'Running');
+        if (activeSearch) {
+          id('History').value = activeSearch.id;
+          results(await call('status', { id: activeSearch.id }));
+          return;
+        }
+      }
       if (stage === 3 && current) await poll(current.id, view);
     });
   step(0);

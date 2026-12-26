@@ -133,3 +133,41 @@ def test_unauthorized_post_does_not_read_body():
     handler.headers = {"Authorization": "Bearer wrong"}
     handler.reply = lambda status: status
     assert handler.do_POST() == 401
+
+
+def test_feedback_cli_list_open_review_and_export(studio, capsys):
+    from layerstream.cli import main
+
+    ws = str(studio.workspace_dir)
+    assert feedback._ingest(studio.workspace_dir, failure(event_id="cli-1"), True) == "pending"
+    assert main(["feedback", "--workspace", ws, "list"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    fid = listed["pending"][0]["id"]
+
+    assert main(["feedback", "--workspace", ws, "open", str(fid)]) == 0
+    opened = json.loads(capsys.readouterr().out)
+    assert opened["response"] == "December"
+
+    assert (
+        main(
+            [
+                "feedback",
+                "--workspace",
+                ws,
+                "review",
+                str(fid),
+                "--kind",
+                "sft",
+                "--reviewer",
+                "Alex",
+                "--answer",
+                "May",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert main(["feedback", "--workspace", ws, "export", "--kind", "sft"]) == 0
+    exported = json.loads(capsys.readouterr().out)
+    assert exported["count"] == 1 and Path(exported["path"]).is_file()

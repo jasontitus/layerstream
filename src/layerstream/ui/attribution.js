@@ -6,7 +6,9 @@
     $(id).innerHTML = text;
   };
   const delta = (v) => (v > 0 ? '+' : '') + fmt(v, 6);
-  const question = (s) => s.split('<|im_start|>user\n').at(-1).split('<|im_end|>')[0];
+  const question = (s) =>
+    window.questionText ? window.questionText(s) : String(s ?? '').split('<|im_start|>user\n').at(-1).split('<|im_end|>')[0];
+  let pendingTrace = null;
   function preview(key, row, count = 1) {
     let label = key.slice(0, 12);
     if (row) {
@@ -53,13 +55,47 @@
               ' worse · ' +
               integer(g.intervals) +
               ' total</summary>' +
-              g.steps.map(([a, b]) => 'Step ' + a + ' → ' + b).join('<br>') +
+              g.steps.map(([a, b]) => 'Step ' + integer(a) + ' → ' + integer(b)).join('<br>') +
               (g.intervals > 8 ? '<br>First 8 shown' : '') +
               '</details>',
             integer(g.gains) + ' gained · ' + integer(g.losses) + ' lost',
           ]),
         ),
       ),
+    );
+  }
+  function rankingPanel(rawRanking, recs = []) {
+    const rows = Array.isArray(rawRanking)
+      ? rawRanking
+      : rawRanking && typeof rawRanking === 'object'
+        ? [...(rawRanking.harmful || []), ...(rawRanking.helpful || [])]
+        : [];
+    const recHtml =
+      Array.isArray(recs) && recs.length
+        ? recs.map((r) => '<p>• ' + esc(typeof r === 'string' ? r : r?.reason || JSON.stringify(r)) + '</p>').join('')
+        : '';
+    if (!rows.length && !recHtml) return '';
+    return panel(
+      'Individual training rows · exposure-weighted association',
+      recHtml +
+        (rows.length
+          ? '<p>Marginal loss change across all measured intervals containing each row.</p>' +
+            table(
+              ['Training example', 'Exposures', 'Marginal loss Δ', 'Regression rate'],
+              rows.slice(0, 12).map((item) =>
+                tr([
+                  '<div class="break">' + preview(item.key, data.previews?.[item.key], item.exposures || 1) + '</div>',
+                  integer(item.exposures ?? item.count ?? 1),
+                  delta(item.marginal_nll_delta ?? item.delta ?? item.mean_delta ?? 0),
+                  item.regression_rate != null
+                    ? fmt(100 * item.regression_rate, 0) + '%'
+                    : item.worse != null && item.intervals != null
+                      ? integer(item.worse) + ' / ' + integer(item.intervals)
+                      : '—',
+                ]),
+              ),
+            )
+          : ''),
     );
   }
   function render() {
@@ -106,13 +142,14 @@
         '<p>These are associations. Earlier updates and the learning rate also affect the result. A mixed group has one shared score. Showing up to five groups in each direction.</p>' +
         evidence('Loss fell after these examples', q.improved) +
         evidence('Loss rose after these examples', q.regressed) +
+        rankingPanel(q.example_ranking || data.example_ranking, data.recommendations) +
         panel(
           'Check one change',
           '<p>Review the row in Data, save a copy with one replacement and keep the same questions, seed and settings. For clearer signals use one row per update and validate every step. Compare the two runs above. Keep the final test set separate.</p>',
         ),
     );
   }
-  async function analyze() {
+  async function analyze(desiredQuestion = null) {
     const current = ++ticket;
     put('attrOutput', 'Reading recorded steps…');
     try {
@@ -130,16 +167,24 @@
           ) +
           '</select></label><div id="attrEvidence"></div>',
       );
+      if (Number.isInteger(desiredQuestion) && desiredQuestion >= 0 && desiredQuestion < data.items.length) {
+        $('attrQuestion').value = String(desiredQuestion);
+      }
       $('attrQuestion').onchange = render;
       render();
     } catch (e) {
       if (current === ticket) put('attrOutput', alertBox(e.message));
     }
   }
+  window.requestAttributionTrace = (runDir, peerDir = '', questionIndex = null) => {
+    pendingTrace = { runDir, peerDir, questionIndex };
+  };
   window.showAttribution = (candidates) => {
     ticket++;
     const runs = candidates.filter((r) => r.objective === 'sft');
-    const old = $('attrRun')?.value || $('labSource').value;
+    const traceReq = pendingTrace;
+    pendingTrace = null;
+    const old = traceReq?.runDir || $('attrRun')?.value || $('labSource').value;
     if (!runs.length) {
       put(
         'labAttribution',
@@ -178,9 +223,12 @@
       );
     }
     pick();
+    if (traceReq?.peerDir && [...$('attrPeer').options].some((o) => o.value === traceReq.peerDir)) {
+      $('attrPeer').value = traceReq.peerDir;
+    }
     $('attrRun').onchange = pick;
     $('attrPeer').onchange = reset;
-    $('attrAnalyze').onclick = analyze;
+    $('attrAnalyze').onclick = () => analyze();
     $('attrOutput').onclick = (e) => {
       const d = e.target.dataset;
       if (!d.version) return;
@@ -191,11 +239,15 @@
           throw Error('Row no longer available');
         show('Data');
         resetData(result.rows, result.info);
-        offset = i;
-        drawExamples();
-        $('rowList').querySelector('button')?.focus();
-        toast('Select the first visible row to edit this copy');
+        if (window.focusDataRow) window.focusDataRow(i);
+        else {
+          offset = Math.max(0, Math.floor(i / 8) * 8);
+          drawExamples();
+          $('rowList').querySelector(`button[data-index="${i}"]`)?.focus();
+        }
+        toast('Focused row ' + (i + 1) + ' in Data');
       });
     };
+    if (traceReq) analyze(traceReq.questionIndex);
   };
 })();

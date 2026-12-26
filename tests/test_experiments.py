@@ -287,3 +287,31 @@ def test_adaptive_excludes_contaminated_and_incomplete_pairs(setup):
     plan["trials"][0]["state"] = "assigned"
     with pytest.raises(ValueError, match="Finish"):
         xp._recommend(plan, [], 4)
+
+
+def test_variant_ranking_and_nll_generation_disagreement(setup):
+    sup, _, _ = setup
+    plan = _observed_plan(setup, "9" * 16, {10: -0.1, 11: -0.1})
+    # Attach generated answers where variant 1 improves NLL (-0.8 vs control? wait: check delta)
+    # In _observed_plan, at rate=0.002 trial[0] (control) has nll = 2 + (-0.1 - 0.4) = 1.5,
+    # while second variant has nll = 2 + (-0.1 + 0.4) = 2.3 (+0.8 worse NLL than control!).
+    for t in plan["trials"]:
+        is_ctl = t["label"] == plan["trials"][0]["label"]
+        t["exact"] = 1 if is_ctl else 0
+        t["answers"] = [
+            dict(
+                expected="yes",
+                adapter_output="no" if is_ctl else "yes",
+                adapter_truncated=False,
+            )
+        ]
+    folder = xp._directory(sup, plan["id"])
+    folder.mkdir(parents=True)
+    xp._save(folder, plan)
+    rep = xp.handle(sup, "report", dict(id=plan["id"]))
+    vr = rep["variant_ranking"]
+    assert len(vr) == 2 and vr[0]["is_control"] and vr[1]["mean_nll_delta"] > 0
+    # Variant 2 had worse NLL (+0.8) than control yet higher generated exact match (+1) -> disagreement flagged!
+    assert any(c.get("nll_generation_disagreement") for c in rep["comparisons"])
+    rec = xp.handle(sup, "recommend", dict(id=plan["id"], budget=4))
+    assert rec["variant_ranking"] == vr

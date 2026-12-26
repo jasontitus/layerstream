@@ -1,4 +1,4 @@
-"""Zero-Metal Apple Silicon CPU Acceleration Bridge (NEON `.lscache` Codec, C MoE Router, SME2/AMX LoRA `dW`)."""
+"""Cross-Platform Zero-GPU CPU Acceleration Bridge (NEON/AVX2 `.lscache` Codec, C MoE Router, SME2/AMX LoRA `dW`)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import hashlib
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -22,7 +23,7 @@ import numpy as np
 _HERE = Path(__file__).resolve().parent
 _SRC_C = _HERE / "cpu_accel.c"
 _DEFAULT_BUILD_DIR = _HERE / "_build"
-_BUILD_LOCK = threading.Lock()
+_BUILD_LOCK = threading.RLock()
 _LIB_CACHE: ctypes.CDLL | None = None
 _LIB_FAILED = False
 
@@ -39,44 +40,79 @@ def _resolve_writable_build_dir() -> Path:
     return fallback
 
 
+def _linux_has_avx2() -> bool:
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        return False
+    try:
+        txt = Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
+        return "avx2" in txt
+    except OSError:
+        return False
+
+
 def compile_cpu_accel(*, force: bool = False) -> Path | None:
-    """Atomically compile `cpu_accel.c` into an arch+content-hashed `.dylib` on macOS (Fixes MEDIUM-2)."""
-    if sys.platform != "darwin":
+    """Atomically compile `cpu_accel.c` into an arch+content-hashed shared library on macOS or Linux."""
+    if sys.platform not in ("darwin", "linux"):
         return None
-    arch = platform.machine() or "arm64"
+    arch = platform.machine() or "generic"
+    is_darwin = sys.platform == "darwin"
+    ext = "dylib" if is_darwin else "so"
+    avx2_tag = "_avx2" if (not is_darwin and _linux_has_avx2()) else ""
     src_bytes = _SRC_C.read_bytes()
-    sha12 = hashlib.sha256(src_bytes).hexdigest()[:12]
+    sha12 = hashlib.sha256(src_bytes + avx2_tag.encode()).hexdigest()[:12]
     build_dir = _resolve_writable_build_dir()
-    target = build_dir / f"libcpu_accel_{arch}_{sha12}.dylib"
+    target = build_dir / f"libcpu_accel_{sys.platform}_{arch}{avx2_tag}_{sha12}.{ext}"
     if target.is_file() and not force:
         return target
 
     with _BUILD_LOCK:
         if target.is_file() and not force:
             return target
-        tmp = build_dir / f".libcpu_accel_{arch}_{sha12}.{os.getpid()}.{threading.get_ident()}.tmp.dylib"
-        cmd = [
-            "clang",
-            "-arch",
-            arch,
-            "-O3",
-            "-dynamiclib",
-            "-std=c11",
-            "-fno-fast-math",
-            "-ffp-contract=off",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-framework",
-            "Accelerate",
-            str(_SRC_C),
-            "-o",
-            str(tmp),
-        ]
+        tmp = build_dir / f".libcpu_accel_{sys.platform}_{arch}_{sha12}.{os.getpid()}.{threading.get_ident()}.tmp.{ext}"
+        if is_darwin:
+            cmd = [
+                "clang",
+                "-arch",
+                arch,
+                "-O3",
+                "-dynamiclib",
+                "-std=c11",
+                "-fno-fast-math",
+                "-ffp-contract=off",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-framework",
+                "Accelerate",
+                str(_SRC_C),
+                "-o",
+                str(tmp),
+            ]
+        else:
+            cc = shutil.which("gcc") or shutil.which("clang") or shutil.which("cc")
+            if not cc:
+                return None
+            cmd = [
+                cc,
+                "-O3",
+                "-shared",
+                "-fPIC",
+                "-std=c11",
+                "-fno-fast-math",
+                "-ffp-contract=off",
+                "-pthread",
+                "-Wall",
+                "-Wextra",
+                *(["-mavx2"] if avx2_tag else []),
+                str(_SRC_C),
+                "-lm",
+                "-o",
+                str(tmp),
+            ]
         try:
             subprocess.run(cmd, check=True, capture_output=True, text=True)
             os.replace(tmp, target)
-            for old in build_dir.glob(f"libcpu_accel_{arch}_*.dylib"):
+            for old in build_dir.glob(f"libcpu_accel_{sys.platform}_{arch}*.{ext}"):
                 if old != target:
                     try:
                         old.unlink()
@@ -91,7 +127,7 @@ def _get_lib() -> ctypes.CDLL | None:
     global _LIB_CACHE, _LIB_FAILED
     if _LIB_CACHE is not None:
         return _LIB_CACHE
-    if _LIB_FAILED or sys.platform != "darwin":
+    if _LIB_FAILED or sys.platform not in ("darwin", "linux"):
         return None
     with _BUILD_LOCK:
         if _LIB_CACHE is not None:
@@ -99,10 +135,11 @@ def _get_lib() -> ctypes.CDLL | None:
         if _LIB_FAILED:
             return None
         try:
-            dylib = compile_cpu_accel()
-            if dylib is None:
+            shlib = compile_cpu_accel()
+            if shlib is None:
+                _LIB_FAILED = True
                 return None
-            lib = ctypes.CDLL(str(dylib))
+            lib = ctypes.CDLL(str(shlib))
         except (OSError, subprocess.SubprocessError) as exc:
             _LIB_FAILED = True
             warnings.warn(
@@ -128,6 +165,27 @@ def _get_lib() -> ctypes.CDLL | None:
 
         lib.ls_bf16_u16_to_f32.argtypes = [u16_p, f32_p, ctypes.c_size_t]
         lib.ls_bf16_u16_to_f32.restype = ctypes.c_int
+
+        lib.ls_quant_fp8_from_f32.argtypes = [
+            f32_p,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            u16_p,
+            i8_p,
+        ]
+        lib.ls_quant_fp8_from_f32.restype = ctypes.c_int
+
+        lib.ls_quant_int4_from_f32.argtypes = [
+            f32_p,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            ctypes.c_size_t,
+            u16_p,
+            u16_p,
+            u8_p,
+        ]
+        lib.ls_quant_int4_from_f32.restype = ctypes.c_int
 
         lib.ls_dequant_fp8_to_bf16.argtypes = [
             u8_p,
@@ -199,7 +257,7 @@ def _get_lib() -> ctypes.CDLL | None:
 
 
 def fast_host_memory_gb() -> tuple[float, float] | None:
-    """Zero-subprocess `< 1 us` Mach VM probe returning `(available_gb, compressor_gb)` (Fixes HIGH-3)."""
+    """Zero-subprocess `< 15 us` host VM probe returning `(available_gb, compressor_gb)`."""
     lib = _get_lib()
     if lib is None:
         return None
@@ -213,8 +271,9 @@ def fast_host_memory_gb() -> tuple[float, float] | None:
 
 
 def is_neon_codec_enabled() -> bool:
-    raw = os.environ.get("LAYERSTREAM_NEON_CODEC", "0").strip().lower()
-    return raw in ("1", "true", "yes", "on") and (_get_lib() is not None)
+    """Enabled by default (`1`) on macOS & Linux; set `LAYERSTREAM_NEON_CODEC=0` to force pure NumPy."""
+    raw = os.environ.get("LAYERSTREAM_NEON_CODEC", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off") and (_get_lib() is not None)
 
 
 def neon_f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
@@ -224,9 +283,9 @@ def neon_f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     if f32.size == 0:
         return out
     if lib is None:
-        from ..shards import f32_to_bf16_u16
+        from ..shards import _numpy_f32_to_bf16_u16
 
-        return f32_to_bf16_u16(f32)
+        return _numpy_f32_to_bf16_u16(f32)
     rc = lib.ls_f32_to_bf16_u16(
         f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
         out.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
@@ -244,9 +303,9 @@ def neon_bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
     if src.size == 0:
         return out
     if lib is None:
-        from ..shards import bf16_u16_to_f32
+        from ..shards import _numpy_bf16_u16_to_f32
 
-        return bf16_u16_to_f32(src)
+        return _numpy_bf16_u16_to_f32(src)
     rc = lib.ls_bf16_u16_to_f32(
         src.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
         out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
@@ -255,6 +314,98 @@ def neon_bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
     if rc != 0:
         raise RuntimeError(f"ls_bf16_u16_to_f32 failed with rc={rc}")
     return out
+
+
+def neon_quantize_activation_block(
+    hidden_f32: np.ndarray,
+    mode: str = "fp8",
+    group_size: int = 32,
+) -> tuple[bytes, dict[str, Any]] | None:
+    """Single-pass C11+SIMD `.lscache` quantizer (`0`-bit-diff identical to `quantize_activation_block`)."""
+    lib = _get_lib()
+    if lib is None:
+        return None
+    f32 = np.ascontiguousarray(hidden_f32, dtype=np.float32)
+    if f32.ndim < 2:
+        raise ValueError(f"Boundary hidden state must be >=2D [seq_len, ...], got {f32.shape}")
+    shape = [int(d) for d in f32.shape]
+    total_elems = int(f32.size)
+
+    if mode == "bf16":
+        out_u16 = np.empty(total_elems, dtype=np.uint16)
+        if total_elems > 0:
+            rc = lib.ls_f32_to_bf16_u16(
+                f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                out_u16.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                total_elems,
+            )
+            if rc != 0:
+                raise RuntimeError(f"ls_f32_to_bf16_u16 failed with rc={rc}")
+        return out_u16.tobytes(), {"mode": "bf16", "shape": shape, "group_size": 0, "pad": 0}
+
+    gs = int(group_size)
+    if gs <= 0:
+        raise ValueError(f"group_size must be positive, got {gs}")
+    pad = (-total_elems) % gs
+    num_groups = (total_elems + pad) // gs
+
+    if mode == "fp8":
+        scale_bytes = num_groups * 2
+        q_bytes = num_groups * gs
+        buf = np.empty(scale_bytes + q_bytes, dtype=np.uint8)
+        if total_elems > 0:
+            scales_view = buf[:scale_bytes].view(np.uint16)
+            q_view = buf[scale_bytes:].view(np.int8)
+            rc = lib.ls_quant_fp8_from_f32(
+                f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                total_elems,
+                num_groups,
+                gs,
+                scales_view.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                q_view.ctypes.data_as(ctypes.POINTER(ctypes.c_int8)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"ls_quant_fp8_from_f32 failed with rc={rc}")
+        return buf.tobytes(), {
+            "mode": "fp8",
+            "scale_dtype": "bf16",
+            "shape": shape,
+            "group_size": gs,
+            "num_groups": int(num_groups),
+            "pad": int(pad),
+        }
+
+    if mode == "int4":
+        if gs % 2 != 0:
+            raise ValueError("int4 group_size must be even")
+        scale_bytes = num_groups * 2
+        packed_bytes = num_groups * (gs // 2)
+        buf = np.empty(2 * scale_bytes + packed_bytes, dtype=np.uint8)
+        if total_elems > 0:
+            scales_view = buf[:scale_bytes].view(np.uint16)
+            zeros_view = buf[scale_bytes : 2 * scale_bytes].view(np.uint16)
+            packed_view = buf[2 * scale_bytes :]
+            rc = lib.ls_quant_int4_from_f32(
+                f32.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                total_elems,
+                num_groups,
+                gs,
+                scales_view.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                zeros_view.ctypes.data_as(ctypes.POINTER(ctypes.c_uint16)),
+                packed_view.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8)),
+            )
+            if rc != 0:
+                raise RuntimeError(f"ls_quant_int4_from_f32 failed with rc={rc}")
+        return buf.tobytes(), {
+            "mode": "int4",
+            "scale_dtype": "bf16",
+            "shape": shape,
+            "group_size": gs,
+            "num_groups": int(num_groups),
+            "pad": int(pad),
+        }
+
+    raise ValueError(f"Unknown boundary cache mode: {mode!r}")
 
 
 def neon_dequantize_to_bf16_u16(raw_bytes: bytes | memoryview, meta: dict[str, Any]) -> np.ndarray:
@@ -287,9 +438,9 @@ def neon_dequantize_to_bf16_u16(raw_bytes: bytes | memoryview, meta: dict[str, A
     lib = _get_lib()
     if lib is None:
         from ..quant_cache import dequantize_activation_block
-        from ..shards import f32_to_bf16_u16
+        from ..shards import _numpy_f32_to_bf16_u16
 
-        return f32_to_bf16_u16(dequantize_activation_block(mv, meta))
+        return _numpy_f32_to_bf16_u16(dequantize_activation_block(mv, meta))
 
     sc_is_bf16 = 1 if str(meta.get("scale_dtype", "fp16")) == "bf16" else 0
     scale_bytes = num_groups * 2
@@ -498,7 +649,7 @@ def moe_expert_slots_np(idx_np: np.ndarray, n_exp: int) -> list[tuple[np.ndarray
 
 
 def warm_file_pagecache(path: str | Path, max_bytes: int = 0) -> int:
-    """Warm clean file pages into macOS Unified Buffer Cache (`0 B` wired Metal VRAM)."""
+    """Warm clean file pages into OS Page Cache / Unified Buffer Cache (`0 B` wired VRAM)."""
     p = os.fsencode(os.fspath(path))
     lib = _get_lib()
     if lib is None:
@@ -524,7 +675,7 @@ def cblas_lora_dw_accum_np(
     da_acc: np.ndarray,
     db_acc: np.ndarray,
 ) -> None:
-    """Accumulate FP32 LoRA `(dA, dB)` outer products on Arm SME2 / AMX (Fixes CRITICAL-2)."""
+    """Accumulate FP32 LoRA `(dA, dB)` outer products (Fixes CRITICAL-2)."""
     if x_f32.ndim != 2 or z_f32.ndim != 2 or dy_f32.ndim != 2 or dy_b_f32.ndim != 2:
         raise ValueError("LoRA dW inputs must all be 2D arrays")
     if da_acc.ndim != 2 or db_acc.ndim != 2:
@@ -544,7 +695,7 @@ def cblas_lora_dw_accum_np(
             f"LoRA dW shape mismatch: x={x_f32.shape}, z={z_f32.shape}, dy={dy_f32.shape}, dy_b={dy_b_f32.shape}"
         )
     if da_acc.shape != (d_in, rank) or db_acc.shape != (rank, d_out):
-        raise ValueError(f"Accumulator shape mismatch: da={da_acc.shape}, db={db_acc.shape}")
+        raise ValueError("Accumulator shape mismatch: da={da_acc.shape}, db={db_acc.shape}")
     if max(c_len, d_in, d_out, rank) > 0x7FFFFFFF:
         raise ValueError("LoRA dW dimensions exceed int32 BLAS limit")
     if not math.isfinite(float(scale)):

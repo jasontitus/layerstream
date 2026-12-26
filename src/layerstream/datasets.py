@@ -161,12 +161,46 @@ def _audit(rows, tok, objective, limit, *, native=False):
             i = parent[i]
         return i
 
+    pre_errors: dict[int, Exception] = {}
+    batched_by_row: dict[int, list] | None = None
+    if not native and rows:
+        valid_indices: list[int] = []
+        valid_rows: list[dict] = []
+        for idx, row in enumerate(rows):
+            try:
+                _check_row(row, objective)
+            except (TypeError, ValueError, KeyError, AttributeError, IndexError) as exc:
+                pre_errors[idx] = exc
+            else:
+                valid_indices.append(idx)
+                valid_rows.append(row)
+        if valid_rows:
+            try:
+                all_exs, _ = tokenize_records(tok, objective, 10**9, valid_rows, "preview")
+            except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+                batched_by_row = None
+            else:
+                batched_by_row = {idx: [] for idx in valid_indices}
+                if objective == "dpo":
+                    for ex in all_exs:
+                        k = int((ex.pair_id or "preview_pair_0").rsplit("_", 1)[1])
+                        batched_by_row[valid_indices[k]].append(ex)
+                else:
+                    for ex in all_exs:
+                        k = int(ex.example_id.rsplit("_", 1)[1])
+                        batched_by_row[valid_indices[k]].append(ex)
+
     for i, row in enumerate(rows):
         try:
-            _check_row(row, objective)
+            if i in pre_errors:
+                raise pre_errors[i]
             if native:
+                _check_row(row, objective)
                 examples = [tok.encode(row, f"preview_{i}")]
+            elif batched_by_row is not None:
+                examples = batched_by_row.get(i, [])
             else:
+                _check_row(row, objective)
                 examples, _ = tokenize_records(tok, objective, 10**9, [row], "preview")
             if not examples or any(not e.response_text.strip() for e in examples):
                 raise ValueError("Empty target")

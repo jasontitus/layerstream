@@ -18,13 +18,18 @@ from pathlib import Path
 
 from . import warm
 from .config import CacheConfig, RunConfig, lora_targets, parse_lora_layers, resolve_model_spec
-from .data import SimpleTokenizerAdapter, tokenize_records
+from .data import SimpleTokenizerAdapter, _ByteFallbackTokenizer, tokenize_records
+from .eval_guard import Guard, words
+from .fast_tournament import check_slice_regressions, paired_mcnemar_p, stratified_trial_rows
+from .lab import _canonical_literal, _json, parse_tool_call, strip_chat_wrappers
 from .practice import _pairs
 from .preflight import preflight
 from .quant_cache import default_shared_cache_dir
 from .shards import SafetensorsShardStreamer
 from .trainer import LayerStreamTrainer, _atomic_write_json
 from .use_cases import register_questions
+
+SCORE_MODES = ("exact", "label", "json", "number", "regex", "integer-call", "tool-call")
 
 
 def integer_call(text):
@@ -36,6 +41,278 @@ def integer_call(text):
     if not all(re.fullmatch(r"-?(?:0|[1-9][0-9]{0,18})", value) for value in args):
         return None
     return match[1], tuple(map(int, args))
+
+
+def normalize_label(text):
+    if not isinstance(text, str):
+        return None
+    s = text.strip()
+    if not s or "\n" in s:
+        return None
+    cleaned = s.strip("\"'`").strip()
+    return cleaned.casefold() if cleaned else None
+
+
+def normalize_json_value(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    try:
+        return _canonical_literal(_json(text.strip()))
+    except (ValueError, TypeError, RecursionError):
+        return None
+
+
+def normalize_number(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    s = text.strip().replace(",", "")
+    try:
+        val = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(val):
+        return None
+    return 0.0 if val == 0.0 else float(f"{val:.12g}")
+
+
+def build_normalizer(score_mode: str):
+    if score_mode == "exact":
+        return str.strip
+    if score_mode == "label":
+        return normalize_label
+    if score_mode == "json":
+        return normalize_json_value
+    if score_mode == "number":
+        return normalize_number
+    if score_mode == "integer-call":
+        return integer_call
+    if score_mode == "tool-call":
+        return parse_tool_call
+    if score_mode == "regex":
+        return None
+    raise ValueError(f"Unsupported score mode: {score_mode!r}")
+
+
+def validate_references(score_mode: str, train_rows, eval_rows):
+    if score_mode == "regex":
+        for row in eval_rows:
+            try:
+                re.compile(row["completion"])
+            except re.error as exc:
+                raise ValueError(f"Invalid regex reference {row['completion']!r}: {exc}") from exc
+        return
+    norm = build_normalizer(score_mode)
+    if any(norm(row["completion"]) is None for row in train_rows + eval_rows):
+        hints = {
+            "integer-call": "Expected calls like route(7,4) for integer-call scoring",
+            "tool-call": "Expected literal calls like dispatch(101, queue='PAY') for tool-call scoring",
+            "json": "Expected valid JSON completions for json scoring",
+            "number": "Expected finite numeric completions for number scoring",
+            "label": "Expected single-line label completions for label scoring",
+        }
+        raise ValueError(hints.get(score_mode, f"Invalid completion reference for {score_mode} scoring"))
+
+
+def score_pairs(base, adapted, *, score_mode: str = "exact", meta_rows=None):
+    if score_mode == "regex":
+        def regex_match(expected_pat: str, output_text: str) -> bool:
+            return bool(re.search(expected_pat, output_text.strip()))
+
+        res = _pairs(base, adapted, matcher=regex_match)
+    else:
+        res = _pairs(base, adapted, normalize=build_normalizer(score_mode))
+
+    if meta_rows is not None and len(meta_rows) == len(res["answers"]):
+        explicit_slices = [
+            str(r.get("use_case") or r.get("slice") or r.get("category") or "").strip()
+            for r in meta_rows
+        ]
+        use_explicit = any(explicit_slices)
+        distinct_targets = {str(r.get("completion", "")).strip() for r in meta_rows if r.get("completion")}
+        use_target_slices = not use_explicit and 2 <= len(distinct_targets) <= 12
+        if use_explicit or use_target_slices:
+            slices = {}
+            for idx, ans in enumerate(res["answers"]):
+                sl = (
+                    (explicit_slices[idx] or "Uncategorized")
+                    if use_explicit
+                    else str(meta_rows[idx]["completion"]).strip()
+                )
+                ans["slice"] = sl
+                rec = slices.setdefault(
+                    sl, {"total": 0, "before": 0, "after": 0, "wins": 0, "regressions": 0}
+                )
+                rec["total"] += 1
+                rec["before"] += int(ans["before_match"])
+                rec["after"] += int(ans["after_match"])
+                rec["wins"] += int(not ans["before_match"] and ans["after_match"])
+                rec["regressions"] += int(ans["before_match"] and not ans["after_match"])
+            res["slices"] = slices
+    res["paired_two_sided_p"] = paired_mcnemar_p(res["wins"], res["regressions"])
+    return res
+
+
+def _classify_failure(ans: dict, score_mode: str) -> str:
+    if ans.get("after_capped"):
+        return "truncated"
+    out = (ans.get("after") or "").strip()
+    exp = (ans.get("expected") or "").strip()
+    if not out:
+        return "empty"
+    if score_mode == "json" or (exp.startswith(("{", "[")) and exp.endswith(("}", "]"))):
+        try:
+            _json(out)
+        except ValueError:
+            inner = re.sub(r"^```(?:json)?\s*|\s*```$", "", out, flags=re.I).strip()
+            try:
+                if inner != out and _canonical_literal(_json(inner)) == _canonical_literal(_json(exp)):
+                    return "format_wrapper_noise"
+            except ValueError:
+                pass
+            return "invalid_json"
+        return "json_schema_or_value_mismatch"
+    if score_mode in ("integer-call", "tool-call"):
+        parser = integer_call if score_mode == "integer-call" else parse_tool_call
+        if parser(out) is None:
+            return "wrong_call_signature"
+        return "wrong_value_or_label"
+    if exp and (
+        exp.casefold() == out.strip("\"'`.").casefold()
+        or (len(exp) >= 2 and re.search(r"(?<!\w)" + re.escape(exp) + r"(?!\w)", out, re.I))
+    ):
+        return "format_wrapper_noise"
+    return "wrong_value_or_label"
+
+
+def diagnose_trial(
+    trial_row: dict,
+    answers: list[dict],
+    *,
+    score_mode: str = "exact",
+    effects: dict | None = None,
+    min_dev_gain: int = 1,
+    stop_reason: str | None = None,
+) -> dict:
+    """Build prompt-free failure taxonomy, slice regression audit, and actionable next-trial guidance."""
+    failure_counts: Counter[str] = Counter()
+    fixes = regressions = persistent_failures = 0
+    pred_labels: Counter[str] = Counter()
+    exp_labels: Counter[str] = Counter()
+
+    for ans in answers:
+        b_ok = bool(ans.get("before_match"))
+        a_ok = bool(ans.get("after_match"))
+        exp = (ans.get("expected") or "").strip()
+        out = (ans.get("after") or "").strip()
+        if exp and "\n" not in exp and len(exp) <= 48:
+            exp_labels[exp] += 1
+            if not ans.get("after_capped") and out and "\n" not in out and len(out) <= 48:
+                pred_labels[out] += 1
+        if not b_ok and a_ok:
+            fixes += 1
+        elif b_ok and not a_ok:
+            regressions += 1
+        elif not b_ok and not a_ok:
+            persistent_failures += 1
+        if not a_ok:
+            failure_counts[_classify_failure(ans, score_mode)] += 1
+
+    slices = trial_row.get("slices") or {}
+    regressed_slices = sorted(k for k, v in slices.items() if v.get("regressions", 0) > 0)
+    weakest_slices = sorted(
+        (
+            k
+            for k, v in slices.items()
+            if v.get("total", 0) > 0 and v.get("after", 0) < v.get("total", 0)
+        ),
+        key=lambda k: (slices[k]["after"] / max(1, slices[k]["total"]), -slices[k]["total"], k),
+    )[:4]
+
+    dominant_label_bias = None
+    if 2 <= len(exp_labels) <= 12 and answers:
+        for lbl, p_cnt in pred_labels.most_common(1):
+            e_cnt = exp_labels.get(lbl, 0)
+            if p_cnt >= max(3, e_cnt + 2) and p_cnt > 1.5 * max(1, e_cnt):
+                dominant_label_bias = dict(label=lbl, predicted=p_cnt, expected=e_cnt)
+
+    next_actions: list[dict] = []
+    if stop_reason in ("perfect_stock", "insufficient_headroom"):
+        next_actions.append(
+            dict(
+                action="expand_dev_bank",
+                parameter="val_data",
+                reason="Stock already solved nearly all development questions; add harder failure cases before tuning.",
+            )
+        )
+    if failure_counts["truncated"] > 0:
+        next_actions.append(
+            dict(
+                action="increase_tokens",
+                parameter="--tokens",
+                reason=f"{failure_counts['truncated']} adapted answer(s) hit the token limit before stopping.",
+            )
+        )
+    if failure_counts["format_wrapper_noise"] + failure_counts["invalid_json"] > 0:
+        n_fmt = failure_counts["format_wrapper_noise"] + failure_counts["invalid_json"]
+        next_actions.append(
+            dict(
+                action="tighten_format_contract",
+                parameter="--format / --instruction",
+                reason=f"{n_fmt} failure(s) had extra wrapper prose, markdown fences, or invalid JSON syntax.",
+            )
+        )
+    if regressions > 0:
+        slice_note = f" (regressed slices: {', '.join(regressed_slices[:4])})" if regressed_slices else ""
+        next_actions.append(
+            dict(
+                action="reduce_churn",
+                parameter="--lr / --max-regressions",
+                reason=f"Adapter regressed {regressions} previously correct stock answer(s){slice_note}; try lower LR/steps or set --max-regressions.",
+            )
+        )
+    for src, net_effect in sorted((effects or {}).items(), key=lambda kv: kv[1]):
+        if net_effect < 0:
+            next_actions.append(
+                dict(
+                    action="inspect_or_exclude_source",
+                    parameter=f"--exclude {src}",
+                    reason=f"Omitting source {src!r} improved screening accuracy by {abs(net_effect)} answer(s).",
+                )
+            )
+    if weakest_slices:
+        next_actions.append(
+            dict(
+                action="augment_weak_slice",
+                parameter="data",
+                reason=f"Add clean, independent training examples targeting weakest slice(s): {', '.join(weakest_slices)}.",
+            )
+        )
+    p_val = trial_row.get("paired_two_sided_p")
+    if p_val is None:
+        p_val = paired_mcnemar_p(fixes, regressions)
+    if (fixes + regressions) > 0 and p_val > 0.25 and (fixes - regressions) >= min_dev_gain:
+        next_actions.append(
+            dict(
+                action="verify_small_sample_signal",
+                parameter="val_data",
+                reason=f"Paired McNemar p={p_val:.3f} ({fixes} wins vs {regressions} regressions); expand dev set before burning one-shot holdout.",
+            )
+        )
+
+    return dict(
+        trial=trial_row.get("name"),
+        questions=len(answers),
+        fixes=fixes,
+        regressions=regressions,
+        persistent_failures=persistent_failures,
+        paired_two_sided_p=p_val,
+        failure_counts=dict(failure_counts),
+        regressed_slices=regressed_slices,
+        weakest_slices=weakest_slices,
+        dominant_label_bias=dominant_label_bias,
+        slices=slices,
+        next_actions=next_actions,
+    )
 
 
 def add_search(sub):
@@ -97,6 +374,18 @@ def add_search(sub):
         help="Required net gain in completed development answers. Stop after one trial if impossible.",
     )
     p.add_argument(
+        "--max-regressions",
+        type=int,
+        default=None,
+        help="Maximum allowed development regressions against stock for a candidate to win",
+    )
+    p.add_argument(
+        "--max-slice-regressions",
+        type=int,
+        default=None,
+        help="Maximum allowed regressions within any single use_case/category slice",
+    )
+    p.add_argument(
         "--min-test-correct",
         type=int,
         help="Minimum count of completed correct answers on the final bank",
@@ -108,9 +397,9 @@ def add_search(sub):
     )
     p.add_argument(
         "--score",
-        choices=("exact", "integer-call"),
+        choices=SCORE_MODES,
         default="exact",
-        help="Compare trimmed text or a function name and ordered integer arguments",
+        help="Grading contract: exact, label, json, number, regex, integer-call, or tool-call",
     )
     p.add_argument("--max-seq-len", type=int, default=256)
     p.add_argument("--target-memory-gb", type=float, default=24)
@@ -185,14 +474,62 @@ def records(path, seen):
             )
         ):
             raise ValueError(f"Expected prompt and completion strings at {path.name} line {i}")
-        key = " ".join(row["prompt"].casefold().split())
-        if key in seen:
+        raw_key = " ".join(row["prompt"].casefold().split())
+        unwrapped = strip_chat_wrappers(row["prompt"])
+        word_tokens = words(unwrapped)
+        word_key = ("words", word_tokens) if word_tokens else ("raw", raw_key)
+        if raw_key in seen or word_key in seen:
             raise ValueError(f"Duplicate or overlapping prompt at {path.name} line {i}")
-        seen.add(key)
+        seen.add(raw_key)
+        seen.add(word_key)
         data.append(row)
     if not data:
         raise ValueError(f"No examples in {path}")
     return data
+
+
+def _check_cross_split_contamination(train, val, test):
+    all_prompts = [strip_chat_wrappers(r["prompt"]) for r in (train + val + test)]
+    protected_eval = [
+        dict(
+            question_content=strip_chat_wrappers(r["prompt"]),
+            reference=r["completion"],
+            family=r.get("group_id"),
+        )
+        for r in (val + test)
+    ]
+    if protected_eval:
+        guard = Guard(protected_eval, corpus_prompts=all_prompts)
+        for idx, r in enumerate(train, 1):
+            guard.check(
+                dict(
+                    prompt=strip_chat_wrappers(r["prompt"]),
+                    completion=r["completion"],
+                    group_id=r.get("group_id"),
+                ),
+                f"training row {idx}",
+            )
+    if test and val:
+        test_guard = Guard(
+            [
+                dict(
+                    question_content=strip_chat_wrappers(r["prompt"]),
+                    reference=r["completion"],
+                    family=r.get("group_id"),
+                )
+                for r in test
+            ],
+            corpus_prompts=all_prompts,
+        )
+        for idx, r in enumerate(val, 1):
+            test_guard.check(
+                dict(
+                    prompt=strip_chat_wrappers(r["prompt"]),
+                    completion=r["completion"],
+                    group_id=r.get("group_id"),
+                ),
+                f"validation row {idx}",
+            )
 
 
 def groups(rows, field):
@@ -214,13 +551,30 @@ def groups(rows, field):
 
 
 def draft(rows, labels, steps, seed, exclude=None):
-    """Keep retained positions fixed. Replace omitted rows from the unused pool first."""
-    order = list(range(len(rows)))
-    rng = random.Random(seed)
-    rng.shuffle(order)
+    """Keep retained positions fixed, stratifying screen rows across source and target/slice."""
     # A small source can otherwise be invisible to every screening comparison.
     if steps < len(set(labels)):
         raise ValueError("Increase --screen-steps to include every group")
+    distinct_targets = {str(r.get("completion", "")) for r in rows}
+    track_target = 2 <= len(distinct_targets) <= max(16, steps // 2)
+    indexed = [
+        dict(
+            _idx=i,
+            _group=labels[i],
+            _slice=str(
+                r.get("use_case")
+                or r.get("slice")
+                or r.get("category")
+                or (r.get("completion", "") if track_target else "")
+            ),
+        )
+        for i, r in enumerate(rows)
+    ]
+    stratified = stratified_trial_rows(
+        indexed, len(rows), key_fields=("_group", "_slice"), seed=seed
+    )
+    order = [item["_idx"] for item in stratified]
+    rng = random.Random(seed)
     counts = Counter(labels[i] for i in order[:steps])
     for pos in range(steps, len(order)):
         label = labels[order[pos]]
@@ -245,7 +599,7 @@ def draft(rows, labels, steps, seed, exclude=None):
             replacements = available.copy()
             rng.shuffle(replacements)
         same = next(
-            (j for j in replacements if rows[i]["completion"] == rows[j]["completion"]),
+            (j for j in replacements if rows[i].get("completion") == rows[j].get("completion")),
             replacements[0],
         )
         replacements.remove(same)
@@ -348,6 +702,16 @@ def final_decision(summary):
         test["after"] - test["before"] < summary.get("min_test_gain", 1)
     ):
         return "keep_stock"
+    if summary.get("max_regressions") is not None and test.get("regressions", 0) > summary["max_regressions"]:
+        return "keep_stock"
+    if (
+        summary.get("max_slice_regressions") is not None
+        and test.get("slices")
+        and check_slice_regressions(
+            test["slices"], max_slice_regressions=summary["max_slice_regressions"]
+        )
+    ):
+        return "keep_stock"
     return "meets_target"
 
 
@@ -358,6 +722,7 @@ def publish(out, summary):
     leader = max(screens, key=rank, default=None)
     summary["screen_leader"] = leader["name"] if leader else None
     summary["development_recipe"] = None
+    picked = None
     if summary.get("winner"):
         picked = next(r for r in rows if r["name"] == summary["winner"])
         summary["development_recipe"] = dict(
@@ -375,6 +740,16 @@ def publish(out, summary):
         for row in rows
     }
     summary["contrasts"] = list(contrasts(rows, answers))
+    focus = picked or leader or (rows[-1] if rows else None)
+    if focus is not None and focus["name"] in answers:
+        summary["diagnosis"] = diagnose_trial(
+            focus,
+            answers[focus["name"]],
+            score_mode=summary.get("score", "exact"),
+            effects=summary.get("effects") or {},
+            min_dev_gain=summary.get("min_dev_gain", 1),
+            stop_reason=summary.get("stop_reason"),
+        )
     times = list(trial_times(out, rows))
     if times:
         with (out / "trials.csv").open("w", newline="") as f:
@@ -413,11 +788,15 @@ def publish(out, summary):
             html.append(
                 f"<h2>Choose harder questions</h2><p>Stock missed only {summary['questions'] - rows[0]['stock']}. A gain of {summary['min_dev_gain']} is impossible. Search stopped before the final check.</p>"
             )
+        elif summary.get("stop_reason") == "regression_limit":
+            html.append(
+                "<h2>Keep stock · regression limit exceeded</h2><p>Confirmation candidates exceeded the configured regression cap. No final questions were used.</p>"
+            )
         else:
             html.append(
                 f"<h2>Keep stock</h2><p>No confirmation reached the required net gain of {summary.get('min_dev_gain', 1)} on development. No final questions were used.</p>"
             )
-    if summary["development_recipe"]:
+    if summary["development_recipe"] and picked is not None:
         recipe = summary["development_recipe"]
         html.append(
             f"<h2>Development choice · {escape(picked['name'])}</h2>"
@@ -511,6 +890,11 @@ def publish(out, summary):
     (out / "search.html").write_text("".join(html))
 
 
+def _register_ledgers(ledgers, exposed, holdout, *, finish=False):
+    for ledger in ledgers:
+        register_questions(ledger, exposed, holdout, finish=finish)
+
+
 def search(a, *, describe=False, exposure=None, finish_only=False):
     start = time.monotonic()
     out = a.output.expanduser().resolve()
@@ -533,6 +917,12 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
         raise ValueError(
             "Choose 1–6 distinct positive rates, allow 1–128 answer tokens and a confirmation budget at least as long as screening"
         )
+    max_reg = getattr(a, "max_regressions", None)
+    max_slice_reg = getattr(a, "max_slice_regressions", None)
+    if max_reg is not None and max_reg < 0:
+        raise ValueError("--max-regressions must be >= 0")
+    if max_slice_reg is not None and max_slice_reg < 0:
+        raise ValueError("--max-slice-regressions must be >= 0")
     k, adapters = scan_grid(a, spec)
     size = max(adapter["rank"] for adapter in adapters)
     seen = set()
@@ -550,9 +940,8 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
             raise ValueError(
                 "Final thresholds need --test-data, a positive gain and counts within the bank size"
             )
-    normalize = integer_call if a.score == "integer-call" else str.strip
-    if any(normalize(row["completion"]) is None for row in train + val + test):
-        raise ValueError("Expected calls like route(7,4) for integer-call scoring")
+    _check_cross_split_contamination(train, val, test)
+    validate_references(a.score, train, val + test)
     labels = groups(train, a.group_by)
     if a.confirm_without is not None and (a.confirm_without not in labels or len(set(labels)) < 2):
         raise ValueError(
@@ -563,8 +952,11 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
     if len(train) < 2 or len(val) > 10000 or len(test) > 10000:
         raise ValueError("Use at least two training examples and up to 10,000 questions per split")
     tok = SimpleTokenizerAdapter.load(model, spec.vocab_size)
+    if isinstance(getattr(tok, "impl", None), _ByteFallbackTokenizer):
+        raise ValueError("Choose a model with its local tokenizer for repeatable comparisons")
     ids = set()
     banks = {}
+    meta_banks = {"validation": val, "test": test}
     total = 0
     for group, rows in [("train", train), ("validation", val), ("test", test)]:
         if not rows:
@@ -615,6 +1007,8 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
         state="Preparing",
         score=a.score,
         min_dev_gain=a.min_dev_gain,
+        max_regressions=max_reg,
+        max_slice_regressions=max_slice_reg,
         min_test_correct=a.min_test_correct or 0,
         min_test_gain=a.min_test_gain or 1,
         groups=dict(Counter(labels)),
@@ -647,13 +1041,22 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
         # Both sides could agree on the same stale or substituted bank.
         if [(r["prompt"], r["expected"]) for r in base] != banks[group]:
             raise ValueError(f"Generated answers do not match the requested {group} bank")
-        return _pairs(base, adapted, normalize=normalize)
+        return score_pairs(base, adapted, score_mode=a.score, meta_rows=meta_banks[group])
 
     if not finish_only:
         out.mkdir(mode=0o700, parents=True)
-    ledger = cache / "search-exposure.sqlite3"
-    exposed = [dict(question_content=r["prompt"]) for r in train + val]
-    holdout = [dict(question_content=r["prompt"]) for r in test]
+    ledgers = [cache / "search-exposure.sqlite3"]
+    ws_ledger = out.parent / ".search-exposure.sqlite3"
+    if ws_ledger != ledgers[0] and not ws_ledger.is_symlink():
+        ledgers.append(ws_ledger)
+    exposed = [
+        dict(question_content=strip_chat_wrappers(r["prompt"]), family=r.get("group_id"))
+        for r in train + val
+    ]
+    holdout = [
+        dict(question_content=strip_chat_wrappers(r["prompt"]), family=r.get("group_id"))
+        for r in test
+    ]
     if finish_only:
         summary = json.loads((out / "search.json").read_text())
         if (
@@ -667,11 +1070,11 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
         summary["min_test_gain"] = a.min_test_gain or 1
         summary["min_test_correct"] = a.min_test_correct or 0
         start -= summary["elapsed_s"]
-    register_questions(ledger, exposed, holdout)
+    _register_ledgers(ledgers, exposed, holdout)
     if exposure:
         exposure(False)
     if finish_only:
-        return _finish(a, out, summary, start, test, ledger, exposed, holdout, exposure, grade)
+        return _finish(a, out, summary, start, test, ledgers, exposed, holdout, exposure, grade)
     dump_rows(out / "pool.jsonl", train)
     dump_rows(out / "validation.jsonl", val)
     cfg = RunConfig(
@@ -799,6 +1202,8 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
             lost=pairs["regressions"],
             capped=pairs["capped_after"],
             stock_capped=pairs["capped_before"],
+            paired_two_sided_p=pairs["paired_two_sided_p"],
+            **({"slices": pairs["slices"]} if "slices" in pairs else {}),
             seconds=round(time.monotonic() - mark, 3),
             generation=ev["generation"],
             timings=result["timings"],
@@ -872,7 +1277,9 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
             if a.confirm_without is not None
             else max(omitted, key=rank)
         )
-        if a.confirm_without is not None or rank(pick) > rank(best):
+        # Never drop an entire data source solely on a wrong-answer truncation tie-breaker.
+        omission_helps = (pick["correct"], -pick["lost"]) > (best["correct"], -best["lost"])
+        if a.confirm_without is not None or omission_helps:
             finalists.append(
                 trial(
                     "confirm-subset",
@@ -883,18 +1290,46 @@ def search(a, *, describe=False, exposure=None, finish_only=False):
                     pick["omit"],
                 )
             )
-    winner = max(finalists, key=rank)
-    summary["winner"] = (
-        winner["name"] if winner["correct"] - winner["stock"] >= a.min_dev_gain else None
-    )
+
+    def _qualifies(cand):
+        if cand["correct"] - cand["stock"] < a.min_dev_gain:
+            return False
+        if max_reg is not None and cand["lost"] > max_reg:
+            return False
+        if (
+            max_slice_reg is not None
+            and cand.get("slices")
+            and check_slice_regressions(cand["slices"], max_slice_regressions=max_slice_reg)
+        ):
+            return False
+        return True
+
+    def _finalist_key(cand):
+        # At identical accuracy and regressions, prefer retaining all sources over dropping data.
+        return (
+            cand["correct"],
+            -cand["lost"],
+            cand["omit"] is None,
+            -cand["capped"],
+            -cand["steps"],
+        )
+
+    eligible = [cand for cand in finalists if _qualifies(cand)]
+    if eligible:
+        picked_winner = max(eligible, key=_finalist_key)
+        summary["winner"] = picked_winner["name"]
+    else:
+        summary["winner"] = None
+        if any(cand["correct"] - cand["stock"] >= a.min_dev_gain for cand in finalists):
+            summary["stop_reason"] = "regression_limit"
     summary["state"] = "Development complete"
     publish(out, summary)
     session = None
     gc.collect()
-    return _finish(a, out, summary, start, test, ledger, exposed, holdout, exposure, grade)
+    return _finish(a, out, summary, start, test, ledgers, exposed, holdout, exposure, grade)
 
 
-def _finish(a, out, summary, start, test, ledger, exposed, holdout, exposure, grade):
+def _finish(a, out, summary, start, test, ledgers, exposed, holdout, exposure, grade):
     winner = next(
         (trial for trial in summary["trials"] if trial["name"] == summary["winner"]), None
     )
@@ -922,7 +1357,7 @@ def _finish(a, out, summary, start, test, ledger, exposed, holdout, exposure, gr
             stage("verify", ["verify", path])
             if test:
                 dump_rows(out / "test.jsonl", test)
-                register_questions(ledger, exposed, holdout, finish=True)
+                _register_ledgers(ledgers, exposed, holdout, finish=True)
                 if exposure:
                     exposure(True)
                 r = stage(

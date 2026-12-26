@@ -204,3 +204,102 @@ def test_local_chat_and_judge_contract(studio, monkeypatch):
     assert json.loads(calls[-1][1][1]["content"])["candidate"] == "test"
     with pytest.raises(ValueError, match="boolean"):
         lab.grade(reply["output"], rule)
+
+
+def test_grade_empty_overlong_and_rich_structured_rules():
+    assert lab.grade("", {"kind": "exact", "reference": "YES"}) == {"passed": False, "reason": "empty"}
+    assert lab.grade("   ", {"kind": "json", "reference": "a"}) == {"passed": False, "reason": "empty"}
+    assert lab.grade("a" * 33000, {"kind": "exact", "reference": "a"}) == {
+        "passed": False,
+        "reason": "overlong",
+    }
+    # Full JSON object reference checks key-order-invariant values and strict bool vs int
+    ref_json = '{"queue":"BILLING","priority":1,"urgent":true}'
+    assert lab.grade('{"urgent": true, "priority": 1, "queue": "BILLING"}', {"kind": "json", "reference": ref_json})["passed"]
+    assert not lab.grade('{"urgent": 1, "priority": 1, "queue": "BILLING"}', {"kind": "json", "reference": ref_json})["passed"]
+    assert not lab.grade('{"queue": null, "priority": 1, "urgent": true}', {"kind": "json", "reference": ref_json})["passed"]
+    assert lab.grade('{"queue":"BILLING","extra":42}', {"kind": "json_subset", "reference": '{"queue":"BILLING"}'})["passed"]
+    assert lab.grade("ERR-409", {"kind": "regex", "reference": r"^ERR-\d{3}$"})["passed"]
+    assert lab.grade("route(42, queue='PAY')", {"kind": "tool_call", "reference": 'route(42, queue="PAY")'})["passed"]
+
+
+def test_protected_covers_autotune_experiments_and_all_chat_wrappers(studio):
+    from types import SimpleNamespace
+
+    from layerstream.studio_eval import _identities
+
+    # 1. Auto-tune instruction-wrapped holdout question must be protected in Lab!
+    at_dir = studio.workspace_dir / "runs" / "autotune" / ("a" * 16)
+    at_dir.mkdir(parents=True)
+    write(at_dir / "plan.json", {"instruction": "Route this ticket.\nReply with just the label."})
+    write(
+        at_dir / "test.jsonl",
+        {
+            "prompt": "<|im_start|>user\nRoute this ticket.\nReply with just the label.\nWho has my parcel?<|im_end|>\n",
+            "completion": "BOX",
+        },
+    )
+    with pytest.raises(ValueError, match="held out"):
+        lab.handle(studio, "feedback", dict(kind="sft", prompt="Who has my parcel", answer="BOX"))
+
+    # 2. Inkling-2-Mini and DeepSeek-V4.1 wrapped questions in run questions.json
+    run = Path(run_fixture(studio, "mini_ds"))
+    write(
+        run / "questions.json",
+        dict(
+            id="bank2",
+            train_count=2,
+            rows=[
+                dict(
+                    id="m1",
+                    prompt="<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Unlock my badge!<|end_message|><|message_model|><|content_text|>",
+                    answer="KEY",
+                    overlap=False,
+                ),
+                dict(
+                    id="d1",
+                    prompt="<｜User｜>Refund duplicate charge<｜Assistant｜>",
+                    answer="PAY",
+                    overlap=False,
+                ),
+            ],
+        ),
+    )
+    for leaked in ("unlock my badge", "Refund duplicate charge?"):
+        with pytest.raises(ValueError, match="held out"):
+            lab.handle(studio, "feedback", dict(kind="sft", prompt=leaked, answer="KEY"))
+
+    # 3. studio_eval._identities catches template-wrapped vs plain prompt overlap
+    tr_ex = SimpleNamespace(prompt_text="<|user|>\nWhat is X?\n<|assistant|>\n", cache_key="k1")
+    te_ex = SimpleNamespace(prompt_text="what is x\n", cache_key="k2")
+    assert _identities([tr_ex]) & _identities([te_ex])
+
+    # 4. Alpaca ### Input: in questions.json blocks leaking the input body into Lab feedback!
+    alpaca_run = Path(run_fixture(studio, "alpaca_run"))
+    write(
+        alpaca_run / "questions.json",
+        dict(
+            id="alpaca_bank",
+            train_count=2,
+            rows=[
+                dict(
+                    id="alp1",
+                    prompt="### Instruction:\nClassify ticket\n\n### Input:\nMy card was charged twice for order 8812\n\n### Response:\n",
+                    answer="PAY",
+                    overlap=False,
+                )
+            ],
+        ),
+    )
+    with pytest.raises(ValueError, match="held out"):
+        lab.handle(
+            studio,
+            "feedback",
+            dict(kind="sft", prompt="My card was charged twice for order 8812", answer="PAY"),
+        )
+
+    # 5. Mid-prompt Auto-tune format directives unwrap cleanly even without instructions=
+    wrapped_at = "<|im_start|>user\nClassify ticket.\nReply with just the label.\nHardware security key fails<|im_end|>\n"
+    assert lab.strip_chat_wrappers(wrapped_at) == "Hardware security key fails"
+    multiturn_tool = "<|user|>\nFirst turn\n<|assistant|>\ncall()\n<|tool|>\nok\n<|assistant|>\n"
+    assert lab.extract_user_turns(multiturn_tool) == ["First turn"]

@@ -95,3 +95,41 @@ def test_exclude_frozen_missing_or_leaking(tmp_path):
     bank.write_text(bank.read_text().replace("false", "true"))
     with pytest.raises(ValueError, match="overlaps"):
         handle(sup, "analyze", dict(run=run))
+
+
+def test_most_exposed_example_never_dropped_by_hex_order_and_cli(tmp_path, capsys):
+    from layerstream.cli import main
+
+    sup = JobSupervisor(tmp_path)
+    # 14 once-seen keys with low hex prefixes '0'..'d' plus one 50x-exposed poison key 'f'*64!
+    once_keys = [f"{i:02x}" * 32 for i in range(14)]
+    heavy_key = "f" * 64
+    path = sup.runs_root / "heavy"
+    path.mkdir()
+    all_rows = once_keys + [heavy_key]
+    (path / "run_config.json").write_text(json.dumps(dict(data="heavy.jsonl", objective="sft", seed=1, model="m")))
+    (path / "questions.json").write_text(
+        json.dumps(dict(id="b", train_count=len(all_rows), rows=[dict(id="q", prompt="Q", answer="A", overlap=False)]))
+    )
+    (path / "attribution.json").write_text(
+        json.dumps(
+            dict(
+                bank="b",
+                rows=[dict(key=k, id=f"row_{i}", prompt=f"p_{i}", answer="a") for i, k in enumerate(all_rows)],
+            )
+        )
+    )
+    draws = once_keys + [heavy_key] * 50
+    (path / "status.json").write_text(json.dumps(dict(state="completed", step=len(draws))))
+    with (path / "events.jsonl").open("w") as f:
+        f.write(json.dumps(dict(event="validation", step=0, questions=[dict(nll=1.0, exact=True)])) + "\n")
+        for step_idx, k in enumerate(draws, 1):
+            f.write(json.dumps(dict(event="train_step", step=step_idx, row_ids=[k], lr=0.01)) + "\n")
+        f.write(json.dumps(dict(event="validation", step=len(draws), questions=[dict(nll=3.5, exact=False)])) + "\n")
+
+    assert main(["attribution", str(path), "--workspace", str(tmp_path)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    top_group = report["items"][0]["regressed"][0]
+    assert top_group["examples"][0] == [heavy_key, 50]
+    assert report["example_ranking"]["harmful"][0]["key"] == heavy_key
+    assert report["recommendations"][0]["key"] == heavy_key

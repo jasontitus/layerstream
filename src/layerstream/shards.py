@@ -110,14 +110,12 @@ def decode_fp8_to_f32(raw_u8: np.ndarray, dt_str: str = "F8_E4M3", scale: np.nda
     return out * sc
 
 
-def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
-    """Convert raw uint16 BF16 bit patterns losslessly to float32."""
+def _numpy_bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
     u32 = np.asarray(u16, dtype=np.uint32) << 16
     return u32.view(np.float32)
 
 
-def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
-    """Round-to-nearest-even float32 -> raw uint16 BF16 bit patterns."""
+def _numpy_f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     f32 = np.asarray(arr, dtype=np.float32)
     u32 = f32.view(np.uint32)
     lsb = (u32 >> 16) & 1
@@ -127,6 +125,26 @@ def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
     if np.any(nan_mask):
         rounded = np.where(nan_mask, np.uint16(0x7FC0), rounded)
     return rounded
+
+
+def bf16_u16_to_f32(u16: np.ndarray) -> np.ndarray:
+    """Convert raw uint16 BF16 bit patterns losslessly to float32."""
+    from .cpu_accel import is_neon_codec_enabled, neon_bf16_u16_to_f32
+
+    arr = np.asarray(u16, dtype=np.uint16)
+    if arr.size >= 512 and is_neon_codec_enabled():
+        return neon_bf16_u16_to_f32(arr)
+    return _numpy_bf16_u16_to_f32(arr)
+
+
+def f32_to_bf16_u16(arr: np.ndarray) -> np.ndarray:
+    """Round-to-nearest-even float32 -> raw uint16 BF16 bit patterns."""
+    from .cpu_accel import is_neon_codec_enabled, neon_f32_to_bf16_u16
+
+    f32 = np.asarray(arr, dtype=np.float32)
+    if f32.size >= 512 and is_neon_codec_enabled():
+        return neon_f32_to_bf16_u16(f32)
+    return _numpy_f32_to_bf16_u16(f32)
 
 
 def _apply_fd_nocache_on_darwin(fd: int) -> None:
@@ -191,26 +209,47 @@ def read_raw_tensor_slice(
     file_off = base_offset + off0
 
     fd = os.open(path, os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    raw_buf: bytes | bytearray
     try:
         if evict_page_cache:
             _apply_fd_nocache_on_darwin(fd)
-        buf = bytearray(nbytes)
-        mv = memoryview(buf)
-        read_so_far = 0
-        # Each reader owns a private descriptor. Windows lacks pread.
-        if not hasattr(os, "pread"):
-            os.lseek(fd, file_off, os.SEEK_SET)
-        while read_so_far < nbytes:
-            remaining = nbytes - read_so_far
-            chunk = (
-                os.pread(fd, remaining, file_off + read_so_far)
-                if hasattr(os, "pread")
-                else os.read(fd, min(remaining, 8 << 20))
-            )
-            if not chunk:
+        has_pread = hasattr(os, "pread")
+        if has_pread and nbytes > 0:
+            first_chunk = os.pread(fd, nbytes, file_off)
+            if not first_chunk:
                 raise EOFError(f"Unexpected EOF reading tensor {name} from {path}")
-            mv[read_so_far : read_so_far + len(chunk)] = chunk
-            read_so_far += len(chunk)
+            if len(first_chunk) == nbytes:
+                raw_buf = first_chunk
+            else:
+                buf = bytearray(nbytes)
+                mv = memoryview(buf)
+                mv[: len(first_chunk)] = first_chunk
+                read_so_far = len(first_chunk)
+                while read_so_far < nbytes:
+                    chunk = os.pread(fd, nbytes - read_so_far, file_off + read_so_far)
+                    if not chunk:
+                        raise EOFError(f"Unexpected EOF reading tensor {name} from {path}")
+                    mv[read_so_far : read_so_far + len(chunk)] = chunk
+                    read_so_far += len(chunk)
+                raw_buf = buf
+        else:
+            buf = bytearray(nbytes)
+            mv = memoryview(buf)
+            read_so_far = 0
+            if not has_pread:
+                os.lseek(fd, file_off, os.SEEK_SET)
+            while read_so_far < nbytes:
+                remaining = nbytes - read_so_far
+                chunk = (
+                    os.pread(fd, remaining, file_off + read_so_far)
+                    if has_pread
+                    else os.read(fd, min(remaining, 8 << 20))
+                )
+                if not chunk:
+                    raise EOFError(f"Unexpected EOF reading tensor {name} from {path}")
+                mv[read_so_far : read_so_far + len(chunk)] = chunk
+                read_so_far += len(chunk)
+            raw_buf = buf
         if evict_page_cache:
             fadv = getattr(os, "posix_fadvise", None)
             dontneed = getattr(os, "POSIX_FADV_DONTNEED", None)
@@ -219,7 +258,7 @@ def read_raw_tensor_slice(
     finally:
         os.close(fd)
 
-    arr = np.frombuffer(buf, dtype=np_dt).reshape(shape)
+    arr = np.frombuffer(raw_buf, dtype=np_dt).reshape(shape)
     return arr, dt_str
 
 

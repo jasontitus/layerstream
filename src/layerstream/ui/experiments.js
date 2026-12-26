@@ -377,6 +377,7 @@
         } else toast('Building cache · ' + short(result.run_dir));
       },
       ready ? 'Queue trials' : 'Build cache',
+      true,
     );
   }
 
@@ -567,6 +568,7 @@
           ),
         () => {},
         'Done',
+        true,
       );
       return;
     }
@@ -588,6 +590,35 @@
     );
   }
 
+  async function renderEditor(ticket) {
+    const data = await api('datasets');
+    if (ticket !== revision || page !== 'Experiments') return false;
+    template = selected;
+    xp('editor').innerHTML = buildForm(data.filter((d) => d.objective === 'sft'));
+    if (xp('form')) {
+      xp('form').oninput = () => {
+        invalidate();
+        weights();
+      };
+      xp('form').onsubmit = preview;
+      xp('launch').onclick = launch;
+      xp('prepare').onclick = prepare;
+      weights();
+    }
+    return true;
+  }
+
+  window.syncExperimentTemplate = async function syncExperimentTemplate() {
+    if (!xp('editor') || template === selected) return;
+    plan = null;
+    const ticket = ++revision;
+    try {
+      await renderEditor(ticket);
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+
   window.showExperiments = async function showExperiments() {
     invalidateIfPresent();
     template = selected;
@@ -606,21 +637,7 @@
     };
     const ticket = revision;
     try {
-      const data = await api('datasets');
-      if (ticket !== revision || page !== 'Experiments') return;
-      template = selected;
-      xp('editor').innerHTML = buildForm(data.filter((d) => d.objective === 'sft'));
-      if (xp('form')) {
-        xp('form').oninput = () => {
-          invalidate();
-          weights();
-        };
-        xp('form').onsubmit = preview;
-        xp('launch').onclick = launch;
-        xp('prepare').onclick = prepare;
-        weights();
-      }
-      await history();
+      if (await renderEditor(ticket)) await history();
     } catch (e) {
       toast(e.message, true);
     }

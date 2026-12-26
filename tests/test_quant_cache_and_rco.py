@@ -127,3 +127,89 @@ def test_hadamard128_stq_exl3_and_mxfp4_math() -> None:
     assert lru.get("a") is None
     assert lru.get("b") is not None
     assert lru.evictions == 1
+
+
+def test_mixed_cache_dtype_l1_zero_ulp_determinism_concurrency_and_pingpong(tmp_path: Path) -> None:
+    from layerstream.quant_cache import LayerPingPongBuffer, default_shared_cache_dir
+
+    binding = {"model_sha256": "abc123def456", "boundary_layer": 6, "hidden_size": 64}
+    rng = np.random.default_rng(314)
+    arr1 = (rng.standard_normal((33, 64)) * 9.5).astype(np.float32)
+    arr2 = (rng.standard_normal((19, 4, 64)) * 4.2).astype(np.float32)
+
+    # 1. Mixed cache_dtype must fail closed in __init__ without corrupting index.json
+    c_int4_dir = tmp_path / "mixed_check"
+    with PackedBoundaryCache(c_int4_dir, binding, cache_dtype="int4") as c_w:
+        c_w.put("row1", arr1, flush=True)
+    idx_before = (c_int4_dir / "index.json").read_bytes()
+    with pytest.raises(ValueError, match="cache_dtype"):
+        PackedBoundaryCache(c_int4_dir, binding, cache_dtype="bf16")
+    assert (c_int4_dir / "index.json").read_bytes() == idx_before
+
+    # 2. Gate 4 Determinism: L1 miss (epoch 1) vs L1 hit (epoch 2) must be 0-ULP bit-identical!
+    for mode in ("fp8", "int4", "bf16"):
+        m_dir = tmp_path / f"det_{mode}"
+        with PackedBoundaryCache(m_dir, binding, cache_dtype=mode, stem_ram_cache_gb=0.05) as c_det:
+            c_det.put("k1", arr1, flush=True)
+            # verify_entry must validate SHA-256 and bounds WITHOUT polluting StemHostCache
+            c_det.verify_entry("k1")
+            assert c_det.l1_cache.used_bytes == 0
+
+            miss_out = c_det.get("k1", verify_checksum=False)
+            assert c_det.l1_cache.hits == 0 and c_det.l1_cache.misses == 1
+            hit_out = c_det.get("k1", verify_checksum=False)
+            assert c_det.l1_cache.hits == 1
+            assert np.array_equal(miss_out, hit_out)
+
+    # 3. Multi-instance put/flush_index must merge cleanly without clobbering entries or pack offsets
+    shared_dir = tmp_path / "multi_inst"
+    c1 = PackedBoundaryCache(shared_dir, binding, cache_dtype="fp8")
+    c2 = PackedBoundaryCache(shared_dir, binding, cache_dtype="fp8")
+    try:
+        c1.put("ka", arr1, flush=True)
+        c2.put("kb", arr2, flush=True)
+        with PackedBoundaryCache(shared_dir, binding, cache_dtype="fp8") as reader:
+            assert reader.has("ka") and reader.has("kb")
+            assert reader.get("ka", verify_checksum=True).shape == arr1.shape
+            assert reader.get("kb", verify_checksum=True).shape == arr2.shape
+    finally:
+        c1.close()
+        c2.close()
+    assert c1._mmaps == {} and c2._mmaps == {}
+
+    # 4. Truncated pack file must raise RuntimeError even when verify_checksum=False
+    trunc_dir = tmp_path / "trunc_pack"
+    with PackedBoundaryCache(trunc_dir, binding, cache_dtype="bf16", stem_ram_cache_gb=0.0) as ct:
+        ct.put("kt", arr1, flush=True)
+    p0 = trunc_dir / "pack_0000.bin"
+    p0.write_bytes(p0.read_bytes()[:16])
+    with PackedBoundaryCache(trunc_dir, binding, cache_dtype="bf16", stem_ram_cache_gb=0.0) as ct_bad:
+        with pytest.raises(RuntimeError, match="Truncated boundary cache pack"):
+            ct_bad.get("kt", verify_checksum=False)
+
+    # 5. Distinct local paths with same basename get distinct default_shared_cache_dir, stable on same path
+    m_a = tmp_path / "exp_a" / "model"
+    m_b = tmp_path / "exp_b" / "model"
+    m_a.mkdir(parents=True)
+    m_b.mkdir(parents=True)
+    d_a1 = default_shared_cache_dir(tmp_path, str(m_a), "deadbeef00112233", 6, "fp8")
+    d_a2 = default_shared_cache_dir(tmp_path, str(m_a), "deadbeef00112233", 6, "fp8")
+    d_b1 = default_shared_cache_dir(tmp_path, str(m_b), "deadbeef00112233", 6, "fp8")
+    assert d_a1 == d_a2
+    assert d_a1 != d_b1
+
+    # 6. LayerPingPongBuffer flat-binary disk spill (2D and 3D HC) preserves exact uint16 & float32 values
+    from layerstream.shards import bf16_u16_to_f32, f32_to_bf16_u16
+
+    pp = LayerPingPongBuffer(tmp_path / "pp_spill", in_memory_max_bytes=64)
+    try:
+        pp.write("row/a", arr1)
+        pp.write("row:b", arr2)
+        assert pp._disk_mode is True
+        assert np.array_equal(pp.read_u16("row/a"), f32_to_bf16_u16(arr1))
+        assert np.array_equal(pp.read_u16("row:b"), f32_to_bf16_u16(arr2))
+        assert np.array_equal(pp.read("row/a"), bf16_u16_to_f32(f32_to_bf16_u16(arr1)))
+    finally:
+        pp.cleanup()
+    assert not (tmp_path / "pp_spill").exists()
+

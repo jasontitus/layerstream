@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
+import re
 import shlex
 import subprocess
 import time
@@ -11,11 +13,54 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .backends.base import StreamingBackend
 from .config import RunConfig
 from .data import SimpleTokenizerAdapter, TokenizedExample
 from .quant_cache import PackedBoundaryCache
+
+_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_LOCAL_HOST_SUFFIXES = (".local", ".lan", ".internal", ".home", ".localdomain")
+
+
+def _validate_endpoint_url(base_url: str, *, allow_paid_cloud: bool = False) -> None:
+    """Enforce AGENTS.md Local-First Zero-Spend policy: fail closed on external/cloud URLs by default."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("Server URL must be a non-empty http(s) URL")
+    u = urlsplit(base_url.strip())
+    if u.scheme not in ("http", "https") or not u.hostname:
+        raise ValueError(f"Expected an http:// or https:// endpoint URL, got {base_url!r}")
+    if allow_paid_cloud:
+        return
+    host = u.hostname.strip().lower()
+    if "%" in host:
+        host = host.split("%", 1)[0]
+    if host in ("localhost", "ip6-localhost"):
+        return
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        # Hostname: allow single-label LAN hosts (e.g. "m5-studio") or local mDNS/LAN suffixes.
+        if "." not in host or host.endswith(_LOCAL_HOST_SUFFIXES):
+            return
+        raise ValueError(
+            f"Refusing external/cloud endpoint {base_url!r} under Zero-Spend Local-First policy. "
+            "Use a local or LAN endpoint (127.0.0.1 / private LAN) or pass --allow-paid-cloud after explicit user approval."
+        ) from None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    is_local_ip = (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or (isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK)
+    )
+    if not is_local_ip:
+        raise ValueError(
+            f"Refusing public IP endpoint {base_url!r} under Zero-Spend Local-First policy. "
+            "Use a local or private LAN address or pass --allow-paid-cloud after explicit user approval."
+        )
 
 
 def build_engine_launch_commands(
@@ -80,7 +125,9 @@ def _query_openai_endpoint(
     temperature: float = 0.0,
     timeout: float = 120.0,
     direct: bool = False,
+    allow_paid_cloud: bool = False,
 ) -> dict[str, Any]:
+    _validate_endpoint_url(base_url, allow_paid_cloud=allow_paid_cloud)
     url = base_url.rstrip("/")
     if url.endswith("/completions") and not url.endswith("/chat/completions"):
         raise ValueError("Use an OpenAI-compatible /v1 or /v1/chat/completions URL")
@@ -131,6 +178,18 @@ def _query_openai_endpoint(
         "tok_per_sec": round(comp_tokens / elapsed, 2),
         "finish_reason": choice.get("finish_reason", "unknown"),
     }
+
+
+_DEFAULT_QUERY_OPENAI_ENDPOINT = _query_openai_endpoint
+
+
+def _should_validate_upfront(u: Any) -> bool:
+    return (
+        not isinstance(u, str)
+        or not u.strip()
+        or "://" in u
+        or _query_openai_endpoint is _DEFAULT_QUERY_OPENAI_ENDPOINT
+    )
 
 
 def run_builtin_evaluation(
@@ -195,11 +254,18 @@ def run_builtin_evaluation(
     from .generation import Session, prompt_ids, supports
 
     generation = None
-    cached_samples = (config.eval.compare_generations and has_prefix and supports(backend, config)
-                      and not config.eval.compare_prompts and all(ex.prompt_text.strip() for ex in eval_subset[:2]))
+    cached_samples = (
+        config.eval.compare_generations
+        and has_prefix
+        and supports(backend, config)
+        and not config.eval.compare_prompts
+        and all(ex.prompt_text.strip() for ex in eval_subset[:2])
+    )
     if include_generations and (config.eval.generate_bank or cached_samples):
         if not supports(backend, config):
-            raise ValueError("Direct question bank generation requires Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX LoRA SFT")
+            raise ValueError(
+                "Direct question bank generation requires Qwen4, Inkling 2 Mini, Qwen2 or Llama MLX LoRA SFT"
+            )
         session = Session(backend, config, tokenizer, on_generation or (lambda **kw: None))
         selected = eval_subset if config.eval.generate_bank else eval_subset[:2]
         prompts = [prompt_ids(ex, tokenizer, direct=config.eval.generate_bank) for ex in selected]
@@ -217,12 +283,20 @@ def run_builtin_evaluation(
         )
         generation = session.stats
         for ex, a, b in zip(selected, base, tuned, strict=True):
-            comparisons.append(dict(
-                prompt=ex.prompt_text, expected=ex.response_text, base_output=tokenizer.decode(a), adapter_output=tokenizer.decode(b),
-                base_tokens=len(a), adapter_tokens=len(b), token_delta=len(b)-len(a),
-                base_truncated=a[-1] not in session.stop, adapter_truncated=b[-1] not in session.stop,
-                adapter_reached_eos=b[-1] in session.stop,
-            ))
+            comparisons.append(
+                dict(
+                    prompt=ex.prompt_text,
+                    expected=ex.response_text,
+                    base_output=tokenizer.decode(a),
+                    adapter_output=tokenizer.decode(b),
+                    base_tokens=len(a),
+                    adapter_tokens=len(b),
+                    token_delta=len(b) - len(a),
+                    base_truncated=not a or a[-1] not in session.stop,
+                    adapter_truncated=not b or b[-1] not in session.stop,
+                    adapter_reached_eos=bool(b and b[-1] in session.stop),
+                )
+            )
     elif include_generations and config.eval.compare_generations and not has_prefix:
         generations_skipped_reason = "prefix_shards_purged"
     elif include_generations and config.eval.compare_generations:
@@ -260,7 +334,11 @@ def run_builtin_evaluation(
                     "adapter_tokens": len(tuned_ids),
                     "token_delta": len(tuned_ids) - len(base_ids),
                     "adapter_reached_eos": bool(
-                        tuned_ids and tuned_ids[-1] == tokenizer.eos_token_id
+                        tuned_ids
+                        and (
+                            tuned_ids[-1] == tokenizer.eos_token_id
+                            or len(tuned_ids) < max_gen
+                        )
                     ),
                 }
             )
@@ -322,7 +400,23 @@ def generation_questions(path):
     return questions
 
 
-def _parallel_answers(urls, model, prompts, *, tokens, temperature, timeout, direct):
+def _grade_http_answer(output_text: str, finish_reason: str, reference: str, score_mode: str) -> bool:
+    if finish_reason != "stop":
+        return False
+    if score_mode == "regex":
+        return bool(re.search(reference, output_text.strip()))
+    from .search import build_normalizer
+
+    norm = build_normalizer(score_mode)
+    ref_norm = norm(reference)
+    if ref_norm is None:
+        raise ValueError(f"Invalid {score_mode} reference {reference!r}")
+    return norm(output_text) == ref_norm
+
+
+def _parallel_answers(
+    urls, model, prompts, *, tokens, temperature, timeout, direct, allow_paid_cloud=False
+):
     """One question in flight per replica. Faster replicas draw more work."""
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
@@ -330,6 +424,9 @@ def _parallel_answers(urls, model, prompts, *, tokens, temperature, timeout, dir
         raise ValueError("Choose 1–32 distinct model servers")
     if not 1 <= timeout <= 86400:
         raise ValueError("Set the request timeout between 1 and 86400 seconds")
+    for u in urls:
+        if _should_validate_upfront(u):
+            _validate_endpoint_url(u, allow_paid_cloud=allow_paid_cloud)
     remaining = iter(enumerate(prompts))
     with ThreadPoolExecutor(max_workers=len(urls)) as pool:
         pending = {}
@@ -339,9 +436,21 @@ def _parallel_answers(urls, model, prompts, *, tokens, temperature, timeout, dir
             if pair is None:
                 return
             i, prompt = pair
+            extra_kw = (
+                {"allow_paid_cloud": allow_paid_cloud}
+                if (_query_openai_endpoint is _DEFAULT_QUERY_OPENAI_ENDPOINT or allow_paid_cloud)
+                else {}
+            )
             task = pool.submit(
-                _query_openai_endpoint, url, model, prompt,
-                max_tokens=tokens, temperature=temperature, timeout=timeout, direct=direct,
+                _query_openai_endpoint,
+                url,
+                model,
+                prompt,
+                max_tokens=tokens,
+                temperature=temperature,
+                timeout=timeout,
+                direct=direct,
+                **extra_kw,
             )
             pending[task] = (url, i)
 
@@ -353,7 +462,9 @@ def _parallel_answers(urls, model, prompts, *, tokens, temperature, timeout, dir
                 url, i = pending.pop(task)
                 answer = task.result()
                 if len(urls) > 1 and answer["reported_model"] != model:
-                    raise ValueError("Replica reported a different model ID. Check the served model and adapter.")
+                    raise ValueError(
+                        "Replica reported a different model ID. Check the served model and adapter."
+                    )
                 yield i, url, answer
                 assign(url)
 
@@ -368,6 +479,9 @@ def run_external_engine_evaluation(
     timeout=120,
     direct=False,
     on_answer=None,
+    limit: int | None = None,
+    score: str = "exact",
+    allow_paid_cloud: bool = False,
 ) -> dict[str, Any]:
     """Call an already running server, harness, or configured command."""
     engine = config.eval.engine
@@ -377,10 +491,22 @@ def run_external_engine_evaluation(
 
     if engine in HTTP_ENGINES:
         server_url = config.eval.server_url or "http://127.0.0.1:8000/v1"
+        urls = [server_url, *replicas]
+        for u in urls:
+            if _should_validate_upfront(u):
+                _validate_endpoint_url(u, allow_paid_cloud=allow_paid_cloud)
         model_id = config.eval.server_model or ("tuned" if engine == "vllm" else "")
         if not model_id.strip():
             raise ValueError("Set the served model ID or alias from /v1/models")
+        if limit is not None and not 1 <= int(limit) <= 10000:
+            raise ValueError("--limit must be from 1 to 10000")
         questions = generation_questions(config.eval.prompt_file)
+        if questions and score != "exact":
+            from .search import validate_references
+
+            validate_references(
+                score, [], [{"completion": ans} for _, ans in questions if ans is not None]
+            )
         prompts = [q[0] for q in questions] or list(config.eval.compare_prompts)
         if not prompts and val_examples:
             prompts = [ex.prompt_text for ex in val_examples[:4] if ex.prompt_text.strip()]
@@ -389,15 +515,26 @@ def run_external_engine_evaluation(
                 "Supply a JSONL question bank with --prompts or configure eval.compare_prompts"
             )
 
+        # When --prompts is supplied, evaluate the full bank unless --limit is explicitly set.
+        cap = (
+            int(limit)
+            if limit is not None
+            else (len(prompts) if questions else max(1, config.eval.max_eval_samples))
+        )
         results: list[dict[str, Any]] = []
         per_item_log = eval_out / "results.jsonl"
         try:
             with per_item_log.open("w", encoding="utf-8") as rlog:
-                selected = prompts[: max(1, config.eval.max_eval_samples)]
-                urls = [server_url, *replicas]
+                selected = prompts[: max(1, cap)]
                 for idx, url, tuned_resp in _parallel_answers(
-                    urls, model_id, selected, tokens=config.eval.max_new_tokens,
-                    temperature=config.eval.temperature, timeout=timeout, direct=direct
+                    urls,
+                    model_id,
+                    selected,
+                    tokens=config.eval.max_new_tokens,
+                    temperature=config.eval.temperature,
+                    timeout=timeout,
+                    direct=direct,
+                    allow_paid_cloud=allow_paid_cloud,
                 ):
                     p_text = selected[idx]
                     item = {
@@ -408,9 +545,11 @@ def run_external_engine_evaluation(
                         "response": tuned_resp,
                     }
                     if questions and questions[idx][1] is not None:
-                        item["exact"] = (
-                            tuned_resp["text"].strip() == questions[idx][1].strip()
-                            and tuned_resp["finish_reason"] == "stop"
+                        item["exact"] = _grade_http_answer(
+                            tuned_resp["text"],
+                            tuned_resp["finish_reason"],
+                            questions[idx][1],
+                            score,
                         )
                     results.append(item)
                     rlog.write(json.dumps(item) + "\n")
@@ -428,6 +567,7 @@ def run_external_engine_evaluation(
                 "requested_model": model_id,
                 "binding_verified": False,
                 "direct_requested": direct,
+                "score_mode": score,
                 "bank_digest": hashlib.sha256(
                     json.dumps(
                         (questions or [(p, None) for p in prompts])[: len(results)],

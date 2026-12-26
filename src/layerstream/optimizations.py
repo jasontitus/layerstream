@@ -406,30 +406,38 @@ def torch_detached_chunked_head_backward(
         seq_denom = sup_counts.clamp_min(1.0)
     n_ce = (sup_counts > 0).sum().clamp_min(1).float()
 
-    # Evaluate exact Sequence-Mean Dual Progressive Margin hinges in no_grad (`LOOP_VRAM` §1.2)
-    L_T, _, _, _ = torch_chunked_seq_nll_and_topk(
-        h_fin_s.detach(), targets, lm_head, final_norm, chunk_size=chunk_size, topk=0
-    )
-    hinge_d1 = (
-        (L_T - L_d1 + float(prog_margin_d1) > 0.0).float()
-        if (prog_margin_w > 0.0 and L_d1 is not None)
-        else torch.zeros_like(L_T)
-    )
-    hinge_prev = (
-        (L_T - L_prev + float(prog_margin_prev) > 0.0).float()
-        if (prog_margin_w > 0.0 and L_prev is not None)
-        else torch.zeros_like(L_T)
-    )
-    ce_mult = (
-        float(loss_scale)
-        * (sup_counts > 0).float()
-        * (1.0 + float(prog_margin_w) * (hinge_d1 + 0.5 * hinge_prev))
-        / (n_ce * seq_denom)
-    )
+    need_margin_pass = bool(prog_margin_w > 0.0 and (L_d1 is not None or L_prev is not None))
+    if need_margin_pass:
+        # Evaluate exact Sequence-Mean Dual Progressive Margin hinges in no_grad (`LOOP_VRAM` §1.2)
+        L_T, _, _, _ = torch_chunked_seq_nll_and_topk(
+            h_fin_s.detach(), targets, lm_head, final_norm, chunk_size=chunk_size, topk=0
+        )
+        hinge_d1 = (
+            (L_T - L_d1 + float(prog_margin_d1) > 0.0).float()
+            if L_d1 is not None
+            else torch.zeros_like(L_T)
+        )
+        hinge_prev = (
+            (L_T - L_prev + float(prog_margin_prev) > 0.0).float()
+            if L_prev is not None
+            else torch.zeros_like(L_T)
+        )
+        margin_active_val = float((hinge_d1.sum() + hinge_prev.sum()).item() > 0)
+        ce_mult = (
+            float(loss_scale)
+            * (sup_counts > 0).float()
+            * (1.0 + float(prog_margin_w) * (hinge_d1 + 0.5 * hinge_prev))
+            / (n_ce * seq_denom)
+        )
+        ce_sum_logged: float | None = float(L_T.mean().item())
+    else:
+        margin_active_val = 0.0
+        ce_mult = float(loss_scale) * (sup_counts > 0).float() / (n_ce * seq_denom)
+        ce_sum_logged = None
 
     grad_h_final = torch.zeros_like(h_pre_norm)
+    per_seq_nll_sum = torch.zeros((B,), dtype=torch.float32, device=h_pre_norm.device)
     kl_sum_logged = 0.0
-    ce_sum_logged = float(L_T.mean().item())
     step = max(16, int(chunk_size))
 
     sync_ctx = ddp_model.no_sync() if (ddp_model is not None and hasattr(ddp_model, "no_sync")) else contextlib.nullcontext()
@@ -437,17 +445,37 @@ def torch_detached_chunked_head_backward(
         for s0 in range(0, S, step):
             s1 = min(S, s0 + step)
             tgt = targets[:, s0:s1]
-            vm = valid_mask[:, s0:s1]
-            has_ce = bool((vm > 0).any())
+            vm_bool = tgt != IGNORE_INDEX
+            has_ce = bool(vm_bool.any())
             has_kl = bool(tk_vals_d1 is not None and tk_idx_d1 is not None and kl_weight > 0.0 and has_ce)
             if not (has_ce or has_kl):
                 continue  # Skip pure-prompt chunks completely!
 
+            # Fast path for single-sequence CE-only mixed prompt/completion chunks:
+            # slice along axis 1 (`[1, N_active, *tail_dims]`) to preserve 3D/4D HC rank before `final_norm`
+            # and skip `final_norm` + `[N_prompt, Vocab]` `lm_head` + `logsumexp` on masked prompt positions.
+            if B == 1 and not has_kl and not bool(vm_bool.all()):
+                act_rel = torch.nonzero(vm_bool[0], as_tuple=False).squeeze(-1)
+                h_act = h_fin_s[:, s0 + act_rel].detach().requires_grad_(True)
+                tgt_act = tgt[:, act_rel].long()
+                logits = lm_head(final_norm(h_act)).float()
+                lse = torch.logsumexp(logits, dim=-1)
+                t_logit = logits.gather(-1, tgt_act.unsqueeze(-1)).squeeze(-1)
+                nll_act = lse - t_logit
+                per_seq_nll_sum += nll_act.detach().sum(dim=-1)
+                chunk_loss = (nll_act.sum(dim=-1) * ce_mult).sum()
+                chunk_loss.backward()
+                grad_h_final[:, s0 + act_rel] = h_act.grad
+                del h_act, tgt_act, logits, lse, t_logit, nll_act, chunk_loss
+                continue
+
+            vm = vm_bool.float()
             h_chunk = h_fin_s[:, s0:s1].detach().requires_grad_(True)
             logits = lm_head(final_norm(h_chunk)).float()
             lse = torch.logsumexp(logits, dim=-1)
             t_logit = logits.gather(-1, tgt.clamp_min(0).long().unsqueeze(-1)).squeeze(-1)
             nll_T = (lse - t_logit) * vm
+            per_seq_nll_sum += nll_T.detach().sum(dim=-1)
 
             chunk_loss = (nll_T.sum(dim=-1) * ce_mult).sum()
             if has_kl:
@@ -466,6 +494,9 @@ def torch_detached_chunked_head_backward(
             grad_h_final[:, s0:s1].copy_(h_chunk.grad)
             del h_chunk, logits, lse, t_logit, nll_T, chunk_loss
 
+    if ce_sum_logged is None:
+        ce_sum_logged = float((per_seq_nll_sum / sup_counts.clamp_min(1.0)).mean().item())
+
     if h_pre_norm.device.type == "cuda":
         torch.cuda.empty_cache()
 
@@ -476,7 +507,7 @@ def torch_detached_chunked_head_backward(
         "ce_loss": ce_sum_logged,
         "kl_loss": kl_sum_logged,
         "supervised_tokens": n_sup_total,
-        "margin_active": float((hinge_d1.sum() + hinge_prev.sum()).item() > 0),
+        "margin_active": margin_active_val,
     }
 
 
