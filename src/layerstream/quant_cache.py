@@ -20,13 +20,16 @@ import math
 import os
 import re
 import shutil
+import struct
+import sys
 import tempfile
 import threading
+import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import psutil
@@ -73,7 +76,7 @@ def acquire_cache_lock(
     blocking: bool = False,
     producer_scope: bool = False,
 ):
-    """Re-entrant cross-thread and cross-process (`flock`) reader/writer lock on `<cache_dir>/.writer.lock`."""
+    """Re-entrant directory flock. Only a writer may create the directory or lock file."""
     import fcntl
 
     cdir = Path(directory)
@@ -95,7 +98,7 @@ def acquire_cache_lock(
     with st.cond:
         while True:
             if st.refcount == 0:
-                flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                flags = (os.O_RDWR | os.O_CREAT if exclusive else os.O_RDONLY) | getattr(os, "O_NOFOLLOW", 0)
                 fd = os.open(str(lock_file), flags, 0o600)
                 op = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if blocking else fcntl.LOCK_NB)
                 try:
@@ -383,9 +386,78 @@ class CacheEntryMeta:
     ref_logprob: float | None = None  # Legacy metadata without a label mask. Never used for DPO.
 
 
+@dataclass(frozen=True)
+class ReferenceContextHandle:
+    binding_key: str
+    norm: str
+    span_shares: tuple[float, float, float] | None
+    ref_source: str
+    ref_adapter_digest: str | None
+    generation: int = 0
+
+
+def _lock_reference(fd: int, key: str, generation: int, *, exclusive: bool) -> None:
+    """Lock one byte beyond EOF on the stable binding inode without modifying it.
+
+    Open-file-description locks survive unrelated closes, unlike POSIX lockf.
+    Separate handles (even in one process) own independent shared locks. A
+    hash collision only conservatively pins another context.
+    """
+    import fcntl
+
+    digest = hashlib.sha256(f"{key}:{generation}".encode()).digest()
+    offset = int.from_bytes(digest[:8], "big") >> 2
+    mode = fcntl.F_WRLCK if exclusive else fcntl.F_RDLCK
+    # Native struct flock on the two supported platforms. Darwin's
+    # F_OFD_SETLK is not exposed by Python's fcntl module.
+    if sys.platform == "darwin":
+        fcntl.fcntl(fd, 90, struct.pack("@qqihh", offset, 1, 0, mode, os.SEEK_SET))
+    else:
+        fcntl.fcntl(fd, fcntl.F_OFD_SETLK, struct.pack("@hhqqi4x", mode, os.SEEK_SET, offset, 1, 0))
+
+
+class FlushStatus(NamedTuple):
+    ok: bool
+    error: str | None = None
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+_UNBOUND = "__unbound__"
+
+
+def _finite_ref(value: float) -> float:
+    score = float(value)
+    if not math.isfinite(score):
+        raise ValueError("Reference log probability must be finite")
+    return score
+
+
 def token_row_key(input_ids: list[int] | np.ndarray) -> str:
     arr = np.asarray(input_ids, dtype="<i4").reshape(-1)
     return hashlib.sha256(arr.tobytes()).hexdigest()
+
+
+def _reference_row_key(
+    ctx: ReferenceContextHandle | None,
+    key: str,
+    labels: list[int],
+    span_mask: list[int] | None,
+    think_end_ids: tuple[int, ...],
+) -> tuple[str, str, str]:
+    row_sig = token_row_key(labels)
+    if ctx is None:
+        return _UNBOUND, key, row_sig
+    if ctx.norm == "span":
+        # Import locally: loss -> data -> quant_cache.
+        from .loss import shifted_span_tags
+
+        tags = shifted_span_tags(labels, span_mask=span_mask, think_end_ids=think_end_ids)
+        digest = hashlib.sha256(json.dumps((ctx.norm, ctx.span_shares), separators=(",", ":")).encode())
+        digest.update(np.ascontiguousarray(tags, dtype=np.int8))
+        row_sig += ":" + digest.hexdigest()
+    return ctx.binding_key, key, row_sig
 
 
 def _close_memmap(mm: np.memmap | None) -> None:
@@ -413,9 +485,16 @@ class PackedBoundaryCache:
         pack_shard_max_mb: int = 512,
         stem_ram_cache_gb: float = 0.0,
         ref_binding: dict[str, Any] | None = None,
+        max_ref_contexts: int = 8,
+        require_cache: bool = False,
     ):
+        if max_ref_contexts < 1:
+            raise ValueError("max_ref_contexts must be positive")
+        self.max_ref_contexts = max_ref_contexts
+        self.require_cache = require_cache
         self.dir = Path(cache_dir).expanduser().resolve()
-        self.dir.mkdir(parents=True, exist_ok=True)
+        if not require_cache:
+            self.dir.mkdir(parents=True, exist_ok=True)
         self.cache_dtype = cache_dtype
         self.group_size = group_size
         self.quota_bytes = int(float(disk_quota_gb) * (1024**3))
@@ -427,8 +506,13 @@ class PackedBoundaryCache:
         self.binding_path = self.dir / "binding.json"
         self.index_path = self.dir / "index.json"
 
+        if require_cache:
+            for path in (self.binding_path, self.index_path):
+                if not path.is_file():
+                    raise FileNotFoundError(f"Missing boundary cache file {path}")
+
         expected_record = {"format": CACHE_FORMAT_VERSION, "binding": self.binding}
-        if self.binding_path.is_file():
+        if require_cache or self.binding_path.is_file():
             existing = json.loads(self.binding_path.read_text())
             if existing != expected_record:
                 raise ValueError(
@@ -454,25 +538,135 @@ class PackedBoundaryCache:
         self._mmaps: dict[str, np.memmap] = {}
         self._append_fh: io.BufferedWriter | None = None
         self._append_pack_name: str | None = None
-        self._append_pack_size: int = 0
-        self._index_stat_sig: tuple[int, int] | None = None
+        self._index_stat_sig: tuple[int, int, int] | None = None
         self._verified_keys: set[tuple[str, str, int, int, str]] = set()
 
-        # Run-local DPO scores + optional suffix-bound persistent DPO reference logprobs.
-        self._run_refs: dict[tuple[str, str], float] = {}
-        self._bound_refs: dict[str, dict[str, float]] = {}
-        self._bound_refs_dirty = False
-        self._ref_binding_key: str | None = None
+        # Run-only scores and the exact local write set. Never copy clean disk hits
+        # into this overlay: a concurrent eviction must survive a stale writer.
+        self._run_refs: dict[tuple[str, str, str], float] = {}
+        self._bound_refs: OrderedDict[str, dict[str, float]] = OrderedDict()
+        self._dirty_ref_contexts: set[str] = set()
+        # Legacy contexts start at generation zero. Keep the epoch even when
+        # the last score is gone so a delayed writer cannot undo deletion.
+        self._ref_epochs: dict[str, int] = {}
+        self._ref_tombstones: set[str] = set()
+        self._touched_refs: set[str] = set()
+        self._reference_context: ReferenceContextHandle | None = None
+        self._load_index_if_changed()
         if ref_binding is not None:
             self.bind_reference_context(ref_binding)
 
-        self._load_index_if_changed(initial=True)
+    @property
+    def reference_context(self) -> ReferenceContextHandle | None:
+        with self._io_lock:
+            return self._reference_context
 
-    def bind_reference_context(self, ref_binding: dict[str, Any]) -> str:
-        """Bind exact suffix/quant/chunk context so labeled DPO reference logprobs can persist safely across trials."""
-        canonical = json.dumps(ref_binding, sort_keys=True, separators=(",", ":"))
-        self._ref_binding_key = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-        return self._ref_binding_key
+    def bind_reference_context(
+        self,
+        binding: dict[str, Any],
+        *,
+        dpo_norm: str = "sum",
+        span_shares: str | tuple[float, float, float] | None = None,
+        dpo_ref_source: str = "stock",
+        ref_adapter_digest: str | None = None,
+    ) -> ReferenceContextHandle:
+        """Select the default namespace; explicit handles remain valid across rebinds."""
+        if dpo_norm not in ("sum", "mean", "span"):
+            raise ValueError(f"Unknown DPO norm: {dpo_norm!r}")
+        if dpo_ref_source not in ("stock", "warmstart"):
+            raise ValueError(f"Unknown DPO reference source: {dpo_ref_source!r}")
+        if dpo_ref_source == "warmstart" and not ref_adapter_digest:
+            raise ValueError("Warmstart references require a ref_adapter_digest")
+        if dpo_ref_source == "stock":
+            ref_adapter_digest = None
+        shares = None
+        if dpo_norm == "span":
+            from .loss import normalized_span_shares
+
+            shares = normalized_span_shares(span_shares)
+
+        # Legacy labeled stock/sum references used the unmodified suffix binding.
+        payload = binding
+        if dpo_norm != "sum" or dpo_ref_source != "stock":
+            payload = {
+                "version": 2,
+                "binding": binding,
+                "dpo_norm": dpo_norm,
+                "span_shares": shares,
+                "dpo_ref_source": dpo_ref_source,
+                "ref_adapter_digest": ref_adapter_digest,
+            }
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        bk = hashlib.sha256(canonical.encode()).hexdigest()
+        # Serialize the epoch read and pin with eviction through index publication.
+        with acquire_cache_lock(self.dir, exclusive=not self.require_cache, blocking=True), self._io_lock:
+            self._load_index_if_changed()
+            if bk in self._ref_tombstones:
+                raise ValueError("Flush pending reference deletion before rebinding this context")
+            ctx = ReferenceContextHandle(
+                bk, dpo_norm, shares, dpo_ref_source, ref_adapter_digest, self._ref_epochs.get(bk, 0)
+            )
+            fd = os.open(self.binding_path, os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                _lock_reference(fd, bk, ctx.generation, exclusive=False)
+            except OSError:
+                os.close(fd)
+                raise
+            weakref.finalize(ctx, os.close, fd)
+            self._reference_context = ctx
+            self._touch_ref_context(bk)
+            return ctx
+
+    def _current_ref(self, ctx: ReferenceContextHandle) -> bool:
+        self._load_index_if_changed()
+        return (
+            ctx.binding_key not in self._ref_tombstones
+            and self._ref_epochs.get(ctx.binding_key, 0) == ctx.generation
+        )
+
+    def _touch_ref_context(self, binding_key: str) -> None:
+        if binding_key in self._bound_refs and next(reversed(self._bound_refs)) != binding_key:
+            self._bound_refs.move_to_end(binding_key)
+            if not self.require_cache:
+                self._touched_refs.add(binding_key)
+
+    def delete_reference_context(self, ctx: ReferenceContextHandle) -> None:
+        """Stage an explicit deletion for the next locked flush, without losing pending writes."""
+        with self._io_lock:
+            self._require_writable()
+            if not self._current_ref(ctx):
+                raise ValueError("Stale reference context; rebind before deleting")
+            if ctx.binding_key in self._dirty_ref_contexts:
+                raise ValueError("Flush pending reference writes before deleting this context")
+            self._bound_refs.pop(ctx.binding_key, None)
+            self._touched_refs.discard(ctx.binding_key)
+            self._ref_tombstones.add(ctx.binding_key)
+
+    def _ref_evictions(self) -> set[str]:
+        excess = len(self._bound_refs) - self.max_ref_contexts
+        victims: set[str] = set()
+        if excess <= 0:
+            return victims
+        # The directory writer lock prevents new pins until the index is committed.
+        fd = os.open(self.binding_path, os.O_RDWR | os.O_NOFOLLOW)
+        try:
+            for bk in self._bound_refs:
+                if bk in self._dirty_ref_contexts:
+                    continue
+                try:
+                    _lock_reference(fd, bk, self._ref_epochs.get(bk, 0), exclusive=True)
+                except BlockingIOError:
+                    continue
+                victims.add(bk)
+                if len(victims) == excess:
+                    break
+        finally:
+            os.close(fd)
+        return victims
+
+    def _require_writable(self) -> None:
+        if self.require_cache:
+            raise PermissionError("Cannot write to a read-only boundary cache (require_cache=True).")
 
     def _validate_index_dtype(self, raw_idx: dict[str, Any]) -> None:
         recorded_dtype = raw_idx.get("cache_dtype")
@@ -483,12 +677,15 @@ class PackedBoundaryCache:
                 f"Use a matching --cache-dtype or a fresh --cache-dir."
             )
 
-    def _load_index_if_changed(self, *, initial: bool = False) -> None:
-        if not self.index_path.is_file():
+    def _load_index_if_changed(self) -> None:
+        try:
+            st = self.index_path.stat()
+        except FileNotFoundError:
+            if self.require_cache or self._index_stat_sig is not None:
+                raise
             return
-        st = self.index_path.stat()
-        sig = (st.st_mtime_ns, st.st_size)
-        if not initial and self._index_stat_sig == sig:
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        if self._index_stat_sig == sig:
             return
         raw_idx = json.loads(self.index_path.read_text(encoding="utf-8"))
         self._validate_index_dtype(raw_idx)
@@ -501,15 +698,49 @@ class PackedBoundaryCache:
                 self.total_bytes += meta.length
         self._active_pack_idx = max(self._active_pack_idx, int(raw_idx.get("active_pack_idx", 0)))
 
-        raw_bound = raw_idx.get("bound_ref_logprobs")
+        # Compare before replaying any local overlay. A delete/recreate can
+        # leave the very same binding key present but with a new generation.
+        epochs = raw_idx.get("bound_ref_epochs", {})
+        pending = self._dirty_ref_contexts | self._ref_tombstones | self._touched_refs
+        if self.require_cache:
+            # Read-only overlays never enter the dirty or recency sets.
+            pending.update(bk for bk, _, _ in self._run_refs if bk != _UNBOUND)
+        stale = {bk for bk in pending if epochs.get(bk, 0) != self._ref_epochs.get(bk, 0)}
+        rejected = not stale.isdisjoint(self._dirty_ref_contexts | self._ref_tombstones)
+        if stale:
+            self._run_refs = {rk: v for rk, v in self._run_refs.items() if rk[0] not in stale}
+            self._dirty_ref_contexts.difference_update(stale)
+            self._ref_tombstones.difference_update(stale)
+            self._touched_refs.difference_update(stale)
+        self._ref_epochs = epochs
+
+        # The new index is authoritative for clean rows, including deletions.
+        # Only replay local row-level edits, never whole stale context maps.
+        refs: OrderedDict[str, dict[str, float]] = OrderedDict()
+        raw_bound = raw_idx.get("bound_ref_logprobs", {})
         if isinstance(raw_bound, dict):
-            for bkey, bmap in raw_bound.items():
-                if isinstance(bkey, str) and isinstance(bmap, dict):
-                    dst = self._bound_refs.setdefault(bkey, {})
-                    for rk, rv in bmap.items():
-                        if rk not in dst and isinstance(rv, (int, float)) and math.isfinite(rv):
-                            dst[rk] = float(rv)
+            for bk, rows in raw_bound.items():
+                if bk in self._ref_tombstones or not isinstance(rows, dict):
+                    continue
+                scores = {
+                    rk: float(rv) for rk, rv in rows.items()
+                    if type(rv) in (int, float) and math.isfinite(rv)
+                }
+                if scores:
+                    refs[bk] = scores
+            for bk in raw_idx.get("bound_ref_lru", ()):
+                if bk in refs:
+                    refs.move_to_end(bk)
+        for (bk, key, row_sig), value in self._run_refs.items():
+            if bk in self._dirty_ref_contexts:
+                refs.setdefault(bk, {})[f"{key}:{row_sig}"] = value
+        for bk in self._bound_refs:
+            if bk in self._touched_refs and bk in refs:
+                refs.move_to_end(bk)
+        self._bound_refs = refs
         self._index_stat_sig = sig
+        if rejected:
+            raise ValueError("Rejected stale reference edits after context deletion; rebind before writing")
 
     def _close_append_handle(self) -> None:
         if self._append_fh is not None:
@@ -521,24 +752,33 @@ class PackedBoundaryCache:
                 finally:
                     self._append_fh = None
                     self._append_pack_name = None
-                    self._append_pack_size = 0
 
     def _evict_mmap(self, pack_name: str) -> None:
         mm = self._mmaps.pop(pack_name, None)
         _close_memmap(mm)
 
-    def close(self) -> None:
-        """Flush any buffered pack writes and release all open `mmap` file descriptors."""
+    def close(self) -> FlushStatus:
+        """Commit dirty references and release pack handles even if persistence fails."""
+        status = self.flush_ref_logprobs()
         with self._io_lock:
-            self._close_append_handle()
-            for name in list(self._mmaps.keys()):
-                self._evict_mmap(name)
+            try:
+                self._close_append_handle()
+            except OSError as exc:
+                return FlushStatus(False, str(exc))
+            finally:
+                for name in list(self._mmaps):
+                    self._evict_mmap(name)
+            if status.ok:
+                self._reference_context = None
+        return status
 
     def __enter__(self) -> PackedBoundaryCache:
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.close()
+        status = self.close()
+        if not status.ok and exc_type is None:
+            raise OSError(status.error)
 
     @staticmethod
     def _atomic_write_json(path: Path, data: Any) -> None:
@@ -554,9 +794,14 @@ class PackedBoundaryCache:
                 os.unlink(tmp_name)
             raise
 
-    def _write_index_locked(self) -> None:
+    def _write_index_locked(self, *, refs_only: bool = False) -> None:
         self._close_append_handle()
         self._load_index_if_changed()
+        # Do not stage LRU victims as explicit deletions: a failed write must
+        # probe again on retry because another worker may have pinned them.
+        victims = self._ref_evictions()
+        if refs_only and not (victims or self._dirty_ref_contexts or self._ref_tombstones or self._touched_refs):
+            return  # Over capacity but every remaining map is pinned.
         payload: dict[str, Any] = {
             "format": CACHE_FORMAT_VERSION,
             "cache_dtype": self.cache_dtype,
@@ -565,31 +810,61 @@ class PackedBoundaryCache:
             "active_pack_idx": self._active_pack_idx,
             "entries": {k: asdict(v) for k, v in self.entries.items()},
         }
-        non_empty_refs = {bk: bv for bk, bv in self._bound_refs.items() if bv}
-        if non_empty_refs:
-            payload["bound_ref_logprobs"] = non_empty_refs
-        self._atomic_write_json(self.index_path, payload)
-        st = self.index_path.stat()
-        self._index_stat_sig = (st.st_mtime_ns, st.st_size)
-        self._bound_refs_dirty = False
+        while True:
+            epochs = self._ref_epochs
+            if self._ref_tombstones or victims:
+                epochs = epochs.copy()
+                for bk in self._ref_tombstones | victims:
+                    epochs[bk] = epochs.get(bk, 0) + 1
+            if epochs:
+                payload["bound_ref_epochs"] = epochs
+            refs = self._bound_refs
+            if victims:
+                refs = OrderedDict((bk, rows) for bk, rows in refs.items() if bk not in victims)
+            if refs:
+                payload["bound_ref_logprobs"] = refs
+                payload["bound_ref_lru"] = list(refs)
+            self._atomic_write_json(self.index_path, payload)
+            self._bound_refs = refs
+            self._ref_epochs = epochs
+            st = self.index_path.stat()
+            self._index_stat_sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            self._ref_tombstones.clear()
+            self._touched_refs.clear()
+            if self._dirty_ref_contexts:
+                self._run_refs = {rk: v for rk, v in self._run_refs.items() if rk[0] == _UNBOUND}
+                self._dirty_ref_contexts.clear()
+            # Only committed maps may be evicted. Live handles can temporarily
+            # exceed the cap; stop if there is no eligible victim.
+            victims = self._ref_evictions()
+            if not victims:
+                break
 
     def flush_index(self) -> None:
-        with self._io_lock, acquire_cache_lock(self.dir, exclusive=True, blocking=True):
+        self._require_writable()
+        with acquire_cache_lock(self.dir, exclusive=True, blocking=True), self._io_lock:
             self._write_index_locked()
 
-    def flush_ref_logprobs(self, *, blocking: bool = True) -> bool:
-        """Persist suffix-bound DPO reference logprobs into `index.json` when a reference context is bound."""
+    def _needs_ref_flush(self) -> bool:
+        return bool(
+            self._dirty_ref_contexts or self._ref_tombstones or self._touched_refs
+            or len(self._bound_refs) > self.max_ref_contexts
+        )
+
+    def flush_ref_logprobs(self, *, blocking: bool = True) -> FlushStatus:
+        """Commit all contexts together. Lock/I/O failures leave pending edits retryable."""
         with self._io_lock:
-            if self._ref_binding_key is None or not self._bound_refs_dirty:
-                return False
-            try:
-                with acquire_cache_lock(self.dir, exclusive=True, blocking=blocking):
-                    self._write_index_locked()
-                return True
-            except (RuntimeError, PermissionError, OSError):
-                if blocking:
-                    raise
-                return False
+            if self.require_cache or not self._needs_ref_flush():
+                return FlushStatus(True)
+        # Never wait for the producer while holding its object lock. It can
+        # commit these exact edits while we wait, so recheck under both locks.
+        try:
+            with acquire_cache_lock(self.dir, exclusive=True, blocking=blocking), self._io_lock:
+                if self._needs_ref_flush():
+                    self._write_index_locked(refs_only=True)
+        except (RuntimeError, OSError, ValueError) as exc:
+            return FlushStatus(False, str(exc))
+        return FlushStatus(True)
 
     def has(self, key: str) -> bool:
         with self._io_lock:
@@ -604,14 +879,19 @@ class PackedBoundaryCache:
         flush: bool = False,
     ) -> CacheEntryMeta:
         """Quantize and append a boundary activation tensor to the active pack shard."""
+        self._require_writable()
+        if ref_logprob is not None:
+            ref_logprob = _finite_ref(ref_logprob)
         with self._io_lock:
-            if key in self.entries:
-                existing = self.entries[key]
-                if ref_logprob is not None and existing.ref_logprob != ref_logprob:
-                    existing.ref_logprob = float(ref_logprob)
-                    if flush:
-                        self.flush_index()
-                return existing
+            existing = self.entries.get(key)
+            if existing is not None:
+                if ref_logprob is None or existing.ref_logprob == ref_logprob:
+                    return existing
+                existing.ref_logprob = ref_logprob
+        if existing is not None:
+            if flush:
+                self.flush_index()
+            return existing
 
         raw_bytes, qmeta = quantize_activation_block(
             hidden_state, mode=self.cache_dtype, group_size=self.group_size
@@ -619,7 +899,7 @@ class PackedBoundaryCache:
         nbytes = len(raw_bytes)
         digest = hashlib.sha256(raw_bytes).hexdigest()
 
-        with self._io_lock, acquire_cache_lock(self.dir, exclusive=True, blocking=True):
+        with acquire_cache_lock(self.dir, exclusive=True, blocking=True), self._io_lock:
             self._load_index_if_changed()
             if key in self.entries:
                 existing = self.entries[key]
@@ -637,7 +917,9 @@ class PackedBoundaryCache:
             pack_name = f"pack_{self._active_pack_idx:04d}.bin"
             pack_path = self.dir / pack_name
             if self._append_fh is not None and self._append_pack_name == pack_name:
-                cur_size = self._append_pack_size
+                # Another cache instance may have appended since we released
+                # the writer lock. Its bytes must precede this row's offset.
+                cur_size = self._append_fh.seek(0, os.SEEK_END)
             else:
                 self._close_append_handle()
                 cur_size = pack_path.stat().st_size if pack_path.is_file() else 0
@@ -653,13 +935,16 @@ class PackedBoundaryCache:
             if self._append_fh is None or self._append_pack_name != pack_name:
                 self._append_fh = pack_path.open("ab")
                 self._append_pack_name = pack_name
-                self._append_pack_size = self._append_fh.tell()
+                cur_size = self._append_fh.tell()
 
-            offset = self._append_pack_size
+            offset = cur_size
             self._append_fh.write(raw_bytes)
-            self._append_pack_size += nbytes
             if flush:
                 self._close_append_handle()
+            else:
+                # Even if the index is deferred, publish the append before
+                # unlocking so concurrent writers cannot reuse this offset.
+                self._append_fh.flush()
 
             entry = CacheEntryMeta(
                 key=key,
@@ -684,6 +969,10 @@ class PackedBoundaryCache:
             if self._append_pack_name == meta.pack_file:
                 self._close_append_handle()
             mm = self._mmaps.get(meta.pack_file)
+            if mm is not None and meta.offset + meta.length > len(mm):
+                # A locked merge can introduce entries past an older mapping.
+                self._evict_mmap(meta.pack_file)
+                mm = None
             if mm is None:
                 pack_path = self.dir / meta.pack_file
                 if not pack_path.is_file():
@@ -745,42 +1034,76 @@ class PackedBoundaryCache:
             return neon_bf16_u16_to_f32(u16)
         return _numpy_bf16_u16_to_f32(u16)
 
-    def get_ref_logprob(self, key: str, *, labels: list[int] | None = None) -> float | None:
-        """Look up this run's (or suffix-bound persisted) DPO score, or legacy metadata when labels are omitted."""
+    def get_ref_logprob(
+        self,
+        key: str,
+        *,
+        labels: list[int] | None = None,
+        span_mask: list[int] | None = None,
+        think_end_ids: tuple[int, ...] = (),
+        ctx: ReferenceContextHandle | None = None,
+    ) -> float | None:
+        """Look up a labeled score; unlabeled legacy metadata is a separate API mode."""
         with self._io_lock:
-            if labels is not None:
-                lkey = token_row_key(labels)
-                hit = self._run_refs.get((key, lkey))
-                if hit is not None:
-                    return hit
-                if self._ref_binding_key is not None:
-                    bmap = self._bound_refs.get(self._ref_binding_key)
-                    if bmap is not None:
-                        persisted = bmap.get(f"{key}:{lkey}")
-                        if persisted is not None:
-                            self._run_refs[(key, lkey)] = persisted
-                            return persisted
-                return None
-            meta = self.entries.get(key)
-            return meta.ref_logprob if meta is not None else None
+            if labels is None:
+                if ctx is not None:
+                    raise ValueError("DPO reference lookups require labels")
+                meta = self.entries.get(key)
+                if meta is None or meta.ref_logprob is None:
+                    return None
+                return _finite_ref(meta.ref_logprob)
 
-    def set_ref_logprob(self, key: str, value: float, *, labels: list[int] | None = None) -> None:
-        """Record labeled DPO reference score in memory (and mark for persistence only if a suffix context is bound)."""
+            ctx = ctx or self._reference_context
+            if ctx is not None and not self._current_ref(ctx):
+                return None
+            rk = _reference_row_key(ctx, key, labels, span_mask, think_end_ids)
+            bk, _, row_sig = rk
+            self._touch_ref_context(bk)
+            value = self._run_refs.get(rk)
+            if value is not None:
+                return value
+            rows = self._bound_refs.get(bk)
+            return rows.get(f"{key}:{row_sig}") if rows is not None else None
+
+    def set_ref_logprob(
+        self,
+        key: str,
+        value: float,
+        *,
+        labels: list[int] | None = None,
+        span_mask: list[int] | None = None,
+        think_end_ids: tuple[int, ...] = (),
+        ctx: ReferenceContextHandle | None = None,
+    ) -> None:
+        """Record a labeled score, keeping unbound and read-only writes entirely run-local."""
         with self._io_lock:
             if key not in self.entries:
                 raise KeyError(key)
-            fval = float(value)
-            if labels is not None:
-                lkey = token_row_key(labels)
-                self._run_refs[key, lkey] = fval
-                if self._ref_binding_key is not None:
-                    bmap = self._bound_refs.setdefault(self._ref_binding_key, {})
-                    ck = f"{key}:{lkey}"
-                    if bmap.get(ck) != fval:
-                        bmap[ck] = fval
-                        self._bound_refs_dirty = True
+            fval = _finite_ref(value)
+            if labels is None:
+                if ctx is not None:
+                    raise ValueError("DPO reference writes require labels")
+                self._require_writable()
+                self.entries[key].ref_logprob = fval
                 return
-            self.entries[key].ref_logprob = fval
+
+            ctx = ctx or self._reference_context
+            if ctx is not None and not self._current_ref(ctx):
+                raise ValueError("Stale reference context; rebind before writing")
+            rk = _reference_row_key(ctx, key, labels, span_mask, think_end_ids)
+            bk, _, row_sig = rk
+            if bk == _UNBOUND or self.require_cache:
+                self._run_refs[rk] = fval
+                return
+
+            rows = self._bound_refs.setdefault(bk, {})
+            self._touch_ref_context(bk)
+            row = f"{key}:{row_sig}"
+            if rows.get(row) != fval:
+                rows[row] = fval
+                self._run_refs[rk] = fval
+                self._dirty_ref_contexts.add(bk)
+                self._touched_refs.add(bk)
 
     def summary(self) -> dict[str, Any]:
         with self._io_lock:

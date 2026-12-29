@@ -15,10 +15,12 @@ import csv
 import hashlib
 import inspect
 import json
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .config import local_text_config
 from .quant_cache import token_row_key
 
 IGNORE_INDEX = -100
@@ -37,7 +39,10 @@ class TokenizedExample:
     response_text: str
     pair_id: str | None = None  # Non-None for DPO pairs (links chosen & rejected examples)
     is_chosen: bool = True
-    span_mask: list[int] | None = None  # Optional Tekken v15 span tags (0=ignore, 1=think, 2=[/THINK], 3=code)
+    span_mask: list[int] | None = None  # Rendered spans: 0=ignore, 1=think, 2=think end, 3=answer
+    renderer: str = field(default="generic-v2", kw_only=True)
+    eos_ids: tuple[int, ...] = ()  # Include template-only tokens for code diagnostics.
+    think_end_ids: tuple[int, ...] = ()  # One token sequence, not a set of alternatives.
 
     @property
     def seq_len(self) -> int:
@@ -87,6 +92,8 @@ class SimpleTokenizerAdapter:
         self._fast = fast_impl if fast_impl is not None else prepare_hf_tokenizer(impl)
         self.eos_token_id = int(eos_token_id)
         self.bos_token_id = int(bos_token_id) if bos_token_id is not None else None
+        self.eos_ids = (self.eos_token_id,)
+        self.model_type = ""
         self._encode_kw: bool | str | None = None
         self._batch_kw: bool | None = None
 
@@ -96,42 +103,68 @@ class SimpleTokenizerAdapter:
         tok_json = p / "tokenizer.json"
         if not tok_json.exists() and (p / "tokenizer-compat/tokenizer.json").exists():
             tok_json = p / "tokenizer-compat/tokenizer.json"
-        kind = ""
-        cfg_json = p / "config.json"
+        kind, metadata = local_text_config(p)
+        raw = metadata or {}
+        tc = raw.get("text_config") or raw
+        vocab = int(tc.get("vocab_size", raw.get("vocab_size", vocab_size_hint)))
+        production = metadata is not None and vocab > 4096
         eos_id = 2
         bos_id: int | None = 1
-        if cfg_json.is_file():
-            raw = json.loads(cfg_json.read_text())
-            tc = raw.get("text_config", raw)
-            kind = raw.get("model_type", "")
-            raw_eos = tc.get("eos_token_id", raw.get("eos_token_id"))
-            if raw_eos is not None:
-                eos_val = raw_eos[0] if (isinstance(raw_eos, list) and raw_eos) else raw_eos
-                if eos_val is not None:
-                    eos_id = int(eos_val)
-            raw_bos = tc.get("bos_token_id", raw.get("bos_token_id"))
-            if raw_bos is not None:
-                bos_val = raw_bos[0] if (isinstance(raw_bos, list) and raw_bos) else raw_bos
-                bos_id = int(bos_val) if bos_val is not None else None
+        raw_eos = tc.get("eos_token_id", raw.get("eos_token_id"))
+        if raw_eos is not None:
+            eos_val = raw_eos[0] if (isinstance(raw_eos, list) and raw_eos) else raw_eos
+            if eos_val is not None:
+                eos_id = int(eos_val)
+        raw_bos = tc.get("bos_token_id", raw.get("bos_token_id"))
+        if raw_bos is not None:
+            bos_val = raw_bos[0] if (isinstance(raw_bos, list) and raw_bos) else raw_bos
+            bos_id = int(bos_val) if bos_val is not None else None
 
-        if cfg_json.is_file() and tc.get("vocab_size") and not 0 <= eos_id < int(tc["vocab_size"]):
+        if not 0 <= eos_id < vocab:
             raise ValueError("EOS token ID outside the model vocabulary")
-        if tok_json.is_file():
+
+        def configured(adapter: SimpleTokenizerAdapter) -> SimpleTokenizerAdapter:
+            adapter.model_type = kind
+            if isinstance(raw_eos, list):
+                adapter.eos_ids = tuple(dict.fromkeys((adapter.eos_token_id, *map(int, raw_eos))))
+            if production:
+                try:
+                    adapter._validate_production(vocab, tc.get("unpadded_vocab_size"))
+                except ValueError as exc:
+                    raise ValueError(f"Missing working tokenizer for {kind} in {p}: {exc}") from exc
+            return adapter
+
+        tekken_json = p if (p.is_file() and p.name == "tekken.json") else (p / "tekken.json")
+        if tok_json.is_file() and not (kind == "mistral5" and tekken_json.is_file()):
             from tokenizers import Tokenizer
 
             tk = Tokenizer.from_file(str(tok_json))
             fast_tk = prepare_hf_tokenizer(tk)
             lookup = fast_tk if hasattr(fast_tk, "token_to_id") else tk
             if kind.startswith("qwen4"):
-                eos_id = lookup.token_to_id("<|im_end|>") or eos_id
+                controls = ("<|im_start|>", "<|im_end|>", "<think>")
+                ids = [lookup.token_to_id(token) for token in controls]
+                if None in ids or len(set(ids)) != len(ids) or any(
+                    list(fast_tk.encode(token, add_special_tokens=False).ids) != [tid]
+                    for token, tid in zip(controls, ids, strict=True)
+                ):
+                    raise ValueError("Qwen4 requires distinct native <|im_start|>, <|im_end|> and <think> tokens")
+                close = fast_tk.encode("</think>", add_special_tokens=False)
+                if "".join(close.tokens) != "</think>" or not set(ids).isdisjoint(close.ids):
+                    raise ValueError("Qwen4 requires a verifiable </think> token sequence")
+                if any(not 0 <= tid < vocab for tid in (*ids, *close.ids)):
+                    raise ValueError("Qwen4 chat marker outside the model vocabulary")
+                eos_id = ids[1]
                 bos_id = None
             if kind.startswith("inkling2"):
                 bos_id = None
             adapter = cls(tk, eos_token_id=eos_id, bos_token_id=bos_id, fast_impl=fast_tk)
-            adapter.qwen4 = kind.startswith("qwen4") and lookup.token_to_id("<|im_start|>") is not None
-            return adapter
+            adapter.qwen4 = kind.startswith("qwen4")
+            return configured(adapter)
 
-        tekken_json = p if (p.is_file() and p.name == "tekken.json") else (p / "tekken.json")
+        if kind.startswith("qwen4"):
+            raise ValueError(f"Missing native Qwen4 chat tokenizer.json in {p}")
+
         if tekken_json.is_file():
             from .mistral5_tekken import TekkenV15Tokenizer
 
@@ -146,7 +179,7 @@ class SimpleTokenizerAdapter:
             te_raw = getattr(tk, "think_end_id", None)
             adapter.think_start_id = int(ts_raw) if ts_raw is not None else 34
             adapter.think_end_id = int(te_raw) if te_raw is not None else 35
-            return adapter
+            return configured(adapter)
 
         has_local_tok_files = (not p.is_dir()) or any(
             (p / fname).is_file()
@@ -165,17 +198,59 @@ class SimpleTokenizerAdapter:
 
                 at = AutoTokenizer.from_pretrained(str(model_path_or_id), trust_remote_code=False)
                 if at.encode("a"):
-                    return cls(
+                    return configured(cls(
                         at,
                         eos_token_id=at.eos_token_id if at.eos_token_id is not None else eos_id,
                         bos_token_id=at.bos_token_id,
-                    )
+                    ))
             except Exception:
                 pass
-        if cfg_json.is_file() and int(tc.get("vocab_size", vocab_size_hint)) > 4096:
+        if production:
             raise ValueError(f"Missing working tokenizer for {kind} in {p}")
         # Deterministic UTF-8 byte-level fallback for synthetic/unit-test models without remote download
-        return cls(_ByteFallbackTokenizer(vocab_size_hint), eos_token_id=eos_id, bos_token_id=bos_id)
+        return configured(cls(_ByteFallbackTokenizer(vocab), eos_token_id=eos_id, bos_token_id=bos_id))
+
+    def _validate_production(self, vocab: int, unpadded: int | None) -> None:
+        tekken = getattr(self, "tekken", False)
+        if tekken:
+            # The v15 loader already checks every rank below the declared cutoff.
+            size = self.impl.vocab_size
+            lookup = self.impl.special_token_id
+        else:
+            runner = self._fast if hasattr(self._fast, "get_vocab") else self.impl
+            tokens = runner.get_vocab()  # Includes added chat tokens.
+            size = len(tokens)
+            lookup = tokens.get
+            seen = bytearray(size)
+            for tid in tokens.values():
+                if not 0 <= tid < size or seen[tid]:
+                    raise ValueError("tokenizer vocabulary has missing or duplicate IDs")
+                seen[tid] = 1
+
+        # Qwen checkpoints can pad their embedding tables past the last chat token.
+        padded_qwen = (self.model_type.startswith("qwen") and unpadded is None
+                       and vocab % 128 == 0 and 0 < vocab - size < 512)
+        expected = vocab if unpadded is None else int(unpadded)
+        if not padded_qwen and (size != expected or size > vocab):
+            raise ValueError(f"tokenizer vocabulary has {size} IDs, expected {expected}")
+        if any(tid is not None and not 0 <= tid < size for tid in (self.bos_token_id, *self.eos_ids)):
+            raise ValueError("BOS or EOS outside the tokenizer vocabulary")
+
+        if self.model_type == "mistral5" or tekken:
+            controls = ("<s>", "</s>", "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]",
+                        "[THINK]", "[/THINK]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]")
+            ids = tuple(map(lookup, controls))
+            if (None in ids or len(set(ids)) != len(ids) or ids[:2] != (self.bos_token_id, self.eos_token_id)
+                    or not tekken and any(self.encode(token) != [tid] for token, tid in zip(controls, ids, strict=True))):
+                raise ValueError("missing or incompatible native Mistral 5 chat controls")
+            # Without tekken.json the Mistral 5 backend uses the v15 default ranks.
+            if not tekken and ids[6:8] != (34, 35):
+                raise ValueError("incompatible Mistral 5 reasoning controls")
+
+        for text in ("Test 0123456789: x != 'Y';\n  return x + 1", "café 中 文"):
+            ids = self.encode(text)
+            if not ids or any(not 0 <= tid < size for tid in ids) or self.decode(ids) != text:
+                raise ValueError("text does not round-trip losslessly")
 
     @staticmethod
     def _to_id_list(res: Any) -> list[int]:
@@ -320,13 +395,23 @@ def _qwen4_pair(messages: list[dict]) -> tuple[str, str]:
     for i, msg in enumerate(messages):
         role = msg["role"]
         body = msg.get("content", "")
-        reason = msg.get("reasoning_content", msg.get("reasoning", "")) or ""
-        if not isinstance(body, str) or role not in ("user", "system", "developer", "assistant") or msg.get("tool_calls"):
-            raise ValueError("Qwen4 chat SFT supports text turns only")
+        if msg.get("reasoning_content") and msg.get("reasoning"):
+            raise ValueError("Ambiguous Qwen4 reasoning: supply only one reasoning field")
+        reason = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        if (not isinstance(body, str) or not isinstance(reason, str)
+                or role not in ("user", "system", "developer", "assistant") or msg.get("tool_calls")):
+            raise ValueError("Qwen4 chat supports text turns only")
         if any(mark in body + reason for mark in ("<|im_start|>", "<|im_end|>")):
             raise ValueError("Unexpected chat delimiter in message text")
         prefix += "<|im_start|>" + ("system" if role == "developer" else role) + "\n"
         if role == "assistant":
+            body = body.strip()
+            if not reason and body.startswith("<think>"):
+                reason, sep, body = body[len("<think>"):].partition("</think>")
+                if not sep:
+                    raise ValueError("Unclosed Qwen4 <think> block")
+            if any(mark in body or mark in reason for mark in ("<think>", "</think>")):
+                raise ValueError("Ambiguous Qwen4 reasoning: use one leading <think> block or reasoning_content")
             prefix += "<think>"
             body = reason.strip() + "</think>" + body.strip()
             if i == len(messages) - 1:
@@ -359,6 +444,59 @@ def _extract_sft_pair(rec: dict[str, Any]) -> tuple[str, str, str]:
     raise ValueError(f"Unrecognized SFT record keys: {sorted(rec.keys())}")
 
 
+def _render_metadata(tokenizer: SimpleTokenizerAdapter, *, has_think: bool) -> dict[str, Any]:
+    """Resolve the tokenizer's actual delimiter sequence once per batch, not per row."""
+    impl = getattr(tokenizer, "impl", tokenizer)
+    cls = type(impl)
+    package = sys.modules.get(cls.__module__.split(".")[0])
+    version = getattr(impl, "version", getattr(package, "__version__", "1"))
+    renderer = f"{cls.__module__}.{cls.__name__}:{version}"
+    eos = getattr(tokenizer, "eos_ids", (tokenizer.eos_token_id,))
+    if callable(getattr(impl, "encode_chat_for_sft", None)):
+        renderer += ":tekken-chat-v2"
+        eos = tuple(dict.fromkeys((*eos, *getattr(impl, "template_ids", ()))))
+        end = getattr(impl, "think_end_id", None)
+        marker = (end,) if end is not None else ()
+    else:
+        renderer += ":qwen4-chat-v1" if getattr(tokenizer, "qwen4", False) else ":generic-v2"
+        lookup = getattr(impl, "token_to_id", None)
+        marker = tuple(tokenizer.encode("</think>")) if has_think else ()
+        unk = getattr(impl, "unk_token_id", None)
+        if callable(lookup):
+            unk_token = getattr(getattr(impl, "model", None), "unk_token", None)
+            if unk_token is not None:
+                unk = lookup(unk_token)
+            template = (lookup(tok) for tok in ("<|im_start|>", "<|im_end|>", "<think>", "</think>"))
+            eos = tuple(dict.fromkeys((*eos, *(tid for tid in template if tid is not None))))
+        if unk in marker:
+            marker = ()
+    return dict(renderer=renderer, eos_ids=eos, think_end_ids=marker)
+
+
+def _think_span(
+    tokenizer: SimpleTokenizerAdapter, response: str, ids: list[int], marker: tuple[int, ...],
+) -> tuple[int, int]:
+    """Locate the rendered transition, never interpreting a failed match as a direct answer."""
+    reason, _, answer = response.partition("</think>")
+    if not marker or "</think>" in answer:
+        raise ValueError("Missing or ambiguous </think> token sequence")
+    lookup = getattr(getattr(tokenizer, "impl", None), "token_to_id", None)
+    if len(marker) == 1 and callable(lookup) and lookup("</think>") == marker[0]:
+        if ids.count(marker[0]) == 1:
+            start = ids.index(marker[0])
+            return start, start + 1
+    else:
+        # A tokenizer without an atomic control can merge across either edge.
+        # Verify both cuts against the original unmodified continuation.
+        before = tokenizer.encode(reason) if reason else []
+        after = tokenizer.encode(answer) if answer else []
+        start = len(before)
+        end = start + len(marker)
+        if len(ids) == end + len(after) and ids == [*before, *marker, *after]:
+            return start, end
+    raise ValueError("Cannot verify </think> token boundaries in the rendered continuation")
+
+
 def _build_example_from_ids(
     tokenizer: SimpleTokenizerAdapter,
     p_ids: list[int],
@@ -371,9 +509,25 @@ def _build_example_from_ids(
     max_seq_len: int,
     pair_id: str | None = None,
     is_chosen: bool = True,
+    render: dict[str, Any],
+    allow_empty: bool = False,
+    qwen_chat: bool = False,
 ) -> TokenizedExample | None:
+    transition = None
+    if "</think>" in response:
+        transition = _think_span(tokenizer, response, r_ids, render["think_end_ids"])
+    elif "<think>" in response or prompt.endswith("<think>"):
+        raise ValueError("Missing </think> in reasoning continuation")
+    elif render["think_end_ids"]:
+        # Keep identity independent of unrelated rows staged in the same batch.
+        render = dict(render, think_end_ids=())
+
     if not r_ids:
-        return None
+        if pair_id is None:
+            return None
+        if not allow_empty:
+            raise ValueError("Empty DPO continuation")
+        r_ids = [tokenizer.eos_token_id]
     if tokenizer.bos_token_id is not None and (not p_ids or p_ids[0] != tokenizer.bos_token_id):
         p_ids = [tokenizer.bos_token_id] + p_ids
     if r_ids[-1] != tokenizer.eos_token_id:
@@ -384,12 +538,33 @@ def _build_example_from_ids(
         # Mirror mlx-stq-trainer / Looped-Qwen v3 rule: drop over-long examples rather than corrupting mid-answer
         return None
 
-    labels = [IGNORE_INDEX] * len(p_ids) + list(r_ids)
+    if pair_id is not None and not p_ids:
+        raise ValueError("DPO requires prompt tokens before the continuation")
+    labels = [IGNORE_INDEX] * len(p_ids) + r_ids
     labels[0] = IGNORE_INDEX
     # Require at least 1 supervised target after causal shift (labels[1:])
     if all(y == IGNORE_INDEX for y in labels[1:]):
         if len(labels) > 1:
             labels[-1] = full_ids[-1]
+
+    if qwen_chat:
+        lookup = getattr(tokenizer._fast, "token_to_id", None) or tokenizer.impl.token_to_id
+        if (not p_ids or p_ids[-1] != lookup("<think>")
+                or p_ids.count(lookup("<|im_start|>")) != prompt.count("<|im_start|>")
+                or p_ids.count(tokenizer.eos_token_id) != prompt.count("<|im_end|>")):
+            raise ValueError("Qwen4 tokenizer did not preserve the native chat markers in context")
+    span_mask = None
+    if transition is not None:
+        start, end = transition
+        if not p_ids and not start:
+            raise ValueError("No context before the supervised </think> token sequence")
+        span_mask = [0] * len(p_ids) + [1] * start + [2] * (end - start) + [3] * (len(r_ids) - end)
+        span_mask[0] = 0
+    if pair_id is not None and not allow_empty and not any(
+        tid not in render["eos_ids"] and (span_mask is None or span_mask[i] != 2)
+        for i, tid in enumerate(r_ids, len(p_ids))
+    ):
+        raise ValueError("Empty or template-only DPO continuation")
 
     ckey = token_row_key(full_ids)
     return TokenizedExample(
@@ -402,6 +577,8 @@ def _build_example_from_ids(
         response_text=response,
         pair_id=pair_id,
         is_chosen=is_chosen,
+        span_mask=span_mask,
+        **render,
     )
 
 
@@ -429,6 +606,7 @@ def _tokenize_pair(
         max_seq_len=max_seq_len,
         pair_id=pair_id,
         is_chosen=is_chosen,
+        render=_render_metadata(tokenizer, has_think="</think>" in response),
     )
 
 
@@ -503,10 +681,12 @@ def _record_to_chat_messages(rec: dict[str, Any]) -> list[dict[str, Any]] | None
     return None
 
 
-def _encode_with_tekken_sft(
+def _encode_with_tekken(
     encode_chat_fn: Any,
     messages: list[dict[str, Any]],
     *,
+    render: dict[str, Any],
+    allow_empty: bool = False,
     prompt_preview: str,
     response_preview: str,
     example_id: str,
@@ -517,7 +697,7 @@ def _encode_with_tekken_sft(
     pair_id: str | None = None,
     is_chosen: bool = True,
 ) -> TokenizedExample | None:
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {"allow_empty": allow_empty} if pair_id is not None else {}
     try:
         sig = inspect.signature(encode_chat_fn)
         if (
@@ -545,12 +725,12 @@ def _encode_with_tekken_sft(
         full_ids = [int(x) for x in encoded_res["input_ids"]]
         labels = [int(x) for x in encoded_res["labels"]]
         if encoded_res.get("span_mask") is not None:
-            span_mask = [int(x) for x in encoded_res["span_mask"]]
+            span_mask = encoded_res["span_mask"]
     elif hasattr(encoded_res, "input_ids") and hasattr(encoded_res, "labels"):
         full_ids = [int(x) for x in encoded_res.input_ids]
         labels = [int(x) for x in encoded_res.labels]
         if getattr(encoded_res, "span_mask", None) is not None:
-            span_mask = [int(x) for x in encoded_res.span_mask]
+            span_mask = encoded_res.span_mask
     else:
         ids_raw, lbl_raw = encoded_res
         full_ids = [int(x) for x in ids_raw]
@@ -558,11 +738,11 @@ def _encode_with_tekken_sft(
 
     if len(full_ids) != len(labels):
         raise ValueError(
-            f"Tekken encode_chat_for_sft returned mismatched lengths: "
+            f"Tekken chat renderer returned mismatched lengths: "
             f"len(input_ids)={len(full_ids)} vs len(labels)={len(labels)}"
         )
     if span_mask is not None and len(span_mask) != len(full_ids):
-        span_mask = None
+        raise ValueError("Tekken span_mask must align with input_ids")
     if len(full_ids) > max_seq_len or len(full_ids) < 2:
         return None
     if all(y == IGNORE_INDEX for y in labels[1:]):
@@ -579,12 +759,26 @@ def _encode_with_tekken_sft(
         pair_id=pair_id,
         is_chosen=is_chosen,
         span_mask=span_mask,
+        **render,
     )
+
+
+def _check_pair_prompt(chosen: TokenizedExample, rejected: TokenizedExample) -> None:
+    """Compare rendered prefixes, not display text (which can omit tools or reasoning)."""
+    c = next(i for i, y in enumerate(chosen.labels) if y != IGNORE_INDEX)
+    r = next(i for i, y in enumerate(rejected.labels) if y != IGNORE_INDEX)
+    if c != r or c == 0 or chosen.input_ids[:c] != rejected.input_ids[:r]:
+        raise ValueError(f"Chosen and rejected have different prompts or supervision boundaries in {chosen.pair_id}")
 
 
 def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_len: int, records: list[dict[str, Any]], prefix: str) -> tuple[list[TokenizedExample], int]:
     out: list[TokenizedExample] = []
     dropped = 0
+    if objective == "dpo":
+        from .deepseek_data import Encoder
+
+        if isinstance(tokenizer, Encoder) or getattr(tokenizer, "model_type", "").startswith("deepseek_v41"):
+            raise ValueError("DPO is unsupported by the native DeepSeek V4.1 STQ trainer")
     if not records:
         return out, dropped
 
@@ -593,9 +787,15 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
         tokenizer, "encode_chat_for_sft", None
     )
 
+    tekken_dpo_fn = getattr(_tok_impl, "encode_chat_for_dpo", None) or getattr(
+        tokenizer, "encode_chat_for_dpo", None
+    )
+    render = _render_metadata(tokenizer, has_think=False) if callable(tekken_sft_fn) else None
+
     # Stage all strings for a single multi-core Rust/CompiledTokenizer `encode_batch` pass.
     texts: list[str] = []
-    staged_dpo: list[tuple[int, str, str, str, str, str, int | None, int, int]] = []
+    staged_dpo: list[tuple[int, str, str, str, str, int | None, int, int, bool, bool, bool]] = []
+    pairs: dict[int, tuple[TokenizedExample, TokenizedExample]] = {}
     staged_sft: list[tuple[int, str, str, str, int | None, int]] = []
     direct_examples: list[tuple[int, TokenizedExample | None]] = []
 
@@ -612,75 +812,76 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
         return slot
 
     is_qwen4 = bool(getattr(tokenizer, "qwen4", False))
+    if getattr(tokenizer, "model_type", "").startswith("qwen4") and not is_qwen4:
+        raise ValueError("Qwen4 requires a native chat tokenizer")
     for idx, rec in enumerate(records):
         if objective == "dpo":
             if "chosen" not in rec or "rejected" not in rec:
                 raise ValueError(f"DPO objective requires 'chosen' and 'rejected' fields in row {idx}")
             prompt = str(rec.get("prompt", "") or "")
-            if isinstance(rec["chosen"], list):
-                p_c, r_c = _normalize_chat_messages(rec["chosen"])
-                p_r, r_r = _normalize_chat_messages(rec["rejected"])
-                if p_r != p_c:
-                    raise ValueError(f"Chosen and rejected conversations have different prompts in row {idx}")
-                prompt = p_c
-                if callable(tekken_sft_fn):
-                    gid = str(rec.get("group_id") or hashlib.sha1(prompt.encode()).hexdigest()[:12])
-                    pid = f"{prefix}_pair_{idx}"
-                    ex_c = _encode_with_tekken_sft(
-                        tekken_sft_fn,
-                        rec["chosen"],
-                        prompt_preview=prompt,
-                        response_preview=r_c,
-                        example_id=f"{pid}_chosen",
-                        group_id=gid,
-                        max_seq_len=max_seq_len,
-                        pair_id=pid,
-                        is_chosen=True,
-                    )
-                    ex_r = _encode_with_tekken_sft(
-                        tekken_sft_fn,
-                        rec["rejected"],
-                        prompt_preview=prompt,
-                        response_preview=r_r,
-                        example_id=f"{pid}_rejected",
-                        group_id=gid,
-                        max_seq_len=max_seq_len,
-                        pair_id=pid,
-                        is_chosen=False,
-                    )
-                    if ex_c is None or ex_r is None:
-                        dropped += 1
-                    else:
-                        out.extend([ex_c, ex_r])
-                    continue
-            else:
-                if prompt and not prompt.endswith(("\n", " ")):
+            chosen, rejected = rec["chosen"], rec["rejected"]
+            if isinstance(chosen, str) and isinstance(rejected, str):
+                if (is_qwen4 or callable(tekken_sft_fn)) and rec.get("preserve_prompt") is not True:
+                    user = {"role": "user", "content": prompt}
+                    chosen = [user, {"role": "assistant", "content": chosen}]
+                    rejected = [user, {"role": "assistant", "content": rejected}]
+                elif prompt and not prompt.endswith(("\n", " ")) and rec.get("preserve_prompt") is not True:
                     prompt += "\n"
-                r_c = str(rec["chosen"])
-                r_r = str(rec["rejected"])
+            elif not (isinstance(chosen, list) and isinstance(rejected, list)):
+                raise ValueError(f"DPO requires two strings or two complete conversations in row {idx}")
+
+            allow_c = allow_r = rec.get("allow_empty") is True
+            qwen_chat = is_qwen4 and isinstance(chosen, list)
+            if isinstance(chosen, list):
+                formatter = _qwen4_pair if qwen_chat else _normalize_chat_messages
+                prompt, r_c = formatter(chosen)
+                p_r, r_r = formatter(rejected)
+                if p_r != prompt and not callable(tekken_sft_fn):
+                    raise ValueError(f"Chosen and rejected conversations have different prompts in row {idx}")
+                allow_c |= chosen[-1].get("allow_empty") is True
+                allow_r |= rejected[-1].get("allow_empty") is True
+            else:
+                r_c, r_r = chosen, rejected
             gid = str(rec.get("group_id") or hashlib.sha1(prompt.encode()).hexdigest()[:12])
-            pid = f"{prefix}_pair_{idx}"
-            staged_dpo.append(
-                (
-                    idx,
-                    prompt,
-                    r_c,
-                    r_r,
-                    gid,
-                    pid,
-                    stage_nonempty(prompt),
-                    stage_always(r_c),
-                    stage_always(r_r),
+            if callable(tekken_sft_fn) and isinstance(chosen, list):
+                if not callable(tekken_dpo_fn):
+                    raise ValueError("Tekken DPO requires a continuation-only chat renderer")
+                pid = f"{prefix}_pair_{idx}"
+                common = dict(
+                    render=render, prompt_preview=prompt, group_id=gid, max_seq_len=max_seq_len,
+                    pair_id=pid, tools=rec.get("tools"), reasoning_effort=rec.get("reasoning_effort"),
                 )
-            )
+                ex_c = _encode_with_tekken(
+                    tekken_dpo_fn, chosen, response_preview=r_c, example_id=f"{pid}_chosen",
+                    is_chosen=True, allow_empty=allow_c, **common,
+                )
+                ex_r = _encode_with_tekken(
+                    tekken_dpo_fn, rejected, response_preview=r_r, example_id=f"{pid}_rejected",
+                    is_chosen=False, allow_empty=allow_r, **common,
+                )
+                if ex_c is None or ex_r is None:
+                    dropped += 1
+                else:
+                    _check_pair_prompt(ex_c, ex_r)
+                    pairs[idx] = (ex_c, ex_r)
+                continue
+
+            for response, allow in ((r_c, allow_c), (r_r, allow_r)):
+                if not allow and not response.replace("<think>", "").replace("</think>", "").strip():
+                    raise ValueError(f"Empty DPO continuation in row {idx}")
+            staged_dpo.append((
+                idx, prompt, r_c, r_r, gid, stage_nonempty(prompt), stage_always(r_c), stage_always(r_r),
+                allow_c, allow_r, qwen_chat,
+            ))
         else:
             prompt, resp, gid = _extract_sft_pair(rec)
             if callable(tekken_sft_fn):
                 chat_msgs = _record_to_chat_messages(rec)
                 if chat_msgs is not None:
-                    ex_tk = _encode_with_tekken_sft(
+                    ex_tk = _encode_with_tekken(
                         tekken_sft_fn,
                         chat_msgs,
+                        render=render,
                         prompt_preview=prompt,
                         response_preview=resp,
                         example_id=f"{prefix}_{idx}",
@@ -691,25 +892,31 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
                     )
                     direct_examples.append((idx, ex_tk))
                     continue
-            if is_qwen4 and "messages" in rec:
-                prompt, resp = _qwen4_pair(rec["messages"])
+            if is_qwen4 and ("messages" in rec or "conversations" in rec):
+                prompt, resp = _qwen4_pair(_record_to_chat_messages(rec))
             staged_sft.append((idx, prompt, resp, gid, stage_nonempty(prompt), stage_always(resp)))
 
     if texts:
+        if render is None:
+            render = _render_metadata(tokenizer, has_think=any("</think>" in text for text in texts))
         _enc_batch = getattr(tokenizer, "encode_batch", None)
         encoded = _enc_batch(texts) if _enc_batch is not None else [tokenizer.encode(t) for t in texts]
     else:
         encoded = []
 
     if objective == "dpo":
-        for _, prompt, r_c, r_r, gid, pid, p_slot, c_slot, r_slot in staged_dpo:
-            p_ids = list(encoded[p_slot]) if p_slot is not None else []
+        for idx, prompt, r_c, r_r, gid, p_slot, c_slot, r_slot, allow_c, allow_r, qwen_chat in staged_dpo:
+            pid = f"{prefix}_pair_{idx}"
+            p_ids = encoded[p_slot] if p_slot is not None else []
             ex_c = _build_example_from_ids(
                 tokenizer,
                 p_ids,
-                list(encoded[c_slot]),
+                encoded[c_slot],
                 prompt,
                 r_c,
+                render=render,
+                allow_empty=allow_c,
+                qwen_chat=qwen_chat,
                 example_id=f"{pid}_chosen",
                 group_id=gid,
                 max_seq_len=max_seq_len,
@@ -718,10 +925,13 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
             )
             ex_r = _build_example_from_ids(
                 tokenizer,
-                list(p_ids),
-                list(encoded[r_slot]),
+                p_ids,
+                encoded[r_slot],
                 prompt,
                 r_r,
+                render=render,
+                allow_empty=allow_r,
+                qwen_chat=qwen_chat,
                 example_id=f"{pid}_rejected",
                 group_id=gid,
                 max_seq_len=max_seq_len,
@@ -731,17 +941,21 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
             if ex_c is None or ex_r is None:
                 dropped += 1
             else:
-                out.extend([ex_c, ex_r])
+                pairs[idx] = (ex_c, ex_r)
+        for idx in sorted(pairs):
+            out.extend(pairs[idx])
     else:
         by_idx: dict[int, TokenizedExample | None] = dict(direct_examples)
         for idx, prompt, resp, gid, p_slot, r_slot in staged_sft:
-            p_ids = list(encoded[p_slot]) if p_slot is not None else []
+            p_ids = encoded[p_slot] if p_slot is not None else []
             by_idx[idx] = _build_example_from_ids(
                 tokenizer,
                 p_ids,
-                list(encoded[r_slot]),
+                encoded[r_slot],
                 prompt,
                 resp,
+                render=render,
+                qwen_chat=is_qwen4 and ("messages" in records[idx] or "conversations" in records[idx]),
                 example_id=f"{prefix}_{idx}",
                 group_id=gid,
                 max_seq_len=max_seq_len,
@@ -755,6 +969,32 @@ def tokenize_records(tokenizer: SimpleTokenizerAdapter, objective: str, max_seq_
     return out, dropped
 
 
+def _legacy_preferences(records, tokenizer):
+    """v1 batched raw strings separately, after any directly encoded Tekken chats."""
+    direct, staged = [], []
+    for rec in records:
+        chosen, rejected = rec["chosen"], rec["rejected"]
+        if isinstance(chosen, list):
+            prompt, chosen_text = _normalize_chat_messages(chosen)
+            other, rejected_text = _normalize_chat_messages(rejected)
+            if prompt != other:
+                raise ValueError("Incompatible legacy DPO prompts")
+            if getattr(tokenizer, "tekken", False):
+                # v1 used SFT supervision for every assistant turn and ignored
+                # per-row tools/effort. Never silently change that target mask.
+                if any(m["role"] == "assistant" for side in (chosen, rejected) for m in side[:-1]):
+                    raise ValueError("Incompatible legacy Tekken DPO: historical assistant supervision")
+                direct.append({k: rec[k] for k in ("chosen", "rejected", "group_id") if k in rec})
+                continue
+            chosen, rejected = chosen_text, rejected_text
+        else:
+            prompt = str(rec.get("prompt") or "")
+            if prompt and not prompt.endswith(("\n", " ")):
+                prompt += "\n"
+        staged.append(dict(rec, prompt=prompt, chosen=chosen, rejected=rejected, preserve_prompt=True))
+    return direct + staged
+
+
 def prepare_dataset(
     data_path: str | Path,
     tokenizer: SimpleTokenizerAdapter,
@@ -765,10 +1005,15 @@ def prepare_dataset(
     val_fraction: float = 0.15,
     split_validation: bool = True,
     seed: int = 42,
+    legacy_v1: bool = False,
 ) -> PreparedDataset:
     """Load, normalize, tokenize, and group-split SFT / Looped-SFT / DPO datasets."""
     raw_train = _read_raw_records(Path(data_path).expanduser())
     raw_val = _read_raw_records(Path(val_data_path).expanduser()) if val_data_path else None
+    if legacy_v1 and objective == "dpo":
+        raw_train = _legacy_preferences(raw_train, tokenizer)
+        if raw_val is not None:
+            raw_val = _legacy_preferences(raw_val, tokenizer)
 
     examples, dropped = tokenize_records(tokenizer, objective, max_seq_len, raw_train, "row")
     if not examples:
@@ -791,7 +1036,11 @@ def prepare_dataset(
     for ex in examples:
         groups.setdefault(ex.group_id, []).append(ex)
 
-    if len(groups) < 3:
+    if objective == "dpo" and not legacy_v1 and len(groups) == 1:
+        # Cache-only callers may still use the train split. Never fabricate a held-out pair.
+        return PreparedDataset(train=examples, val=[], dropped_overlong=dropped, objective=objective)
+
+    if (objective != "dpo" or legacy_v1) and len(groups) < 3:
         # Tiny fitting / demo dataset: keep all in train and evaluate on train/demo subset
         return PreparedDataset(train=examples, val=list(examples[: min(2, len(examples))]), dropped_overlong=dropped, objective=objective)
 

@@ -20,6 +20,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import psutil
@@ -379,11 +380,12 @@ def _trial_spec(spec):
         raise ValueError("Unsupported cached trial precision")
 
 
-def _dataset(model, spec, train, val, split_seed):
+def _dataset(model, spec, train, val, split_seed, cache):
     from .config import resolve_model_spec
     from .data import SimpleTokenizerAdapter, _ByteFallbackTokenizer, prepare_dataset
     from .quant_cache import CACHE_FORMAT_VERSION
     from .shards import SafetensorsShardStreamer
+    from .trainer import _cache_binding
 
     model = Path(model)
     if not model.is_dir() or not (model / "config.json").is_file():
@@ -422,16 +424,11 @@ def _dataset(model, spec, train, val, split_seed):
         if prompts.intersection(identities):
             raise ValueError("Training and validation overlap")
         prompts.update(identities)
-    k = spec["boundary_layer"]
-    sha = SafetensorsShardStreamer(model).identity_sha256(k)
+    # Submission needs the trainer's model identity without initializing a tensor runtime.
+    backend = SimpleNamespace(streamer=SafetensorsShardStreamer(model), spec=info)
     identity = dict(
         format=CACHE_FORMAT_VERSION,
-        binding=dict(
-            model_sha256=sha,
-            boundary_layer=k,
-            hidden_size=info.hidden_size,
-            backend_family="hf-causal-lm",
-        ),
+        binding=_cache_binding(backend, spec["boundary_layer"], cache),
     )
     rows, supervision = _supervision(data.train, data.val)
     return data, rows, identity, supervision
@@ -480,14 +477,14 @@ def _adapter_count(file, backend, rank):
 
 
 def _candidate(run, backend, cfg, questions):
-    from .datasets import question_bank
+    from .datasets import matches_question_bank
 
     status = json.loads(_read(run / "status.json"))
     original = status.get("suffix", {}).get("backend")
     if status.get("state") != "completed" or original != ("mlx" if backend == "mlx" else "torch"):
         raise ValueError("Evaluation requires a completed final adapter on its original backend")
     bank = json.loads(_read(run / "questions.json"))
-    if question_bank([], questions)["id"] != bank["id"]:
+    if not matches_question_bank(bank, questions):
         raise ValueError("Original validation bank changed")
     folder = run / "exported_adapters"
     path = folder / (
@@ -584,7 +581,8 @@ def submit_trial(
     """Stage only the selected template's rows. Caller explicitly authorizes data sharing."""
     from .config import RunConfig
     from .data import _read_raw_records
-    from .relay import validate_entry
+    from .relay import _validate_receipt, validate_entry
+    from .trainer import _cache_access
 
     _name(model)
     workspace = Path(broker.workspace).resolve()
@@ -638,9 +636,17 @@ def submit_trial(
 
     train = source(cfg.data)
     val = source(cfg.val_data) if cfg.val_data else None
-    data, rows, identity, supervision = _dataset(
-        workspace / Path(cfg.model).expanduser(), spec, train, val, cfg.seed
-    )
+    directory = workspace / Path(cfg.model).expanduser()
+    cache = (workspace / Path(cfg.cache.cache_dir).expanduser()).resolve()
+    with _cache_access(cache, True):
+        data, rows, identity, supervision = _dataset(directory, spec, train, val, cfg.seed, cache)
+        if json.loads(_read(cache / "binding.json")) != identity:
+            raise ValueError("Template model and cache binding differ")
+        files = json.loads(_read(cache / "source_files.json"))
+        _validate_receipt(identity["binding"], files)
+        index = json.loads(_read(cache / "index.json", 64 * MIB))
+    if index["cache_dtype"] != spec["cache_dtype"] or index["format"] != identity["format"]:
+        raise ValueError("Cache format mismatch")
     inputs = {}
     if evaluate_only:
         questions = data.val[: cfg.eval.max_eval_samples]
@@ -656,12 +662,6 @@ def submit_trial(
         )
         if len(inputs[name]) > 4 * MIB:
             raise ValueError("Trial data exceeds 4 MiB per split")
-    cache = (workspace / Path(cfg.cache.cache_dir).expanduser()).resolve()
-    if json.loads(_read(cache / "binding.json")) != identity:
-        raise ValueError("Template model and cache binding differ")
-    index = json.loads(_read(cache / "index.json", 64 * MIB))
-    if index["cache_dtype"] != spec["cache_dtype"] or index["format"] != identity["format"]:
-        raise ValueError("Cache format mismatch")
     entries = {}
     with tempfile.TemporaryDirectory() as tmp:
         for i, key in enumerate(rows):
@@ -686,9 +686,8 @@ def submit_trial(
                 raise ValueError("Source row checksum mismatch")
             inputs[f"r{i}"] = broker.stage(out)
             entries[key] = {k: item[k] for k in ("key", "sha256", "length", "quant_meta")}
-    manifest = dict(identity=identity, supervision=supervision, entries=entries)
+    manifest = dict(identity=identity, source_files=files, supervision=supervision, entries=entries)
     if include_weights:
-        directory = workspace / Path(cfg.model).expanduser()
         chosen, metadata = _suffix(directory, spec)
         if len(inputs) + len(chosen) + 1 > 512:
             raise ValueError("Too many shards and rows for one trial")
@@ -698,10 +697,14 @@ def submit_trial(
             if src.is_symlink():
                 raise ValueError("Use regular local safetensors for checkpoint transfer")
             ref = broker.stage(src)
+            if ref["sha256"] != files[name]:
+                raise ValueError("Staged shard differs from producer receipt")
             inputs[f"w{i}"] = ref
             digests.append(ref["sha256"])
         manifest["weights"] = dict(metadata=metadata, digests=digests)
     inputs["manifest"] = _json(manifest)
+    if len(inputs["manifest"]) > MAX_CONTROL:
+        raise ValueError("Trial manifest exceeds 2 MiB")
     return broker.submit(
         kind="trial",
         model=model,
@@ -732,8 +735,8 @@ def _trial_reserve(backend, memory, physical):
 
 def _replay(job, inputs, work, model, backend, memory):
     from .config import CacheConfig, EvalConfig, RunConfig, resolve_model_spec
-    from .relay import validate_entry
-    from .trainer import LayerStreamTrainer
+    from .relay import _validate_receipt, validate_entry
+    from .trainer import LayerStreamTrainer, _cache_access
 
     spec = job["spec"]
     _trial_spec(spec)
@@ -743,8 +746,16 @@ def _replay(job, inputs, work, model, backend, memory):
         train = work / "train.jsonl"
         _link(inputs["train"], train)
     _link(inputs["val"], val)
-    data, rows, identity, supervision = _dataset(model, spec, train, val, spec["seed"])
     manifest = json.loads(_read(inputs["manifest"]))
+    files = manifest.get("source_files")
+    _validate_receipt(manifest["identity"]["binding"], files)
+    cache = work / "cache"
+    cache.mkdir()
+    # Create the local lock and authenticate missing prefix shards before strict replay.
+    with _cache_access(cache, False):
+        (cache / "binding.json").write_bytes(_json(manifest["identity"]))
+        (cache / "source_files.json").write_bytes(_json(files))
+        data, rows, identity, supervision = _dataset(model, spec, train, val, spec["seed"], cache)
     if manifest["identity"] != identity or manifest["supervision"] != supervision:
         raise ValueError("Local model, tokenizer or supervision differs")
     if set(manifest["entries"]) != rows.keys() or set(inputs) != (
@@ -752,8 +763,6 @@ def _replay(job, inputs, work, model, backend, memory):
         | {f"r{i}" for i in range(len(rows))}
     ):
         raise ValueError("Incomplete trial")
-    cache = work / "cache"
-    cache.mkdir()
     entries = {}
     mode = spec["cache_dtype"]
     width = resolve_model_spec(str(model)).boundary_width
@@ -776,7 +785,6 @@ def _replay(job, inputs, work, model, backend, memory):
             pack_file=name,
             offset=0,
         )
-    (cache / "binding.json").write_bytes(_json(identity))
     (cache / "index.json").write_bytes(
         _json(dict(format=identity["format"], cache_dtype=mode, entries=entries))
     )
@@ -845,7 +853,7 @@ def _evaluate(cfg, backend, candidate, identity, questions, work):
     path = work / "candidate.safetensors"
     _link(candidate, path)
     cache = PackedBoundaryCache(
-        cfg.cache.cache_dir, identity["binding"], cache_dtype=cfg.cache.cache_dtype
+        cfg.cache.cache_dir, identity["binding"], cache_dtype=cfg.cache.cache_dtype, require_cache=True
     )
     for item in questions:
         cache.get_bf16_u16(item.cache_key, verify_checksum=True)

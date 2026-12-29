@@ -15,11 +15,13 @@ Incorporates all cross-repo training & inference optimizations from `mlx-stq-tra
 from __future__ import annotations
 
 import gc
+import hashlib
 import inspect
 import json
 import math
 import os
 import tempfile
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,9 +33,16 @@ from safetensors.torch import load_file as st_load_torch
 from safetensors.torch import save_file as st_save_torch
 from torch.utils.checkpoint import checkpoint as torch_ckpt
 
-from ..config import ModelSpec, RunConfig, resolve_model_spec
+from ..config import ModelSpec, RunConfig, resolve_model_spec, validate_optimizer_value
 from ..data import TokenizedExample
-from ..loss import torch_chunked_supervised_nll_sum, torch_dpo_loss
+from ..loss import (
+    DpoScoringSpec,
+    ordered_pairs,
+    torch_chunked_supervised_nll_sum,
+    torch_dpo_pair_loss,
+    torch_dpo_scores,
+    torch_evaluate_row,
+)
 from ..optimizations import (
     StepRNGStreams,
     fuse_lora_pair_at_bind,
@@ -48,7 +57,7 @@ from ..quants import (
     solve_rco_bit_allocation,
 )
 from ..shards import SafetensorsShardStreamer, bf16_u16_to_f32, f32_to_bf16_u16
-from .base import StreamingBackend
+from .base import StreamingBackend, load_warmstart
 
 
 def _pack_lowbit_weight_gpu(
@@ -218,16 +227,20 @@ class _StreamedLayerAutogradFn(torch.autograd.Function):
     ) -> torch.Tensor:
         ctx.backend = backend
         ctx.lidx = lidx
-        ctx.num_params = len(trainable_params)
         ctx.save_for_backward(h.detach(), *trainable_params)
         layer = backend._layers_list()[lidx]
-        with torch.no_grad():
-            backend._materialize_unpinned_layer(lidx)
-            try:
-                out = backend._run_decoder_layer(layer, h.detach(), use_grad_ckpt=False)
-            finally:
-                backend._evict_unpinned_layer(lidx)
-        return out
+        # Function.forward runs without a tape, but this is still a training
+        # pass. Save the RNGs at the first decoder operation, not at eviction.
+        backend._materialize_unpinned_layer(lidx)
+        try:
+            ctx.cpu_rng = torch.get_rng_state()
+            device = h.device
+            if device.type != "cpu":
+                ctx.device_rng = getattr(torch, device.type).get_rng_state(device)
+            ctx.amp_dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else None
+            return backend._run_decoder_layer(layer, h.detach(), use_grad_ckpt=False)
+        finally:
+            backend._evict_unpinned_layer(lidx)
 
     @staticmethod
     def backward(ctx: Any, grad_out: torch.Tensor) -> tuple[Any, ...]:
@@ -240,16 +253,22 @@ class _StreamedLayerAutogradFn(torch.autograd.Function):
 
         backend._materialize_unpinned_layer(lidx)
         try:
-            with torch.enable_grad():
+            device = h_saved.device
+            devices = [] if device.type == "cpu" else [device]
+            # Recreate this invocation's dropout mask without advancing the
+            # caller's RNG or rewinding later layers / the other DPO branch.
+            with torch.random.fork_rng(devices=devices, device_type=device.type), torch.enable_grad():
+                torch.set_rng_state(ctx.cpu_rng)
+                if devices:
+                    getattr(torch, device.type).set_rng_state(ctx.device_rng, device)
                 h_req = h_saved.detach().requires_grad_(True)
-                out = backend._run_decoder_layer(layer, h_req, use_grad_ckpt=False)
-                inputs_for_grad = [h_req] + [p for p in params if p.requires_grad]
-                grads = torch.autograd.grad(
-                    out,
-                    inputs_for_grad,
-                    grad_outputs=grad_out,
-                    allow_unused=True,
-                )
+                amp = nullcontext()
+                if ctx.amp_dtype is not None or torch.is_autocast_enabled(device.type):
+                    amp = torch.autocast(device.type, dtype=ctx.amp_dtype, enabled=ctx.amp_dtype is not None)
+                with amp:
+                    out = backend._run_decoder_layer(layer, h_req, use_grad_ckpt=False)
+            inputs_for_grad = [h_req] + [p for p in params if p.requires_grad]
+            grads = torch.autograd.grad(out, inputs_for_grad, grad_outputs=grad_out, allow_unused=True)
         finally:
             backend._evict_unpinned_layer(lidx)
 
@@ -389,7 +408,7 @@ class TorchLoRALinear(nn.Module):
         base_out = self.base_layer(x)
         if not self.adapter_enabled or self.rank <= 0:
             return base_out
-        if not torch.is_grad_enabled():
+        if not self.training:
             # Fused BF16/compute-dtype out-of-place addmm fast-path (4x fewer GPU kernels!)
             if self._eval_cache is None or self._eval_cache[0].device != base_out.device:
                 a_in_r = self.lora_A.detach().T.to(device=base_out.device, dtype=base_out.dtype).contiguous()
@@ -594,6 +613,9 @@ class TorchStreamingBackend(StreamingBackend):
                     self.text_cfg._attn_implementation = "eager"
                 self.causal_lm = AutoModelForCausalLM.from_config(hf_cfg)
 
+        # Frozen decoder dropout must not randomize cached stock or donor scores.
+        # LoRA dropout belongs to the adapters attached later, on the grad path only.
+        self.causal_lm.eval()
         self.backbone = getattr(self.causal_lm, "model", getattr(self.causal_lm, "transformer", self.causal_lm))
         self._rotary_takes_layer_type = False
         if hasattr(self.backbone, "rotary_emb"):
@@ -1008,6 +1030,8 @@ class TorchStreamingBackend(StreamingBackend):
         }
 
     def setup_suffix(self, boundary_layer: int, config: RunConfig) -> dict[str, Any]:
+        if config.objective == "dpo" and config.train_full_suffix:
+            raise ValueError("Torch DPO cannot checkpoint train_full_suffix; use LoRA instead")
         self.boundary_layer = int(boundary_layer)
         self._rng_streams = StepRNGStreams(config.seed)
         layers = self._layers_list()
@@ -1276,64 +1300,24 @@ class TorchStreamingBackend(StreamingBackend):
     def warmstart_weights(self, donor_path: str | Path) -> dict[str, Any]:
         """Load matching LoRA (PEFT/Torch or transposed MLX/Sushi) and WorkspaceEntry tensors, failing closed on 0 copies."""
         dp = Path(donor_path).expanduser()
-        cand_files: list[Path] = []
-        if dp.is_file():
-            cand_files.append(dp)
-        elif dp.is_dir():
-            for fname in (
-                "adapter_model.safetensors",
-                "adapter.safetensors",
-                "adapters.safetensors",
-                "loop.safetensors",
-                "trainable.safetensors",
-            ):
-                if (dp / fname).is_file():
-                    cand_files.append(dp / fname)
-            for subdir in ("peft", "mlx_adapter", "sushi_adapter"):
-                for fname in ("adapter_model.safetensors", "adapters.safetensors", "adapter.safetensors", "loop.safetensors"):
-                    p_sub = dp / subdir / fname
-                    if p_sub.is_file():
-                        cand_files.append(p_sub)
-        if not cand_files:
-            raise FileNotFoundError(f"No donor safetensors checkpoint found at {dp}")
-
-        tensors: dict[str, torch.Tensor] = {}
-        for cf in cand_files:
-            tensors.update(st_load_torch(str(cf)))
-
+        tensors = load_warmstart(dp, "torch", st_load_torch, include_workspace=self.workspace_entry is not None)
         copied = 0
         skipped_missing: list[str] = []
         skipped_shape: list[str] = []
+        updates = []
+        for key, mod in self.lora_modules.items():
+            ta, tb = tensors.get(f"{key}.lora_a"), tensors.get(f"{key}.lora_b")
+            if ta is None or tb is None:
+                skipped_missing.append(key)
+            elif ta.shape != mod.lora_A.shape or tb.shape != mod.lora_B.shape:
+                skipped_shape.append(f"{key}: donor {(ta.shape, tb.shape)} != target {(mod.lora_A.shape, mod.lora_B.shape)}")
+            else:
+                updates.append((mod, ta, tb))
+        if skipped_missing or skipped_shape:
+            detail = "matched 0 trainable tensors" if not updates else "incomplete layer mapping"
+            raise ValueError(f"Warmstart donor {dp} {detail}: missing={skipped_missing[:4]}, shape mismatches={skipped_shape[:4]}")
         with torch.no_grad():
-            for key, mod in self.lora_modules.items():
-                ta: torch.Tensor | None = None
-                tb: torch.Tensor | None = None
-                # 1. Native Torch / PEFT layouts ([rank, in], [out, rank])
-                for ka_cand, kb_cand in (
-                    (f"{key}.lora_A.weight", f"{key}.lora_B.weight"),
-                    (f"base_model.model.{key}.lora_A.weight", f"base_model.model.{key}.lora_B.weight"),
-                    (f"{key}.lora_A", f"{key}.lora_B"),
-                ):
-                    if ka_cand in tensors and kb_cand in tensors:
-                        ta, tb = tensors[ka_cand], tensors[kb_cand]
-                        break
-                # 2. MLX / Sushi layouts ([in, rank], [rank, out] -> transpose!)
-                if ta is None or tb is None:
-                    sushi_key = key.replace("model.layers.", "blocks.", 1)
-                    for ka_mlx, kb_mlx in (
-                        (f"{key}.lora_a", f"{key}.lora_b"),
-                        (f"{sushi_key}.lora_a", f"{sushi_key}.lora_b"),
-                    ):
-                        if ka_mlx in tensors and kb_mlx in tensors:
-                            ta = tensors[ka_mlx].T.contiguous()
-                            tb = tensors[kb_mlx].T.contiguous()
-                            break
-                if ta is None or tb is None:
-                    skipped_missing.append(key)
-                    continue
-                if tuple(ta.shape) != tuple(mod.lora_A.shape) or tuple(tb.shape) != tuple(mod.lora_B.shape):
-                    skipped_shape.append(f"{key}: donor {tuple(ta.shape)} != target {tuple(mod.lora_A.shape)}")
-                    continue
+            for mod, ta, tb in updates:
                 mod.lora_A.copy_(ta.to(device=mod.lora_A.device, dtype=mod.lora_A.dtype))
                 mod.lora_B.copy_(tb.to(device=mod.lora_B.device, dtype=mod.lora_B.dtype))
                 mod.invalidate_eval_cache()
@@ -1391,6 +1375,19 @@ class TorchStreamingBackend(StreamingBackend):
     def _set_adapters_enabled(self, enabled: bool) -> None:
         for mod in self.lora_modules.values():
             mod.adapter_enabled = enabled
+
+    @contextmanager
+    def _adapter_inference(self):
+        # Only switch LoRA sites: the frozen backbone stays in eval mode.
+        training = [m for m in self.lora_modules.values() if m.training]
+        try:
+            for module in training:
+                module.training = False
+            with torch.no_grad():
+                yield
+        finally:
+            for module in training:
+                module.training = True
 
     def _materialize_unpinned_layer(self, lidx: int) -> None:
         layer = self._layers_list()[lidx]
@@ -1498,54 +1495,6 @@ class TorchStreamingBackend(StreamingBackend):
             state = self._forward_single_layer_suffix(lidx, state, use_ckpt=use_ckpt)
         return state
 
-    def cache_reference_logprobs(
-        self,
-        examples: list[TokenizedExample],
-        cache: PackedBoundaryCache,
-        *,
-        chunk_tokens: int = 256,
-    ) -> int:
-        computed = 0
-        norm_mod = self._norm_module()
-        self._set_adapters_enabled(False)
-        try:
-            with torch.no_grad():
-                for ex in examples:
-                    if cache.get_ref_logprob(ex.cache_key, labels=ex.labels) is not None:
-                        continue
-                    h_t = self._get_cached_torch(cache, ex.cache_key)
-                    lbl = torch.tensor([ex.labels], dtype=torch.long, device=self.device)
-                    h_final = norm_mod(self._forward_suffix_pre_norm(h_t, use_ckpt=False, loop_passes=1))
-                    nll_sum, _ = torch_chunked_supervised_nll_sum(
-                        h_final, lbl, self.causal_lm.lm_head, chunk_tokens=chunk_tokens, use_checkpoint=False
-                    )
-                    cache.set_ref_logprob(ex.cache_key, -float(nll_sum.item()), labels=ex.labels)
-                    computed += 1
-        finally:
-            self._set_adapters_enabled(True)
-        return computed
-
-    def _update_lr(self, step: int, total_steps: int, config: RunConfig) -> float:
-        assert self.optimizer is not None
-        warmup = max(1, int(round(total_steps * config.warmup_ratio)))
-        if step <= warmup:
-            mult = float(step) / float(warmup)
-        else:
-            prog = float(step - warmup) / float(max(1, total_steps - warmup))
-            mult = max(0.0, 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog))))
-        base_lr = max(0.0, config.learning_rate * mult)
-
-        for g in self.optimizer.param_groups:
-            gname = g.get("name", "")
-            if gname == "lora":
-                # Phase-A freeze (`--freeze-lora-steps N`) with strict non-negative LR guard (`A1`)!
-                g["lr"] = 0.0 if step <= int(config.freeze_lora_steps) else base_lr
-            elif gname == "entry_gates":
-                g["lr"] = base_lr * config.gate_lr_mult
-            else:
-                g["lr"] = base_lr
-        return base_lr
-
     def _build_partial_carry_mask(self, seq_len: int, step: int, row_idx: int, config: RunConfig) -> torch.Tensor | None:
         if config.anchor_dropout <= 0.0:
             return None
@@ -1572,9 +1521,16 @@ class TorchStreamingBackend(StreamingBackend):
         sampled_depth: int | None = None,
     ) -> dict[str, Any]:
         assert self.optimizer is not None
+        lr, lora_lr, gate_lr = config.optimizer_rates(step, total_steps)
+        rates = {"lora": lora_lr, "entry_gates": gate_lr}
+        for group in self.optimizer.param_groups:
+            # Restored AdamW groups carry their own decay independent of config.
+            decay = group.get("weight_decay", 0.0)
+            group_lr = rates.get(group.get("name"), lr)
+            validate_optimizer_value("optimizer weight_decay", decay)
+            validate_optimizer_value("effective learning_rate * weight_decay", group_lr * decay)
         norm_mod = self._norm_module()
         self._set_adapters_enabled(True)
-        lr = self._update_lr(step, total_steps, config)
         self.optimizer.zero_grad(set_to_none=True)
 
         phone_stats = {"attempts": 0, "accepted": 0, "site": ""}
@@ -1605,50 +1561,28 @@ class TorchStreamingBackend(StreamingBackend):
         total_tokens = 0
 
         if config.objective == "dpo":
-            pairs: dict[str, dict[str, TokenizedExample]] = {}
-            for ex in batch:
-                pid = ex.pair_id or ex.example_id
-                pairs.setdefault(pid, {})["chosen" if ex.is_chosen else "rejected"] = ex
-            valid_pairs = [p for p in pairs.values() if "chosen" in p and "rejected" in p]
-            denom = max(1, len(valid_pairs))
-            for pair in valid_pairs:
-                ex_c, ex_r = pair["chosen"], pair["rejected"]
-                ref_c = cache.get_ref_logprob(ex_c.cache_key, labels=ex_c.labels)
-                ref_r = cache.get_ref_logprob(ex_r.cache_key, labels=ex_r.labels)
-                if ref_c is None or ref_r is None:
-                    self.cache_reference_logprobs([ex_c, ex_r], cache, chunk_tokens=config.ce_chunk_tokens)
-                    ref_c = cache.get_ref_logprob(ex_c.cache_key, labels=ex_c.labels)
-                    ref_r = cache.get_ref_logprob(ex_r.cache_key, labels=ex_r.labels)
-                    if ref_c is None or ref_r is None:
-                        raise RuntimeError("Missing DPO reference score for the current labels")
+            pairs = ordered_pairs(batch)
+            if not pairs:
+                raise ValueError("DPO training requires at least one complete pair")
+            spec = DpoScoringSpec.from_config(config)
+            denom = len(pairs)
 
-                hc = self._get_cached_torch(cache, ex_c.cache_key)
-                hc.requires_grad_(True)
-                hr = self._get_cached_torch(cache, ex_r.cache_key)
-                hr.requires_grad_(True)
-
-                yc = torch.tensor([ex_c.labels], dtype=torch.long, device=self.device)
-                yr = torch.tensor([ex_r.labels], dtype=torch.long, device=self.device)
-
-                nll_c, n_c = torch_chunked_supervised_nll_sum(
-                    norm_mod(self._forward_suffix_pre_norm(hc, use_ckpt=config.grad_checkpoint)),
-                    yc,
-                    self.causal_lm.lm_head,
-                    chunk_tokens=config.ce_chunk_tokens,
-                    use_checkpoint=config.grad_checkpoint,
+            def score(ex: TokenizedExample) -> tuple[torch.Tensor, torch.Tensor]:
+                h = self._get_cached_torch(cache, ex.cache_key).requires_grad_(True)
+                hidden = norm_mod(self._forward_suffix_pre_norm(h, use_ckpt=config.grad_checkpoint))
+                return torch_dpo_scores(
+                    hidden, ex, self.causal_lm.lm_head, spec, chunk_tokens=config.ce_chunk_tokens
                 )
-                nll_r, n_r = torch_chunked_supervised_nll_sum(
-                    norm_mod(self._forward_suffix_pre_norm(hr, use_ckpt=config.grad_checkpoint)),
-                    yr,
-                    self.causal_lm.lm_head,
-                    chunk_tokens=config.ce_chunk_tokens,
-                    use_checkpoint=config.grad_checkpoint,
-                )
-                loss, margin = torch_dpo_loss(-nll_c, -nll_r, ref_c, ref_r, beta=config.dpo_beta)
-                (loss / float(denom)).backward()
-                total_loss_val += float(loss.detach().item()) / float(denom)
-                total_margin_val += margin / float(denom)
-                total_tokens += n_c + n_r
+
+            for ex_c, ex_r in pairs:
+                ref_c, ref_r = self.reference_scores([ex_c, ex_r], cache, chunk_tokens=config.ce_chunk_tokens)
+                score_c, anchor_c = score(ex_c)
+                score_r, _ = score(ex_r)
+                loss, margin = torch_dpo_pair_loss(spec, score_c, score_r, ref_c, ref_r, anchor_c)
+                (loss / denom).backward()
+                total_loss_val += loss.detach().item() / denom
+                total_margin_val += margin / denom
+                total_tokens += ex_c.supervised_tokens + ex_r.supervised_tokens
         else:
             denom = max(1, len(batch))
             depth = int(sampled_depth) if sampled_depth is not None else (2 if config.objective == "looped_sft" else 1)
@@ -1666,7 +1600,7 @@ class TorchStreamingBackend(StreamingBackend):
                 # Pre-Backward Reference Eviction (`LOOP_VRAM` §1): compute compact reference targets
                 # in `no_grad` and delete `h_d1` / `h_prev` BEFORE running Pass `T` with autograd!
                 if config.objective == "looped_sft" and depth >= 2 and (config.kl_weight > 0.0 or config.prog_margin_w > 0.0):
-                    with torch.no_grad():
+                    with self._adapter_inference():
                         self._set_adapters_enabled(False)
                         h_d1_pre = self._forward_suffix_pre_norm(h_in, use_ckpt=False, loop_passes=1)
                         self._set_adapters_enabled(True)
@@ -1739,17 +1673,24 @@ class TorchStreamingBackend(StreamingBackend):
         gn_lora = float(torch.nn.utils.clip_grad_norm_(lora_active, config.max_grad_norm).item()) if lora_active else 0.0
         gn_entry = float(torch.nn.utils.clip_grad_norm_(entry_active, config.max_grad_norm).item()) if entry_active else 0.0
         grad_norm = math.hypot(gn_lora, gn_entry)
-        if native_stats is not None and not math.isfinite(grad_norm):
-            raise ValueError("Non-finite native gradient norm. No optimizer update applied.")
+        if not math.isfinite(grad_norm):
+            raise ValueError("Non-finite gradient norm. No optimizer update applied.")
+        # clip_grad_norm_ returns the *incoming* norm, not the optimizer input.
+        finite = [torch.isfinite(p.grad).all() for group in (lora_active, entry_active) for p in group]
+        if finite and not torch.stack(finite).all().item():
+            raise ValueError("Non-finite gradient after clipping. No optimizer update applied.")
+        if not all(map(math.isfinite, (total_loss_val, total_kl_val, total_margin_val))):
+            raise ValueError("Non-finite loss or margin. No optimizer update applied.")
 
         if self._geometry is not None and self._geometry.active:
             self._geometry.record_lora_grads(self.lora_modules)
+        for group in self.optimizer.param_groups:
+            group["lr"] = rates.get(group.get("name"), lr)
         self.optimizer.step()
         for mod in self.lora_modules.values():
             mod.invalidate_eval_cache()
         teleport_stats = None
         if self._geometry is not None and self._geometry.active:
-            lora_lr = 0.0 if step <= int(config.freeze_lora_steps) else lr
             teleport_stats = self._geometry.maybe_teleport_torch(
                 torch,
                 self.lora_modules,
@@ -1762,14 +1703,14 @@ class TorchStreamingBackend(StreamingBackend):
             self._geometry.update_ema_torch(self._named_trainable_params(), step=step)
 
         metrics: dict[str, Any] = {
-            "loss": round(total_loss_val, 6),
-            "grad_norm": round(grad_norm, 6),
+            "loss": total_loss_val,
+            "grad_norm": grad_norm,
             "lr": lr,
             "supervised_tokens": total_tokens,
             "active_memory_gb": self.active_memory_gb(),
         }
         if config.objective == "dpo":
-            metrics["reward_margin"] = round(total_margin_val, 5)
+            metrics["reward_margin"] = total_margin_val
         if config.objective == "looped_sft" and self.workspace_entry is not None:
             metrics["kl_loss"] = round(total_kl_val, 6)
             metrics["grad_norm_lora"] = round(gn_lora, 6)
@@ -1796,6 +1737,7 @@ class TorchStreamingBackend(StreamingBackend):
         loop_depth: int | None = None,
         anchor_only: bool = False,
         return_per_example: bool = False,
+        scoring_spec: DpoScoringSpec | None = None,
     ) -> dict[str, Any]:
         norm_mod = self._norm_module()
         self._set_adapters_enabled(adapter_enabled)
@@ -1805,26 +1747,23 @@ class TorchStreamingBackend(StreamingBackend):
         questions = []
         row_nlls: list[dict[str, Any]] | None = [] if return_per_example else None
         try:
-            with torch.no_grad():
+            with self._adapter_inference():
                 for ex in examples:
                     h_t = self._get_cached_torch(cache, ex.cache_key)
-                    lbl = torch.tensor([ex.labels], dtype=torch.long, device=self.device)
                     h_out = norm_mod(
                         self._forward_suffix_pre_norm(
                             h_t, use_ckpt=False, loop_passes=passes, anchor_only=anchor_only
                         )
                     )
-                    matches = [] if track_questions and len(questions) < 32 else None
-                    nll_sum, n_sup = torch_chunked_supervised_nll_sum(
-                        h_out, lbl, self.causal_lm.lm_head, chunk_tokens=chunk_tokens, matches=matches, use_checkpoint=False
+                    row = torch_evaluate_row(
+                        h_out, ex, self.causal_lm.lm_head, chunk_tokens=chunk_tokens, scoring_spec=scoring_spec
                     )
-                    loss = float(nll_sum.item())
-                    total_nll += loss
-                    if matches is not None:
-                        questions.append(dict(nll=round(loss / max(1, n_sup), 6), exact=bool(matches) and all(matches)))
+                    total_nll += row["nll_sum"]
+                    total_sup += row["supervised_tokens"]
+                    if track_questions and len(questions) < 32:
+                        questions.append(row)
                     if row_nlls is not None:
-                        row_nlls.append({"example_id": ex.example_id, "cache_key": ex.cache_key, "nll_sum": loss, "supervised_tokens": n_sup})
-                    total_sup += n_sup
+                        row_nlls.append(row)
         finally:
             self._set_adapters_enabled(True)
 
@@ -1832,8 +1771,8 @@ class TorchStreamingBackend(StreamingBackend):
         return {
             **({"questions": questions} if questions else {}),
             **({"row_nlls": row_nlls} if row_nlls is not None else {}),
-            "nll": round(mean_nll, 6),
-            "perplexity": round(math.exp(min(20.0, mean_nll)), 4),
+            "nll": mean_nll,
+            "perplexity": math.exp(min(20.0, mean_nll)),
             "supervised_tokens": total_sup,
             "adapter_enabled": adapter_enabled,
             "loop_depth": passes,
@@ -1865,7 +1804,7 @@ class TorchStreamingBackend(StreamingBackend):
         total_sup = 0
         max_d = max((d for d in sorted_depths if d > 1), default=1)
 
-        with torch.no_grad():
+        with self._adapter_inference():
             for ex in examples:
                 h_t = self._get_cached_torch(cache, ex.cache_key)
                 lbl = torch.tensor([ex.labels], dtype=torch.long, device=self.device)
@@ -1962,7 +1901,7 @@ class TorchStreamingBackend(StreamingBackend):
         del emb_tensors
 
         try:
-            with torch.no_grad():
+            with self._adapter_inference():
                 for _ in range(max_new_tokens):
                     t_ids = torch.tensor([ids], dtype=torch.long, device=self.device)
                     h = emb_mod(t_ids)
@@ -2000,25 +1939,92 @@ class TorchStreamingBackend(StreamingBackend):
             self._set_adapters_enabled(True)
         return ids[len(prompt_ids) :]
 
+    def scoring_fingerprint(self, cfg):
+        precision = hashlib.sha256()
+        for i, layer in enumerate(self._layers_list()):
+            if i < self.boundary_layer:
+                continue
+            packed = [(name.removesuffix(".base_layer"), mod.eff_bits, mod.group_size)
+                      for name, mod in layer.named_modules() if isinstance(mod, TorchPackedQuantLinear)]
+            precision.update(json.dumps([i, i in self.pinned_layer_ids, packed]).encode())
+        return dict(backend=self.name, compute_dtype=str(self.compute_dtype),
+                    precision_sha256=precision.hexdigest(), train_full_suffix=cfg.train_full_suffix)
+
+    def checkpoint_tensors(self):
+        if not self.lora_modules:
+            return self._named_trainable_params()
+        tensors = {}
+        for key, mod in self.lora_modules.items():
+            tensors[f"{key}.lora_A.weight"] = mod.lora_A
+            tensors[f"{key}.lora_B.weight"] = mod.lora_B
+        if self.workspace_entry is not None:
+            tensors.update((f"workspace_entry.{k}", v) for k, v in self.workspace_entry.state_dict().items())
+        return tensors
+
+    def _optimizer_layout(self):
+        if self.optimizer is None:
+            return None
+        names = {id(p): name for name, p in self._named_trainable_params().items()}
+        return [[names[id(p)] for p in group["params"]] for group in self.optimizer.param_groups]
+
+    def _save_optimizer(self, directory: Path) -> None:
+        if self.optimizer is not None:
+            torch.save(self.optimizer.state_dict(), directory / "optimizer.pt")
+
+    def _read_optimizer(self, path: Path, state: dict[str, Any]):
+        from pickle import UnpicklingError
+
+        step = state.get("step")
+        try:
+            saved = torch.load(path, map_location="cpu", weights_only=True)
+            groups, slots = saved["param_groups"], saved["state"]
+            if not isinstance(groups, list) or not isinstance(slots, dict):
+                raise ValueError("Invalid AdamW state")
+            # AdamW maps integer slots to live parameters by position, not name.
+            params = {}
+            for src, live in zip(groups, self.optimizer.param_groups, strict=True):
+                for key in ("name", "betas", "eps", "weight_decay", "amsgrad"):
+                    if src[key] != live[key]:
+                        raise ValueError(f"Changed AdamW group {key}")
+                for key in ("maximize", "capturable", "differentiable", "foreach", "fused", "decoupled_weight_decay"):
+                    if key in src and src[key] != live.get(key):
+                        raise ValueError(f"Changed AdamW option {key}")
+                validate_optimizer_value("optimizer lr", src["lr"])
+                if src["params"] != list(range(len(params), len(params) + len(live["params"]))):
+                    raise ValueError("Changed AdamW parameter order")
+                params.update(zip(src["params"], live["params"], strict=True))
+            # AdamW creates slots only for parameters reached by backward (e.g.
+            # routed experts). The manifest binds the exact sparse set on disk.
+            require_all = step and "checkpoint_components" not in state
+            if (require_all and slots.keys() != params.keys()) or not slots.keys() <= params.keys():
+                raise ValueError("Incomplete AdamW parameter state")
+            for index, slot in slots.items():
+                if set(slot) != {"step", "exp_avg", "exp_avg_sq"}:
+                    raise ValueError(f"Invalid AdamW slot {index}")
+                count = slot["step"]
+                if (not isinstance(count, torch.Tensor) or count.ndim or count.dtype not in (torch.float32, torch.float64)
+                        or not count.item().is_integer() or count.item() < 1 or (step is not None and count.item() > step)):
+                    raise ValueError(f"Invalid AdamW step for parameter {index}")
+                param = params[index]
+                for key in ("exp_avg", "exp_avg_sq"):
+                    m = slot[key]
+                    if (not isinstance(m, torch.Tensor) or m.layout != torch.strided or m.shape != param.shape
+                            or m.dtype != param.dtype or not torch.isfinite(m).all()
+                            or (key == "exp_avg_sq" and (m < 0).any())):
+                        raise ValueError(f"Invalid AdamW {key} for parameter {index}")
+        except (EOFError, OSError, UnpicklingError, RuntimeError, KeyError, IndexError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid checkpoint optimizer: {path}: {exc}") from exc
+        return saved
+
     def save_checkpoint(self, ckpt_dir: Path, metadata: dict[str, Any]) -> None:
         parent = ckpt_dir.parent
         parent.mkdir(parents=True, exist_ok=True)
         tmp_dir = Path(tempfile.mkdtemp(dir=str(parent), prefix=f".{ckpt_dir.name}.tmp."))
         try:
-            tensors: dict[str, torch.Tensor] = {}
-            for key, mod in self.lora_modules.items():
-                tensors[f"{key}.lora_A.weight"] = mod.lora_A.detach().cpu().contiguous()
-                tensors[f"{key}.lora_B.weight"] = mod.lora_B.detach().cpu().contiguous()
-            if self.workspace_entry is not None:
-                for k, v in self.workspace_entry.state_dict().items():
-                    tensors[f"workspace_entry.{k}"] = v.detach().cpu().contiguous()
+            tensors = {k: v.detach().cpu().contiguous() for k, v in self.checkpoint_tensors().items()}
             if tensors:
                 st_save_torch(tensors, str(tmp_dir / "adapter.safetensors"))
-            if self.optimizer is not None:
-                torch.save(self.optimizer.state_dict(), tmp_dir / "optimizer.pt")
-            if self._geometry is not None and self._geometry.active:
-                self._geometry.save(tmp_dir / "geometry_state.npz")
-            (tmp_dir / "state.json").write_text(json.dumps(metadata, indent=2))
+            self._save_checkpoint_state(tmp_dir, metadata)
             if ckpt_dir.exists():
                 import shutil
 
@@ -2031,29 +2037,18 @@ class TorchStreamingBackend(StreamingBackend):
             raise
 
     def load_checkpoint(self, ckpt_dir: Path) -> dict[str, Any]:
-        st_path = ckpt_dir / "adapter.safetensors"
-        if st_path.is_file():
-            tensors = st_load_torch(str(st_path))
-            with torch.no_grad():
-                for key, mod in self.lora_modules.items():
-                    mod.lora_A.copy_(tensors[f"{key}.lora_A.weight"].to(mod.lora_A.device))
-                    mod.lora_B.copy_(tensors[f"{key}.lora_B.weight"].to(mod.lora_B.device))
-                    mod.invalidate_eval_cache()
-                if self.workspace_entry is not None:
-                    entry_sd = {
-                        k.removeprefix("workspace_entry."): v
-                        for k, v in tensors.items()
-                        if k.startswith("workspace_entry.")
-                    }
-                    if entry_sd:
-                        self.workspace_entry.load_state_dict(entry_sd)
-        opt_path = ckpt_dir / "optimizer.pt"
-        if opt_path.is_file() and self.optimizer is not None:
-            self.optimizer.load_state_dict(torch.load(opt_path, map_location=self.device, weights_only=False))
-        geom_path = ckpt_dir / "geometry_state.npz"
-        if geom_path.is_file() and self._geometry is not None:
-            self._geometry.load(geom_path)
-        return json.loads((ckpt_dir / "state.json").read_text())
+        path, state, optimizer, geometry = self._read_checkpoint(ckpt_dir)
+        tensors = st_load_torch(str(path))
+        if optimizer is not None:
+            self.optimizer.load_state_dict(optimizer)
+        with torch.no_grad():
+            for key, tensor in self.checkpoint_tensors().items():
+                tensor.copy_(tensors[key])
+            for mod in self.lora_modules.values():
+                mod.invalidate_eval_cache()
+        if geometry is not None:
+            self._geometry = geometry
+        return state
 
     def _named_trainable_params(self) -> dict[str, nn.Parameter]:
         named: dict[str, nn.Parameter] = {}
@@ -2079,15 +2074,15 @@ class TorchStreamingBackend(StreamingBackend):
         return bool(self._geometry is not None and self._geometry.eigen_swa_ready)
 
     def snapshot_trainable_weights(self) -> dict[str, Any]:
-        return {k: p.detach().cpu().clone() for k, p in self._named_trainable_params().items()}
+        return {k: p.detach().to(device="cpu", copy=True) for k, p in self._named_trainable_params().items()}
 
     def restore_trainable_weights(self, snapshot: dict[str, Any]) -> None:
-        if not snapshot:
-            return
+        params = self._named_trainable_params()
+        if params.keys() != snapshot.keys() or any(p.shape != snapshot[k].shape for k, p in params.items()):
+            raise ValueError("Trainable snapshot does not match Torch model")
         with torch.no_grad():
-            for k, p in self._named_trainable_params().items():
-                if k in snapshot:
-                    p.copy_(snapshot[k].to(device=p.device, dtype=p.dtype))
+            for k, p in params.items():
+                p.copy_(snapshot[k])
             for mod in self.lora_modules.values():
                 mod.invalidate_eval_cache()
 
@@ -2184,17 +2179,42 @@ class TorchStreamingBackend(StreamingBackend):
         }
         (mlx_dir / "adapter_config.json").write_text(json.dumps(mlx_cfg_payload, indent=2))
 
+        from ..config import build_sushi_lora_metadata
+
+        has_loop = (
+            getattr(self, "workspace_entry", None) is not None
+            and getattr(self, "loop_core_range", None) is not None
+        )
+        text_cfg = getattr(self, "text_cfg", None)
+        hf_cfg = getattr(self, "hf_cfg", None)
+        streamer = getattr(self, "streamer", None)
+        streamer_cfg = getattr(streamer, "config", {}) if streamer is not None else {}
+        spec_obj = getattr(self, "spec", None)
+        model_type = str(
+            getattr(text_cfg, "model_type", None)
+            or getattr(hf_cfg, "model_type", None)
+            or (streamer_cfg.get("model_type") if isinstance(streamer_cfg, dict) else None)
+            or getattr(spec_obj, "model_type", "")
+            or ""
+        )
         # Sushi / vLLM sidecar metadata: explicitly serialize `loop_cd_ref="first"`, `cd_omega=0.0`,
         # `delta_rms_match`, and raw `gs`/`gm` WITHOUT double-`tanh` (`REVIEW` §4.3, §4.6, `A4`, `A7`)!
-        sushi_meta: dict[str, Any] = {
-            "format": "layerstream-sushi-wide1",
-            "base_model": config.model,
-            "boundary_layer": self.boundary_layer,
-            "rank": config.lora_rank,
-            "scale": scale if config.lora_rank > 0 else 0.0,
-            **({"lora_layers": layers_transformed} if is_restricted_layers else {}),
-        }
-        if self.workspace_entry is not None and self.loop_core_range is not None:
+        sushi_meta: dict[str, Any] = build_sushi_lora_metadata(
+            base_model=config.model,
+            boundary_layer=self.boundary_layer,
+            rank=config.lora_rank,
+            alpha=config.lora_alpha,
+            scale=scale if config.lora_rank > 0 else 0.0,
+            adapter_layers=layers_transformed,
+            is_restricted_layers=is_restricted_layers,
+            targets=projection_paths,
+            sushi_safetensors_path=sushi_dir / "adapter.safetensors",
+            model_type=model_type,
+            objective=config.objective,
+            train_full_suffix=config.train_full_suffix,
+            has_loop=has_loop,
+        )
+        if has_loop:
             loop_tensors = {
                 k: v.detach().cpu().contiguous() for k, v in self.workspace_entry.state_dict().items()
             }
@@ -2217,6 +2237,8 @@ class TorchStreamingBackend(StreamingBackend):
             "sushi_adapter_dir": str(sushi_dir),
             "num_lora_tensors": len(peft_tensors),
             "num_fused_pair_tensors": len(fused_tensors),
+            "native_text_adapter": model_type.strip().lower().startswith(("inkling2", "qwen4")),
+            "sushi_compatible": bool(sushi_meta["sushi_compatible"]),
         }
 
     def active_memory_gb(self) -> float:

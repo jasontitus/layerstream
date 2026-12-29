@@ -14,6 +14,7 @@ import yaml
 
 VALID_BACKENDS = ("auto", "mlx", "torch")
 VALID_OBJECTIVES = ("sft", "looped_sft", "dpo")
+DEFAULT_DPO_SPAN_SHARES = "0.15,0.05,0.80"
 VALID_QUANTS = (
     "auto",
     "nvfp4",
@@ -387,6 +388,206 @@ MISTRAL5_MLP_LORA_TARGETS: list[str] = [
     "routed_expert_up_proj",
 ]
 
+QWEN4_MODEL_TYPES: tuple[str, ...] = (
+    "qwen4_moe",
+    "qwen4_moe_text",
+    "qwen4_exp",
+    "qwen4_exp_text",
+)
+
+QWEN4_SUSHI_LORA_TARGETS: frozenset[str] = frozenset(
+    {
+        "linear_attn.in_proj_qkv",
+        "linear_attn.in_proj_z",
+        "linear_attn.in_proj_a",
+        "linear_attn.in_proj_b",
+        "linear_attn.out_proj",
+        "self_attn.q_proj",
+        "self_attn.k_proj",
+        "self_attn.v_proj",
+        "self_attn.o_proj",
+        "mlp.gate",
+        "mlp.shared_expert_gate",
+        "mlp.shared_expert.gate_proj",
+        "mlp.shared_expert.up_proj",
+        "mlp.shared_expert.down_proj",
+    }
+)
+
+MISTRAL5_SUSHI_LORA_TARGETS: frozenset[str] = frozenset(
+    {
+        "attention.in_proj",
+        "attention.qkv_proj",
+        "attention.wq",
+        "attention.wk",
+        "attention.wv",
+        "attention.wo",
+        "attention.wo_gate",
+        "attention.w_beta",
+        "attention.w_decay",
+        "attention.indexer.wq_b",
+        "attention.indexer.wk",
+        "attention.indexer.weights_proj",
+        "indexer.wq_b",
+        "indexer.wk",
+        "indexer.weights_proj",
+        "ffn.ffn.w1",
+        "ffn.ffn.w2",
+        "feed_forward.w1",
+        "feed_forward.w2",
+        "gate",
+        "ffn.gate",
+        "moe.gate",
+        "routed_expert_down_proj",
+        "ffn.routed_expert_down_proj",
+        "moe.routed_expert_down_proj",
+        "routed_expert_up_proj",
+        "ffn.routed_expert_up_proj",
+        "moe.routed_expert_up_proj",
+        "shared_experts.w1",
+        "shared_experts.w2",
+        "ffn.shared_experts.w1",
+        "ffn.shared_experts.w2",
+        "moe.shared_experts.w1",
+        "moe.shared_experts.w2",
+        "feed_forward.shared_experts.w1",
+        "feed_forward.shared_experts.w2",
+        "in_proj",
+        "qkv_proj",
+        "wq",
+        "wk",
+        "wv",
+        "wo",
+        "wo_gate",
+        "w_beta",
+        "w_decay",
+        "wq_b",
+        "weights_proj",
+        "w1",
+        "w2",
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "o_proj",
+        "gate_proj",
+        "up_proj",
+        "down_proj",
+        "all",
+        "*",
+        "output",
+        "lm_head",
+        "mtp_linear",
+    }
+)
+
+COOLER_TRUNK_SUSHI_LORA_TARGETS: frozenset[str] = frozenset(
+    QWEN4_SUSHI_LORA_TARGETS
+    | {
+        "mlp.gate_proj",
+        "mlp.up_proj",
+        "mlp.down_proj",
+        "lm_head",
+    }
+)
+
+
+def text_model_type(raw: dict[str, Any], *, default: str = "") -> str:
+    """The text tower, not its multimodal wrapper, determines the native renderer and adapter."""
+    text = raw.get("text_config") or {}
+    return str(text.get("model_type") or raw.get("model_type") or default).strip().lower()
+
+
+def is_mistral5_params(raw: dict[str, Any]) -> bool:
+    return any(key in raw for key in ("sushi_mistral5_pack", "hybrid_layer_pattern", "gdp"))
+
+
+def local_text_config(model_dir: Path) -> tuple[str, dict[str, Any] | None]:
+    """Read text metadata with the same consolidated-pack precedence as backend selection."""
+    params_path = model_dir / "params.json"
+    config_path = model_dir / "config.json"
+    if params_path.is_file():
+        params = json.loads(params_path.read_text())
+        if is_mistral5_params(params) or not config_path.is_file():
+            params.setdefault("vocab_size", MODEL_PRESETS["nemochonk-nano"].vocab_size)
+            return "mistral5", params
+    if config_path.is_file():
+        raw = json.loads(config_path.read_text())
+        return text_model_type(raw), raw
+    return "", None
+
+
+def sushi_lora_targets(model_type: str) -> frozenset[str]:
+    """Keep export and verification on the same architecture-specific projection set."""
+    kind = model_type.strip().lower()
+    if kind in QWEN4_MODEL_TYPES or kind.startswith("qwen4"):
+        return QWEN4_SUSHI_LORA_TARGETS
+    if kind.startswith("mistral5"):
+        return MISTRAL5_SUSHI_LORA_TARGETS
+    return COOLER_TRUNK_SUSHI_LORA_TARGETS
+
+
+def sushi_lora_capability(
+    model_type: str, targets: list[str], *, rank: int, objective: str, train_full_suffix: bool, has_loop: bool,
+) -> tuple[bool, list[str]]:
+    """Check the regular wide1 adapter contract; DeepSeek V4 has a separate native export."""
+    kind = model_type.strip().lower()
+    allowed = sushi_lora_targets(kind)
+    unsupported = sorted(t for t in targets if t not in allowed)
+    compatible = bool(
+        kind and not kind.startswith("deepseek_v4")
+        and objective != "looped_sft" and not has_loop and not train_full_suffix
+        and 1 <= rank <= 128 and targets and not unsupported
+    )
+    return compatible, unsupported
+
+
+def build_sushi_lora_metadata(
+    *,
+    base_model: str,
+    boundary_layer: int,
+    rank: int,
+    alpha: float,
+    scale: float,
+    adapter_layers: list[int],
+    is_restricted_layers: bool,
+    targets: list[str],
+    sushi_safetensors_path: Path,
+    model_type: str,
+    objective: str,
+    train_full_suffix: bool,
+    has_loop: bool,
+) -> dict[str, Any]:
+    """Build `sushi_adapter/adapter_config.json` with architecture-specific `--lora` checks."""
+    import hashlib
+
+    sorted_targets = sorted(set(targets))
+    sorted_layers = sorted(set(adapter_layers))
+    mt_norm = (model_type or "").strip().lower()
+    compatible, unsupported = sushi_lora_capability(
+        mt_norm, sorted_targets, rank=rank, objective=objective,
+        train_full_suffix=train_full_suffix, has_loop=has_loop,
+    )
+    has_sf = sushi_safetensors_path.is_file()
+    sha256_hex = (
+        hashlib.sha256(sushi_safetensors_path.read_bytes()).hexdigest() if has_sf else None
+    )
+    return {
+        "format": "layerstream-sushi-wide1",
+        "base_model": base_model,
+        "boundary_layer": boundary_layer,
+        "rank": rank,
+        "alpha": alpha,
+        "scale": scale,
+        "lora_round": ("trainer" if mt_norm.startswith("mistral5") else "sushi"),
+        "weight_dtype": "float32",
+        "adapter_sha256": sha256_hex,
+        "adapter_layers": sorted_layers,
+        "targets": sorted_targets,
+        "sushi_compatible": has_sf and compatible,
+        "unsupported_sushi_targets": unsupported,
+        **({"lora_layers": sorted_layers} if is_restricted_layers else {}),
+    }
+
 
 def compute_mistral5_min_safe_boundary(sharing: str | None, num_layers: int) -> int:
     """Return smallest boundary `K` such that no suffix sublayer `>= K` consumes a prefix DSA KV.
@@ -421,8 +622,9 @@ def parse_span_shares(spec: str) -> tuple[float, float, float]:
         vals = tuple(float(x) for x in parts)
     except ValueError as exc:
         raise ValueError(f"Invalid float in span_shares {spec!r}") from exc
-    if any(not math.isfinite(v) or v < 0.0 for v in vals) or sum(vals) <= 0.0:
-        raise ValueError(f"span_shares weights must be finite, non-negative, and sum > 0, got {spec!r}")
+    total = sum(vals)
+    if not math.isfinite(total) or total <= 0.0 or any(v < 0.0 for v in vals):
+        raise ValueError(f"span_shares needs non-negative finite weights with a finite positive sum, got {spec!r}")
     return (vals[0], vals[1], vals[2])
 
 
@@ -457,7 +659,7 @@ def _resolve_mistral5_params_spec(model_dir: Path, raw: dict[str, Any]) -> Model
     num_layers = int(raw.get("n_layers") or len(pattern) or 72)
     hidden = int(raw.get("dim", 3072))
     inter = int(raw.get("hidden_dim", hidden * 4))
-    vocab = int(raw.get("vocab_size", 262144))
+    vocab = int(raw.get("vocab_size", MODEL_PRESETS["nemochonk-nano"].vocab_size))
     heads = int(raw.get("n_heads", 16))
     kv_heads = int(raw.get("n_kv_heads", 1))
     head_dim = int(raw.get("head_dim", hidden // max(1, heads)))
@@ -561,11 +763,7 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
     params_path = p / "params.json"
     if params_path.is_file():
         raw_params = json.loads(params_path.read_text())
-        if (
-            "sushi_mistral5_pack" in raw_params
-            or "hybrid_layer_pattern" in raw_params
-            or "gdp" in raw_params
-        ):
+        if is_mistral5_params(raw_params):
             return _resolve_mistral5_params_spec(p, raw_params)
 
     cfg_path = p / "config.json"
@@ -600,8 +798,8 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
 
     if cfg_path.is_file():
         raw = json.loads(cfg_path.read_text())
-        cfg = raw.get("text_config", raw)
-        m_type = str(cfg.get("model_type", raw.get("model_type", "llama")))
+        cfg = raw.get("text_config") or raw
+        m_type = text_model_type(raw, default="llama")
         num_layers = int(cfg.get("num_hidden_layers", cfg.get("n_layer", 32)))
         hidden = int(cfg.get("hidden_size", cfg.get("n_embd", 4096)))
         inter = int(cfg.get("intermediate_size", hidden * 4))
@@ -691,7 +889,7 @@ def resolve_model_spec(model_path_or_id: str) -> ModelSpec:
                     bytes_per_elem = 1.0
                 offload_lookup_gb = round((len(ple_ids) * ng_heads * ng_base * (ple_dim // ng_heads) * bytes_per_elem) / 1e9, 2)
             min_safe_boundary = max(min_safe_boundary, max(ple_ids), 12 if num_layers >= 32 else max(ple_ids))
-        if m_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text") and num_layers >= 32:
+        if m_type in QWEN4_MODEL_TYPES and num_layers >= 32:
             rec_freeze_tail = 4
 
         if idx_path.is_file():
@@ -829,6 +1027,14 @@ class EvalConfig:
     loop_eval_depths: list[int] = field(default_factory=lambda: [1, 2])
 
 
+def validate_optimizer_value(name: str, value: float, *, positive: bool = False) -> None:
+    # Optimizer scalars are cast to float32 on device, even with FP64 Python inputs.
+    if (type(value) not in (int, float) or not 0 <= value <= 3.4028234663852886e38
+            or (positive and value < 2.0**-149)):
+        requirement = "positive" if positive else "nonnegative"
+        raise ValueError(f"{name} must be a finite {requirement} float32 value")
+
+
 @dataclass
 class RunConfig:
     """Complete LayerStream training & evaluation run specification."""
@@ -869,6 +1075,8 @@ class RunConfig:
     t2_prob: float = 0.50            # Remaining mass is uniform across T=3..max_train_passes.
     kl_weight: float = 0.2
     kl_topk: int = 64
+    sft_kl_weight: float = 0.0       # Frozen-Stock Top-K+Tail KL anchor weight for standard SFT (0.0 = disabled)
+    sft_kl_topk: int = 64            # Top-K Stock logits cached per supervised token when sft_kl_weight > 0
     gate_lr_mult: float = 15.0
     freeze_lora_steps: int = 0       # Phase-A Open-Channel: freeze LoRA for steps 1..N while gates open
     delta_rms_match: bool = True     # RMS-match entry delta gated by tanh(gm)
@@ -891,6 +1099,9 @@ class RunConfig:
 
     # DPO specific (when objective == 'dpo')
     dpo_beta: float = 0.1
+    dpo_norm: str = "sum"
+    dpo_nll_weight: float = 0.0
+    dpo_ref_source: str = "stock"
 
     # Optimization & memory-bounded loss
     steps: int = 100
@@ -940,7 +1151,55 @@ class RunConfig:
     cache: CacheConfig = field(default_factory=CacheConfig)
     eval: EvalConfig = field(default_factory=EvalConfig)
 
+    def validate_optimizer(self) -> None:
+        validate_optimizer_value("learning_rate", self.learning_rate, positive=True)
+        validate_optimizer_value("weight_decay", self.weight_decay)
+        validate_optimizer_value("max_grad_norm", self.max_grad_norm, positive=True)
+        validate_optimizer_value("gate_lr_mult", self.gate_lr_mult)
+        validate_optimizer_value("gate learning_rate", self.learning_rate * self.gate_lr_mult)
+        validate_optimizer_value("learning_rate * weight_decay", self.learning_rate * self.weight_decay)
+        if type(self.warmup_ratio) not in (int, float) or not 0 <= self.warmup_ratio <= 1:
+            raise ValueError("warmup_ratio must be a finite number in [0, 1]")
+        if type(self.freeze_lora_steps) is not int or self.freeze_lora_steps < 0:
+            raise ValueError("freeze_lora_steps must be a nonnegative integer")
+
+    def optimizer_rates(self, step: int, total_steps: int) -> tuple[float, float, float]:
+        """Return validated base, LoRA and gate rates before any optimizer state is changed."""
+        # Backends also accept mutable configs directly, without RunConfig.load().
+        self.validate_optimizer()
+        warmup = max(1, int(round(total_steps * self.warmup_ratio)))
+        if step <= warmup:
+            mult = step / warmup
+        else:
+            progress = min(1.0, (step - warmup) / max(1, total_steps - warmup))
+            mult = 0.1 + 0.45 * (1.0 + math.cos(math.pi * progress))
+        base = self.learning_rate * mult
+        gate = base * self.gate_lr_mult
+        validate_optimizer_value("effective learning_rate", base)
+        validate_optimizer_value("effective gate learning_rate", gate)
+        return base, 0.0 if step <= self.freeze_lora_steps else base, gate
+
     def validate(self) -> None:
+        from .loss import DpoScoringSpec
+
+        if self.dpo_norm == "span" and self.span_shares is None:
+            self.span_shares = DEFAULT_DPO_SPAN_SHARES
+        if self.span_shares is not None and (
+            self.dpo_norm != "span" or not isinstance(self.span_shares, str)
+        ):
+            parse_span_shares(self.span_shares)
+        DpoScoringSpec.from_config(self)
+        if self.dpo_ref_source == "warmstart":
+            if not isinstance(self.warmstart_from, str) or not self.warmstart_from.strip():
+                raise ValueError("dpo_ref_source='warmstart' requires warmstart_from")
+            if self.train_full_suffix:
+                raise ValueError("dpo_ref_source='warmstart' cannot be used with train_full_suffix")
+        if self.objective == "dpo":
+            spec = resolve_model_spec(self.model)
+            if spec.model_type.startswith("deepseek_v41") and (
+                spec.native_quant in ("stq_175", "stq_270") or self.quant_mode in ("stq_175", "stq_270")
+            ):
+                raise ValueError("DPO is unsupported by the native DeepSeek-V4.1 STQ trainer")
         if self.lora_layers is not None:
             layers = self.lora_layers
             if (not isinstance(layers, list) or not layers or
@@ -1035,10 +1294,11 @@ class RunConfig:
             raise ValueError("--require-cache needs an explicit --cache-dir")
         if self.cache.purge_prefix_shards and Path(self.model).expanduser().exists():
             raise ValueError("Prefix purging requires disposable remote staging. Local model files are protected.")
-        if self.steps < 1:
-            raise ValueError("steps must be >= 1")
-        if self.batch_size < 1 or self.grad_accum_steps < 1:
-            raise ValueError("batch_size and grad_accum_steps must be >= 1")
+        self.validate_optimizer()
+        for name in ("steps", "batch_size", "grad_accum_steps"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be an integer >= 1")
         if not self.train_full_suffix:
             if self.objective == "looped_sft":
                 if self.lora_rank < 0:
@@ -1047,8 +1307,26 @@ class RunConfig:
                 raise ValueError("lora_rank must be >= 1 unless train_full_suffix is True or objective='looped_sft'")
         if self.per_doc_ce not in ("mean", "sqrt"):
             raise ValueError(f"per_doc_ce must be 'mean' or 'sqrt', got {self.per_doc_ce!r}")
-        if self.span_shares is not None:
-            parse_span_shares(self.span_shares)
+        if (
+            type(self.sft_kl_weight) not in (int, float)
+            or not math.isfinite(float(self.sft_kl_weight))
+            or not (0.0 <= float(self.sft_kl_weight) <= 10.0)
+        ):
+            raise ValueError("sft_kl_weight must be a finite number in [0.0, 10.0]")
+        if type(self.sft_kl_topk) is not int or not (1 <= int(self.sft_kl_topk) <= 512):
+            raise ValueError("sft_kl_topk must be an integer in [1, 512]")
+        if float(self.sft_kl_weight) > 0.0:
+            if (
+                self.objective != "sft"
+                or self.backend not in ("auto", "mlx")
+                or self.train_full_suffix
+                or self.native_workspace is not None
+                or self.phone_gradient
+            ):
+                raise ValueError(
+                    "sft_kl_weight > 0 requires MLX LoRA SFT (--objective sft, no --train-full-suffix, "
+                    "no --native-workspace, and no --phone-gradient)"
+                )
         if type(self.export_sushi_fold) is not bool:
             raise ValueError("export_sushi_fold must be boolean")
         for bfield in (
@@ -1100,12 +1378,23 @@ class RunConfig:
             )
         if self.rank_teleport and (self.train_full_suffix or self.lora_rank < 1):
             raise ValueError("rank_teleport requires positive-rank LoRA adapters (not train_full_suffix or rank=0)")
+        if self.train_full_suffix:
+            from .backends import resolve_backend_name
+
+            if resolve_backend_name(self.backend) == "torch":
+                raise ValueError("Torch cannot checkpoint train_full_suffix; use LoRA instead")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RunConfig":
+        cfg = cls(**cls._parse_fields(data))
+        cfg.validate()
+        return cfg
+
+    @classmethod
+    def _parse_fields(cls, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise ValueError("RunConfig data must be a mapping/dictionary")
         raw = dict(data)
@@ -1128,13 +1417,9 @@ class RunConfig:
         if unknown:
             raise ValueError(f"Unknown RunConfig field(s): {', '.join(unknown)}")
 
-        cfg = cls(
-            **raw,
-            cache=CacheConfig(**cache_dict),
-            eval=EvalConfig(**eval_dict),
-        )
-        cfg.validate()
-        return cfg
+        raw["cache"] = CacheConfig(**cache_dict)
+        raw["eval"] = EvalConfig(**eval_dict)
+        return raw
 
     def save(self, path: str | Path) -> Path:
         p = Path(path).expanduser()
@@ -1147,11 +1432,18 @@ class RunConfig:
         return p
 
     @classmethod
-    def load(cls, path: str | Path) -> "RunConfig":
+    def load_fields(cls, path: str | Path) -> dict[str, Any]:
+        """Check file structure and field names; CLI overrides precede cross-field validation."""
         p = Path(path).expanduser()
         text = p.read_text()
         if p.suffix.lower() in (".yaml", ".yml"):
             data = yaml.safe_load(text)
         else:
             data = json.loads(text)
-        return cls.from_dict(data)
+        return cls._parse_fields(data)
+
+    @classmethod
+    def load(cls, path: str | Path) -> "RunConfig":
+        cfg = cls(**cls.load_fields(path))
+        cfg.validate()
+        return cfg

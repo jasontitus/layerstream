@@ -16,7 +16,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import datasets
+from . import datasets, verify
 from .data import _read_raw_records
 from .supervisor import read_run_snapshot
 from .telemetry import json_file
@@ -735,8 +735,32 @@ def _promote(supervisor, body):
         if body["previous"] != index["active"].get(model):
             raise ValueError("The active version changed. Refresh and review it first.")
         fmt = body["format"]
+        cross_format_inspection = None
         if summary["heldout"] and summary["heldout"]["format"] != fmt:
-            raise ValueError("Independent scoring only verifies the native adapter format")
+            if fmt == "sushi" and (run / "export_manifest.json").is_file():
+                raw_model = snap.get("config", {}).get("model", "")
+                cand_model = (
+                    (supervisor.workspace_dir / Path(raw_model).expanduser())
+                    if isinstance(raw_model, str) and raw_model
+                    else None
+                )
+                try:
+                    cross_format_inspection = verify.inspect_export(
+                        run,
+                        model_dir=cand_model if (cand_model and cand_model.exists()) else None,
+                    )
+                except (FileNotFoundError, ValueError, TypeError, KeyError, OSError) as exc:
+                    raise ValueError(
+                        "Independent scoring only verifies the native adapter format "
+                        "(no verified sushi_compatible Qwen4 export)"
+                    ) from exc
+                if cross_format_inspection.get("sushi_compatible") is not True:
+                    raise ValueError(
+                        "Independent scoring only verifies the native adapter format "
+                        "(adapter is not sushi_compatible for Qwen4 --lora)"
+                    )
+            else:
+                raise ValueError("Independent scoring only verifies the native adapter format")
         artifact = _adapter(run, fmt)
         manifest = json_file(run / "MANIFEST.json", {})
         cache = snap["config"].get("cache", {}).get("cache_dir")
@@ -759,8 +783,22 @@ def _promote(supervisor, body):
                     raise ValueError("Export changed during registration")
             if not isinstance(json_file(folder / "adapter_config.json"), dict):
                 raise ValueError("Invalid adapter configuration")
-            if summary["heldout"] and summary["heldout"]["sha256"] != hashes[artifact.name]:
-                raise ValueError("Adapter differs from the held-out evaluation")
+            if summary["heldout"]:
+                if cross_format_inspection is not None:
+                    held_fmt = summary["heldout"]["format"]
+                    if held_fmt not in FORMATS:
+                        raise ValueError("Unsupported held-out adapter format")
+                    held_dir, held_file = FORMATS[held_fmt]
+                    exp_files = cross_format_inspection["sha256"]
+                    if (
+                        not isinstance(exp_files, dict)
+                        or summary["heldout"]["sha256"] != exp_files.get(f"{held_dir}/{held_file}")
+                        or hashes[artifact.name]
+                        != exp_files.get("sushi_adapter/adapter.safetensors")
+                    ):
+                        raise ValueError("Adapter differs from the held-out evaluation")
+                elif summary["heldout"]["sha256"] != hashes[artifact.name]:
+                    raise ValueError("Adapter differs from the held-out evaluation")
             status = json_file(run / "status.json", {})
             if (status.get("updated_at"), status.get("state"), status.get("step")) != (
                 snap["status"].get("updated_at"),

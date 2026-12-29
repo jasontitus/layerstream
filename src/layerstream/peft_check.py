@@ -9,7 +9,7 @@ import psutil
 
 from .config import RunConfig
 from .data import SimpleTokenizerAdapter, prepare_dataset
-from .datasets import question_bank
+from .datasets import matches_question_bank
 from .verify import inspect_export
 
 
@@ -45,7 +45,7 @@ def verify_peft_cpu(directory: Path) -> dict:
     if not rows or len(rows) != expected["num_evaluated"]:
         raise ValueError("Validation rows missing")
     bank = directory / "questions.json"
-    if bank.is_file() and json.loads(bank.read_text())["id"] != question_bank([], rows[:32])["id"]:
+    if bank.is_file() and not matches_question_bank(json.loads(bank.read_text()), rows[:32]):
         raise ValueError("Validation questions changed since training")
     # Allow room for conversion to FP32, dense attention and a vocabulary-sized logit buffer.
     length = max(x.seq_len for x in rows)

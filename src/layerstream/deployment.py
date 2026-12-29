@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 
 from . import lab
-from .config import RunConfig
+from .config import QWEN4_MODEL_TYPES, QWEN4_SUSHI_LORA_TARGETS, RunConfig
 from .telemetry import json_file
 from .verify import inspect_export
 
@@ -46,6 +46,11 @@ def flags(binary):
         )
     except subprocess.TimeoutExpired as e:
         raise ValueError("Runner help timed out") from e
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"Runner `{binary} --help` failed with exit code {proc.returncode}: "
+            f"{(proc.stderr or proc.stdout).strip()[:400]}"
+        )
     return set(re.findall(r"(?<![\w-])--[a-z0-9][a-z0-9-]*", proc.stdout + proc.stderr))
 
 
@@ -158,11 +163,13 @@ def plan(sup, body):
         raise ValueError("Choose a finished run")
     cfg = RunConfig.load(run / "run_config.json")
     model = local(sup, body.get("gguf") if name == "llamacpp" else cfg.model)
+    available = flags(binary)
     folder = run / "exported_adapters"
     adapter = None
     hashes = {}
     release = None
     inspection = None
+    active_sushi_cfg = None
     if name == "llamacpp":
         if not model.is_file() or model.suffix.lower() != ".gguf":
             raise ValueError("Choose the model GGUF")
@@ -179,19 +186,79 @@ def plan(sup, body):
         if cfg.objective != "sft" or cfg.train_full_suffix:
             raise ValueError("Automatic adapter launch supports standard LoRA SFT")
         if name == "sushi":
-            adapter = folder / "deepseek"
-            if source != "final" or not (adapter / "adapter_config.json").is_file():
-                raise ValueError(
-                    "This Sushi profile needs a native DeepSeek layer-39 export. Generic LayerStream exports are not Sushi loop adapters."
-                )
-            inspection = inspect_export(run, model_dir=model)
-            if inspection.get("layout") != "sushi_stq":
-                raise ValueError("This Sushi profile requires a matching DeepSeek STQ export")
-            if not all(
-                (model / f"engram-model-000{x}-of-00048.safetensors").is_file() for x in (47, 48)
-            ):
-                raise ValueError("Full Sushi generation needs both Engram containers")
-            filename = "adapter.safetensors"
+            deepseek_dir = folder / "deepseek"
+            if (deepseek_dir / "adapter_config.json").is_file():
+                if source != "final":
+                    raise ValueError(
+                        "This Sushi profile needs a native DeepSeek layer-39 final export."
+                    )
+                adapter = deepseek_dir
+                inspection = inspect_export(run, model_dir=model)
+                if inspection.get("layout") != "sushi_stq":
+                    raise ValueError("This Sushi profile requires a matching DeepSeek STQ export")
+                if not all(
+                    (model / f"engram-model-000{x}-of-00048.safetensors").is_file() for x in (47, 48)
+                ):
+                    raise ValueError("Full Sushi generation needs both Engram containers")
+                filename = "adapter.safetensors"
+            else:
+                if "--lora" not in available:
+                    raise ValueError(
+                        "This Sushi build does not advertise --lora. Upgrade Sushi or use built-in scoring."
+                    )
+                if not (model / "config.json").is_file():
+                    raise ValueError("Sushi --lora requires a local Qwen4 model directory with config.json")
+                raw_mcfg = json_file(model / "config.json", {})
+                if not isinstance(raw_mcfg, dict):
+                    raise ValueError("Invalid base model config.json")
+                mt = str(
+                    raw_mcfg.get("text_config", raw_mcfg).get(
+                        "model_type", raw_mcfg.get("model_type", "")
+                    )
+                ).strip().lower()
+                if not (mt in QWEN4_MODEL_TYPES or mt.startswith("qwen4")):
+                    raise ValueError(
+                        "This Sushi profile needs a Qwen4 --lora export or a native DeepSeek layer-39 export."
+                    )
+                if source == "final":
+                    adapter = folder / "sushi_adapter"
+                    if not (adapter / "adapter_config.json").is_file():
+                        raise ValueError(
+                            "This Sushi profile needs a Qwen4 sushi_adapter export or a native DeepSeek layer-39 export."
+                        )
+                    inspection = inspect_export(run, model_dir=model)
+                    if inspection.get("sushi_compatible") is not True:
+                        raise ValueError(
+                            "This Qwen4 adapter contains projections or settings not supported by Sushi --lora. Use built-in scoring."
+                        )
+                    filename = "adapter.safetensors"
+                else:
+                    root = lab._folder(sup)
+                    release = lab._release(root, lab._index(root)["active"].get(cfg.model))
+                    if release["model"] != cfg.model or release["format"] != "sushi":
+                        raise ValueError("Incompatible promoted adapter format")
+                    adapter = Path(release["path"])
+                    filename = lab.FORMATS["sushi"][1]
+                    active_sushi_cfg = json_file(adapter / "adapter_config.json")
+                    if (
+                        not isinstance(active_sushi_cfg, dict)
+                        or "loop" in active_sushi_cfg
+                        or active_sushi_cfg.get("format")
+                        not in ("layerstream-sushi-wide1", "sushi-qwen4-lora-v1")
+                        or active_sushi_cfg.get("base_model") != cfg.model
+                        or active_sushi_cfg.get("sushi_compatible") is not True
+                        or active_sushi_cfg.get("unsupported_sushi_targets")
+                        or not isinstance(active_sushi_cfg.get("adapter_sha256"), str)
+                        or not isinstance(active_sushi_cfg.get("targets"), list)
+                        or not active_sushi_cfg.get("targets")
+                        or any(
+                            t not in QWEN4_SUSHI_LORA_TARGETS
+                            for t in active_sushi_cfg.get("targets", [])
+                        )
+                    ):
+                        raise ValueError(
+                            "Promoted Sushi adapter is not compatible with Qwen4 --lora"
+                        )
         else:
             if cfg.quant_mode in ("stq_175", "stq_270", "stq_4"):
                 raise ValueError(
@@ -222,20 +289,22 @@ def plan(sup, body):
             hashes[key] = lab._sha(path)
         if release and hashes != release["sha256"]:
             raise ValueError("Promoted adapter changed")
+        if active_sushi_cfg is not None and active_sushi_cfg.get("adapter_sha256") != hashes[filename]:
+            raise ValueError("Promoted Sushi adapter checksum mismatch")
         if inspection:
             expected = inspection["sha256"]
-            if name == "sushi":
+            if isinstance(expected, str):
                 matches = hashes[filename] == expected
             else:
                 matches = all(
-                    expected[f"{adapter.name}/{key}"] == value for key, value in hashes.items()
+                    expected.get(f"{adapter.name}/{key}") == value for key, value in hashes.items()
                 )
             if not matches:
                 raise ValueError("Adapter changed during inspection. Preview again.")
     argv = command(
         name,
         binary,
-        flags(binary),
+        available,
         model,
         adapter,
         port,

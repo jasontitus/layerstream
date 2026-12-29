@@ -53,6 +53,10 @@ ALLOWED_DOMAINS: frozenset[str] = frozenset({
     "metal3_msl",
     "metal4_mpp_msl",
     "metal4_1_nax_msl",
+    "coreml_mil_ane",
+    "aneforge_e5rt_ane",
+    "objc_iosurface_ane",
+    "hybrid_metal_ane",
     "c11",
     "cpp20",
     "rust_safe",
@@ -69,6 +73,8 @@ ALLOWED_ARCH_TAGS: frozenset[str] = frozenset({
     "apple9_10_metal4_0",
     "apple10_m5_metal4_g16",
     "apple10_m5_metal4_1_nax",
+    "apple_ane_h13_h17",
+    "apple_hybrid_gpu_ane",
     "arm64_neon_amx",
     "x86_64_avx2_avx512",
     "cuda_sm80_sm90",
@@ -225,6 +231,8 @@ KNOWN_PERMISSIVE_REPO_LICENSES: dict[str, str] = {
     "ericlbuehler/mistral.rs": "MIT",
     "anemll/anemll-forge": "MIT",
     "anemll-forge": "MIT",
+    "sbryngelson/aneforge": "MIT",
+    "aneforge": "MIT",
     "huggingface/candle": "Apache-2.0",
     "vllm-project/vllm": "Apache-2.0",
 }
@@ -309,6 +317,37 @@ SEALED_EVAL_IDS: frozenset[str] = frozenset({
     "hld_cpu_c11_planar_f16_to_interleaved_f32", "eval_unpack_planar_f16_rows",
     "hld_cpu_rust_safe_sym_i8_gs16_kv_pack", "eval_pack_kv_sym_i8_gs16",
     "hld_cpu_cpp20_top2_margin_gate_scan", "eval_top2_logit_margin_gate",
+    # Sealed holdout_ane_hybrid_8 (8 tasks + 8 primary function/kernel symbols)
+    "ho_ane_01_conv1x1_gated_glu_block", "eval_ane_mil_gated_glu_bchw",
+    "ho_ane_02_chunked_proj_18432_sram", "eval_ane_mil_sram_split_head",
+    "ho_ane_03_fp16_layernorm_silu_subnormal", "eval_ane_mil_safe_norm_softplus",
+    "ho_ane_04_vision_patch_dwsep_conv2d", "eval_ane_mil_dwsep_patch_stem",
+    "ho_ane_05_python_batch_mlp_coreml_offload", "eval_py_ane_batched_ffn",
+    "ho_ane_06_c11_spectral_conv_stem_ane", "eval_c_ane_spectral_conv_stem",
+    "ho_ane_07_hybrid_iosurface_pack_resadd_metal", "eval_hybrid_iosurface_pack_resadd",
+    "ho_ane_08_antitrap_s1_narrow_decode_gemv", "eval_s1_decode_gemv_placement",
+    # Sealed holdout_universal_hybrid_8 (8 tasks + primary function/kernel symbols)
+    "ho_univ_01_adaptive_wide_logit_filter_20480", "eval_univ_mil_wide_20480_head",
+    "ho_univ_02_m1_safe_phase_mod_conv_block", "eval_univ_mil_phase_conv_block",
+    "ho_univ_03_apple7_l1_safe_10bit_hdr_lut_metal", "eval_hdr10_lut_cross_gain",
+    "ho_univ_04_concurrent_iosurface_ane_gpu_dual_stream_objc", "eval_hybrid_iosurface_ane_gpu_step",
+    "ho_univ_05_runtime_gated_thread_ratio_stencil_objc", "eval_adaptive_cross5_multi_silicon",
+    "ho_univ_06_ane_suggest_strict_universal_candidate",
+    "ho_univ_07_dual_path_metal4_nax_and_apple7_simdgroup", "dual_silicon_proj_bias_silu",
+    "ho_univ_08_multi_silicon_scope_and_hybrid_router", "plan_multi_silicon_workloads",
+    # Sealed holdout_cpu_xray_embedded_12 (12 tasks + 12 primary C11 function symbols)
+    "emb_rpi3_01_rgb565_luma", "rgb565_bt601_luma_sum",
+    "emb_rpi3_02_sat_step_filter", "zigzag_sat_gain2_u8",
+    "emb_rpi3_03_fir3_grad_energy", "fir3_laplacian_abs_sum",
+    "emb_rpi5_04_fir4_udot_corr", "sensor_fir4_weighted_dot",
+    "emb_rpi5_05_ternary_quant", "ternary_level_map_u8",
+    "emb_rpi5_06_block16_half_sad", "block16_half_swap_sad",
+    "emb_esp32_07_q16_tone_curve", "sensor_quad_tone_q16_sum",
+    "emb_esp32_08_bcd_pack_div10", "clamp99_to_bcd_u8",
+    "emb_esp32_09_poly_crc8_stream", "reflected_crc8_8c_stream",
+    "emb_swar_10_ascii_upper", "ascii_upper_copy_u8",
+    "emb_swar_11_morton2d_tile", "morton2d_nibble_code_sum",
+    "emb_swar_12_sparse_zero_sign", "count_zero_plus_2x_highbit",
 })
 
 _PERF_COMMIT_RE = re.compile(
@@ -317,7 +356,8 @@ _PERF_COMMIT_RE = re.compile(
 )
 
 _BOILERPLATE_LINES_RE = re.compile(
-    r"^\s*(?:#include\s+<[^>]+>|using\s+namespace\s+(?:metal|mpp::tensor_ops)\s*;)\s*$",
+    r"^\s*@mb\.program\s*\(\s*input_specs\s*=[\s\S]*?\)\s*$"
+    r"|^\s*(?:#(?:include|import)\s+<[^>]+>|using\s+namespace\s+(?:metal|mpp::tensor_ops)\s*;|import\s+(?:numpy|coremltools|aneforge)[^\n]*|from\s+(?:coremltools|aneforge)[^\n]*|@mb\.program\s*\(?|input_specs\s*=\s*\[mb\.TensorSpec[^\n]*|opset_version\s*=\s*ct\.target\.[A-Za-z0-9_]+\s*,?)\s*$",
     re.MULTILINE,
 )
 
@@ -534,15 +574,21 @@ class XRayOptimizationRecord:
         )
         think_text = "\n".join([arch_line, diag_line, "Optimization Plan:", *steps_lines, safety_line])
 
-        lang_fence = "metal" if "metal" in self.domain else (
-            "rust" if self.domain == "rust_safe" else (
-                "zig" if self.domain == "zig" else (
-                    "python" if self.domain == "python" else (
-                        "cpp" if self.domain in ("cpp20", "cuda") else "c"
+        if self.domain == "hybrid_metal_ane":
+            cs = self.champion_code.lstrip()
+            lang_fence = "objc" if "#import" in cs[:240] else ("python" if cs.startswith(("import ", "from ", "def ")) else "metal")
+        else:
+            lang_fence = "metal" if self.domain in ("metal3_msl", "metal4_mpp_msl", "metal4_1_nax_msl") else (
+                "rust" if self.domain == "rust_safe" else (
+                    "zig" if self.domain == "zig" else (
+                        "python" if self.domain in ("python", "coreml_mil_ane", "aneforge_e5rt_ane") else (
+                            "objc" if self.domain == "objc_iosurface_ane" else (
+                                "cpp" if self.domain in ("cpp20", "cuda") else "c"
+                            )
+                        )
                     )
                 )
             )
-        )
         ans_parts = [f"```{lang_fence}\n{self.champion_code.strip()}\n```"]
         if self.champion_dispatch:
             ans_parts.append(f"```json\n{json.dumps(self.champion_dispatch, indent=2, sort_keys=True)}\n```")
@@ -567,15 +613,21 @@ class XRayOptimizationRecord:
             return None
         d0 = drafts[0]
         think_txt, ans_txt = self.render_concise_think_and_answer()
-        lang_fence = "metal" if "metal" in self.domain else (
-            "rust" if self.domain == "rust_safe" else (
-                "zig" if self.domain == "zig" else (
-                    "python" if self.domain == "python" else (
-                        "cpp" if self.domain in ("cpp20", "cuda") else "c"
+        if self.domain == "hybrid_metal_ane":
+            cs = d0.code.lstrip()
+            lang_fence = "objc" if "#import" in cs[:240] else ("python" if cs.startswith(("import ", "from ", "def ")) else "metal")
+        else:
+            lang_fence = "metal" if self.domain in ("metal3_msl", "metal4_mpp_msl", "metal4_1_nax_msl") else (
+                "rust" if self.domain == "rust_safe" else (
+                    "zig" if self.domain == "zig" else (
+                        "python" if self.domain in ("python", "coreml_mil_ane", "aneforge_e5rt_ane") else (
+                            "objc" if self.domain == "objc_iosurface_ane" else (
+                                "cpp" if self.domain in ("cpp20", "cuda") else "c"
+                            )
+                        )
                     )
                 )
             )
-        )
         t1_ans = f"```{lang_fence}\n{d0.code.strip()}\n```"
         if d0.dispatch_or_flags:
             t1_ans += f"\n\n```json\n{json.dumps(d0.dispatch_or_flags, sort_keys=True)}\n```"

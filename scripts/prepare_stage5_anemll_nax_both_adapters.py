@@ -77,20 +77,22 @@ def assert_local_endpoint_only(api_base: str, *, allow_paid_cloud: bool = False)
     """Fail closed on external paid cloud URLs unless `--allow-paid-cloud` is explicitly passed after user approval."""
     if not api_base:
         return
+    import ipaddress
     parsed = urllib.parse.urlparse(api_base)
-    host = (parsed.hostname or "").lower()
-    is_local = (
-        host in ("127.0.0.1", "localhost", "::1")
-        or host.endswith(".local")
-        or host.startswith("192.168.")
-        or host.startswith("10.")
-        or (
-            host.startswith("172.")
-            and len(host.split(".")) == 4
-            and host.split(".")[1].isdigit()
-            and 16 <= int(host.split(".")[1]) <= 31
-        )
-    )
+    if parsed.scheme not in ("http", "https"):
+        raise RuntimeError(f"ZERO-SPEND GUARD BLOCKED unsupported URL scheme in {api_base!r}")
+    host = (parsed.hostname or "").strip("[]").lower()
+    is_local = False
+    if host == "localhost":
+        is_local = True
+    elif re.fullmatch(r"[a-z][a-z0-9-]*(?:\.[a-z0-9-]+)*\.local", host):
+        is_local = True
+    else:
+        try:
+            ip = ipaddress.ip_address(host)
+            is_local = bool(ip.is_loopback or ip.is_private)
+        except ValueError:
+            is_local = False
     if not is_local and not allow_paid_cloud:
         raise RuntimeError(
             f"ZERO-SPEND GUARD BLOCKED external endpoint {api_base!r}: pass a local/LAN Sushi or mlx-serve URL "

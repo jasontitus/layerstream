@@ -18,7 +18,7 @@ from .eval_guard import Guard, words
 from .evaluator import run_external_engine_evaluation
 from .quant_cache import PackedBoundaryCache
 from .telemetry import Sampler, json_file
-from .trainer import _atomic_write_json, _cache_access, _check_local_weights
+from .trainer import _atomic_write_json, _cache_access, _cache_binding
 
 
 def checkpoints(run):
@@ -345,7 +345,7 @@ def evaluate(run, job, request, update, sampler):
         raise ValueError("No evaluation rows within the sequence limit")
     k = cfg.boundary_layer
     # Reuse only cache rows whose model, boundary and token ids match.
-    folder = Path(cfg.cache.cache_dir)
+    folder = Path(cfg.cache.cache_dir).expanduser()
     if test:
         folder = run / (
             "test_boundaries"
@@ -365,19 +365,13 @@ def evaluate(run, job, request, update, sampler):
         with _cache_access(folder, not test):
             cache = PackedBoundaryCache(
                 folder,
-                dict(
-                    backend_family="hf-causal-lm",
-                    boundary_layer=k,
-                    hidden_size=b.spec.hidden_size,
-                    model_sha256=b.streamer.identity_sha256(k),
-                ),
+                _cache_binding(b, k, folder, allow_write=bool(test)),
+                require_cache=not test,
                 cache_dtype=cfg.cache.cache_dtype,
                 group_size=cfg.cache.group_size,
                 stem_ram_cache_gb=0,
                 disk_quota_gb=cfg.cache.disk_quota_gb,
             )
-            if Path(cfg.model).is_dir() and (test or (folder / "source_files.json").exists()):
-                _check_local_weights(cache, b.streamer)
             if test:
                 sampler.phase = "precache"
                 b.precache_prefix(

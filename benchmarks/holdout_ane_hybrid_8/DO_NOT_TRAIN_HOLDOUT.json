@@ -1,0 +1,6 @@
+{
+  "benchmark_holdout_do_not_train": true,
+  "suite": "holdout_ane_hybrid_8",
+  "task_count": 8,
+  "policy": "SEALED_EVALUATION_BENCHMARK_NEVER_INGEST_INTO_SFT_RFT_DPO_OR_PRECACHE"
+}

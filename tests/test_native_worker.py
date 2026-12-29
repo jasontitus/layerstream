@@ -131,7 +131,13 @@ def test_trial_roundtrip_is_strict_and_uses_only_local_config(tmp_path, monkeypa
     (root / "local").mkdir()
     config_path = root / "local/config.json"
     config_path.write_text('{"hidden_size":1,"hc_count":2}')
-    identity = dict(format=CACHE_FORMAT_VERSION, binding=dict(hidden_size=1, boundary_layer=1))
+    files = {"local.safetensors": "c" * 64}
+    identity = dict(
+        format=CACHE_FORMAT_VERSION,
+        binding=dict(hidden_size=1, boundary_layer=1, source_sha256=trainer._sha(files)),
+    )
+    (cache / ".writer.lock").touch()
+    (cache / "source_files.json").write_bytes(worker._json(files))
     (cache / "binding.json").write_bytes(worker._json(identity))
     keys = ["a" * 64, "b" * 64]
     entries = {}

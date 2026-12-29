@@ -18,7 +18,7 @@ from .config import RunConfig
 from .quant_cache import discover_caches, purge_cache_dir
 from .studio_eval import checkpoints
 from .telemetry import LIVE, Journal, history, json_file
-from .trainer import _atomic_write_json
+from .trainer import _atomic_write_json, resume_preflight
 
 
 def _worker_env() -> dict[str, str]:
@@ -299,10 +299,13 @@ class JobSupervisor:
                 saved = checkpoints(run)
                 if not saved or cfg.steps <= saved[-1]["step"]:
                     raise ValueError("Resume requires a checkpoint and a higher target step")
-            cfg.validate()
             if node != "local":
+                cfg.validate()
+                if resume:
+                    resume_preflight(cfg)
                 return dispatch(self.workspace_dir, node, cfg, resume)
             if not resume:
+                cfg.validate()
                 run.mkdir()
             return self.launch_run(cfg, resume=resume)
 
@@ -486,7 +489,6 @@ class JobSupervisor:
             if not out_dir.is_absolute():
                 out_dir = (self.workspace_dir / out_dir).resolve()
             config.output_dir = str(out_dir)
-            out_dir.mkdir(parents=True, exist_ok=True)
 
             existing_status = out_dir / "status.json"
             if existing_status.is_file():
@@ -494,6 +496,9 @@ class JobSupervisor:
                 if st.get("state") in ("running", "initializing") and _pid_alive(st.get("pid")):
                     raise RuntimeError(f"Run at {out_dir} is already active (PID {st.get('pid')})")
 
+            if resume:
+                config.validate()
+                resume_preflight(config)
             cfg_path = config.save(out_dir / "run_config.json")
             init_status = dict(
                 state="initializing",

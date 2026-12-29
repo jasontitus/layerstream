@@ -11,19 +11,28 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import deepseek_data
-from .config import VALID_OBJECTIVES
+from .config import VALID_OBJECTIVES, text_model_type
 from .data import (
+    IGNORE_INDEX,
     SimpleTokenizerAdapter,
+    TokenizedExample,
+    _check_pair_prompt,
     _ByteFallbackTokenizer,
     _extract_sft_pair,
     _read_raw_records,
     prepare_dataset,
     tokenize_records,
 )
+from .loss import ordered_pairs, shifted_span_tags
+from .quant_cache import token_row_key
 from .telemetry import json_file
 
 SPLITS = ("train", "val", "test")
 LIMIT = 4 * 1024 * 1024
+METRICS = (
+    "nll", "nll_sum", "supervised_tokens", "dpo_score", "dpo_anchor_nll",
+    "code_nll", "code_head_nll", "code_top1_miss", "exact",
+)
 
 
 def digest(value):
@@ -132,8 +141,10 @@ def _check_row(row, objective):
 def _encoder(workspace, model, objective):
     local = workspace / Path(model).expanduser()
     raw = json_file(local / "config.json", {})
-    cfg = raw.get("text_config", raw)
-    kind = str(cfg.get("model_type", raw.get("model_type", "")))
+    cfg = raw.get("text_config") or raw
+    kind = text_model_type(raw)
+    if kind.startswith("deepseek_v41") and objective == "dpo":
+        raise ValueError("DPO is unsupported by the native DeepSeek V4.1 STQ trainer")
     if kind.startswith("deepseek_v41") and cfg.get("num_hidden_layers") == 40:
         if objective != "sft":
             raise ValueError("DeepSeek V4.1 Flash 1017 requires SFT")
@@ -410,29 +421,103 @@ def review(workspace, body, save=False):
         return open_version(workspace, version)["info"]
 
 
+def row_key(ex: TokenizedExample) -> str:
+    """Versioned identity of the scored row, independent of split and file position."""
+    role = "sft"
+    if getattr(ex, "pair_id", None) is not None:
+        role = "chosen" if ex.is_chosen else "rejected"
+    renderer = deepseek_data.ENCODING if isinstance(ex, deepseek_data.Example) else getattr(ex, "renderer", "generic-v2")
+    mask = getattr(ex, "span_mask", None)
+    end = getattr(ex, "think_end_ids", ())
+    # Native evaluation can supply only the content-addressed input key. With
+    # tokenized rows hash the actual IDs, even if a caller reused a stale key.
+    inputs = token_row_key(ex.input_ids) if hasattr(ex, "input_ids") else ex.cache_key
+    metadata = (
+        "row-v2", METRICS, renderer, role, inputs, token_row_key(ex.labels),
+        mask is not None, end, getattr(ex, "eos_ids", ()),
+    )
+    h = hashlib.sha256(json.dumps(metadata, separators=(",", ":")).encode())
+    h.update(shifted_span_tags(ex.labels, mask, end))
+    return h.hexdigest()
+
+
+def pair_key(chosen: TokenizedExample, rejected: TokenizedExample) -> str:
+    """One attribution unit per ordered preference, even when the gold response repeats."""
+    return digest("pair-v2:" + row_key(chosen) + row_key(rejected))
+
+
+def validation_pairs(examples):
+    """Validate held-out preferences, including those beyond the evaluation cap."""
+    ids, keys = set(), set()
+    for chosen, rejected in ordered_pairs(examples):
+        _check_pair_prompt(chosen, rejected)
+        key = pair_key(chosen, rejected)
+        if chosen.pair_id in ids or key in keys:
+            raise ValueError("Duplicate DPO validation pair or pair_id")
+        ids.add(chosen.pair_id)
+        keys.add(key)
+        yield chosen, rejected, key
+
+
+def _prompt_key(ex):
+    first = next(i for i, label in enumerate(ex.labels) if label != IGNORE_INDEX)
+    return token_row_key(ex.input_ids[:first])
+
+
 def question_bank(train, questions):
-    """Tie traces to exact token sequences and masks. Store display text only once."""
-
-    def key(ex):
-        first = next(i for i, label in enumerate(ex.labels) if label != -100)
-        return digest(f"{ex.cache_key}:{first}")
-
-    def identity(ex):
-        return ex.prompt_text.strip() or ex.cache_key
-
-    seen = {identity(ex) for ex in train}
-    rows = [
-        dict(
-            id=key(ex),
-            prompt=ex.prompt_text[:2000],
-            answer=ex.response_text[:600],
-            overlap=identity(ex) in seen,
-        )
-        for ex in questions
-    ]
+    """Store one prompt and chosen answer per question, bound to both scored DPO rows."""
+    dpo = any(getattr(ex, "pair_id", None) is not None for split in (questions, train) for ex in split)
+    if dpo:
+        train_pairs = ordered_pairs(train) if train else []
+        seen = set()
+        seen_tokens = set()
+        train_ids = [] if len(train_pairs) <= 10000 else None
+        for c, r in train_pairs:
+            _check_pair_prompt(c, r)
+            seen.add(c.prompt_text.strip())
+            seen_tokens.add(_prompt_key(c))
+            if train_ids is not None:
+                train_ids.append(pair_key(c, r)[:24])
+        rows = []
+        for c, _, key in validation_pairs(questions):
+            rows.append(dict(
+                id=key, pair_id=c.pair_id, example_id=c.example_id,
+                prompt=c.prompt_text[:2000], answer=c.response_text[:600],
+                overlap=c.prompt_text.strip() in seen or _prompt_key(c) in seen_tokens,
+            ))
+        train_count = len(train_pairs)
+    else:
+        seen = {ex.prompt_text.strip() or ex.cache_key for ex in train}
+        rows = [
+            dict(
+                id=row_key(ex), example_id=getattr(ex, "example_id", ex.cache_key),
+                prompt=ex.prompt_text[:2000],
+                answer=ex.response_text[:600],
+                overlap=(ex.prompt_text.strip() or ex.cache_key) in seen,
+            )
+            for ex in questions
+        ]
+        train_count = len(train)
+        train_ids = [row_key(ex)[:24] for ex in train] if train_count <= 10000 else None
     return dict(
+        version=2,
         id=digest("".join(x["id"] for x in rows)),
         rows=rows,
-        train_count=len(train),
-        train_ids=[key(ex)[:24] for ex in train] if len(train) <= 10000 else None,
+        train_count=train_count,
+        train_ids=train_ids,
     )
+
+
+def matches_question_bank(recorded, rows) -> bool:
+    """Use the historical first-target digest only for unversioned SFT exports."""
+    if "version" not in recorded:
+        if any(getattr(ex, "pair_id", None) is not None for ex in rows):
+            return False
+        keys = []
+        for ex in rows:
+            first = next((i for i, label in enumerate(ex.labels) if label != IGNORE_INDEX), None)
+            if first is None:
+                return False
+            keys.append(digest(f"{ex.cache_key}:{first}"))
+        return recorded.get("id") == digest("".join(keys))
+    return recorded["version"] == 2 and recorded.get("id") == question_bank([], rows)["id"]

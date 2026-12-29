@@ -3,6 +3,9 @@
 // - Linux x86_64 / arm64:  AVX2 / NEON + POSIX pthreads + /proc/meminfo + C11 tiled GEMM
 // Compiled with -O3 -fno-fast-math -ffp-contract=off for 0-bit-diff IEEE-754 RNE parity.
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #if !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
 #endif

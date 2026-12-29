@@ -55,6 +55,7 @@ eval = [
 
 [project.scripts]
 layerstream = "layerstream.cli:main"
+xray-autopilot = "layerstream.autopilot.cli:main"
 
 [dependency-groups]
 dev = [

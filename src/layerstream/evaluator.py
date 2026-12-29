@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from .backends.base import StreamingBackend
 from .config import RunConfig
 from .data import SimpleTokenizerAdapter, TokenizedExample
+from .datasets import validation_pairs
 from .quant_cache import PackedBoundaryCache
 
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
@@ -73,22 +74,28 @@ def build_engine_launch_commands(
     from .optimizations import validate_tensor_parallel_size
 
     validate_tensor_parallel_size(tp_size)
-    if export_manifest.get("deepseek") or config.quant_mode in ("stq_175", "stq_270"):
-        return (
-            {
-                "layerstream_rescore": f"layerstream eval {shlex.quote(config.output_dir)} --engine builtin --fresh"
-            }
-            if export_manifest.get("deepseek")
-            else {}
-        )
-    if export_manifest.get("native_text_adapter"):
-        if config.objective == "sft" and not config.train_full_suffix:
-            return {"layerstream_verify": f"layerstream verify {shlex.quote(config.output_dir)}"}
-        return {}
+    if export_manifest.get("deepseek"):
+        return {
+            "layerstream_rescore": f"layerstream eval {shlex.quote(config.output_dir)} --engine builtin --fresh"
+        }
     peft_dir = export_manifest.get("peft_dir", "<export>/peft")
     mlx_dir = export_manifest.get("mlx_adapter_dir", "<export>/mlx_adapter")
     sushi_dir = export_manifest.get("sushi_adapter_dir", "<export>/sushi_adapter")
     model = config.model
+    if export_manifest.get("native_text_adapter"):
+        if config.objective == "sft" and not config.train_full_suffix:
+            cmds = {
+                "layerstream_verify": f"layerstream verify {shlex.quote(config.output_dir)}"
+            }
+            if export_manifest.get("sushi_compatible"):
+                cmds["sushi"] = (
+                    f"sushi --serve --model {shlex.quote(model)} "
+                    f"--lora {shlex.quote(sushi_dir)} --port {port}"
+                )
+            return cmds
+        return {}
+    if config.quant_mode in ("stq_175", "stq_270"):
+        return {}
 
     # Single-quoted valid JSON compilation config unlocking FULL_DECODE_ONLY CUDA Graphs without TorchDynamo breaks!
     comp_cfg = '\'{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}\''
@@ -192,6 +199,21 @@ def _should_validate_upfront(u: Any) -> bool:
     )
 
 
+def validation_subset(
+    examples: list[TokenizedExample], objective: str, limit: int
+) -> list[TokenizedExample]:
+    """For DPO one validation sample is an ordered preference, not one continuation."""
+    if objective != "dpo":
+        return examples[:limit]
+    if limit < 1:
+        raise ValueError("DPO validation requires a positive pair limit")
+    subset = []
+    for chosen, rejected, _ in validation_pairs(examples):
+        if len(subset) < 2 * limit:
+            subset.extend((chosen, rejected))
+    return subset
+
+
 def run_builtin_evaluation(
     backend: StreamingBackend,
     tokenizer: SimpleTokenizerAdapter,
@@ -206,7 +228,7 @@ def run_builtin_evaluation(
     on_generation=None,
 ) -> dict[str, Any]:
     """Run paired Base vs. Adapter NLL/Perplexity (using shared-pass `evaluate_multi_depth_nll` + `stock_t1_cache`)."""
-    eval_subset = val_examples[: max(1, config.eval.max_eval_samples)]
+    eval_subset = validation_subset(val_examples, config.objective, max(1, config.eval.max_eval_samples))
     depth_sweep: dict[str, Any] = {}
     state_gain_t2: float | None = None
 

@@ -169,6 +169,13 @@ class TekkenV15Tokenizer:
         self.think_end_id: int | None = special_to_id.get("[/THINK]")
         self.model_settings_start_id: int | None = special_to_id.get("[MODEL_SETTINGS]")
         self.model_settings_end_id: int | None = special_to_id.get("[/MODEL_SETTINGS]")
+        # Structural tokens can be supervised (e.g. tool framing), but are not answer text.
+        self.template_ids = tuple(
+            tid for tid in (
+                self.eos_token_id, self.bos_token_id, self.think_start_id, self.think_end_id,
+                self.tool_calls_id, self.args_id, self.call_id_token_id,
+            ) if tid is not None
+        )
 
     def _special_id_or(self, token_str: str, fallback: int) -> int:
         tid = self._special_to_id.get(token_str)
@@ -532,6 +539,8 @@ class TekkenV15Tokenizer:
         *,
         reasoning_effort: str = "high",
         tools: Sequence[dict[str, Any]] | None = None,
+        dpo: bool = False,
+        allow_empty: bool = False,
     ) -> list[SpanPiece]:
         """Render `messages` into origin- and span-tagged byte pieces per `mistral5_chat.zig`."""
         level = "high" if not reasoning_effort else str(reasoning_effort)
@@ -566,6 +575,19 @@ class TekkenV15Tokenizer:
                 if not raw_reason:
                     raw_reason = m.get("reasoning")
                 reason, clean_content = split_assistant_thinking(content, raw_reason)
+                if dpo:
+                    # Only a single leading reasoning block has an unambiguous boundary.
+                    if any(
+                        tag in (reason or "") or tag in clean_content
+                        for tag in ("<think>", "</think>", "[THINK]", "[/THINK]")
+                    ):
+                        raise ValueError("Unexpected or nested think marker in DPO assistant message")
+                    if (
+                        idx == len(messages) - 1
+                        and not ((reason or "").strip() or clean_content.strip() or m.get("tool_calls"))
+                        and allow_empty is not True and m.get("allow_empty") is not True
+                    ):
+                        raise ValueError("Empty DPO assistant continuation; use allow_empty=True for length caps")
                 if reason:
                     any_assistant_has_reasoning = True
                 raw_calls = m.get("tool_calls") or []
@@ -634,7 +656,9 @@ class TekkenV15Tokenizer:
             elif role == "assistant":
                 explicit_sup = pm["supervise"]
                 reason = pm["reasoning_content"]
-                if explicit_sup is not None:
+                if dpo:
+                    supervise = idx == len(messages) - 1
+                elif explicit_sup is not None:
                     supervise = bool(explicit_sup)
                 elif reason:
                     supervise = True
@@ -675,6 +699,46 @@ class TekkenV15Tokenizer:
         pieces = self._build_chat_pieces(messages, reasoning_effort=reasoning_effort, tools=tools)
         return b"".join(p.data for p in pieces).decode("utf-8")
 
+    def _require_chat_tokens(self) -> None:
+        for req_name, req_id in (
+            ("<s>", self.bos_token_id),
+            ("</s>", self.eos_token_id),
+            ("[INST]", self.inst_start_id),
+            ("[/INST]", self.inst_end_id),
+            ("[SYSTEM_PROMPT]", self.system_start_id),
+            ("[/SYSTEM_PROMPT]", self.system_end_id),
+            ("[THINK]", self.think_start_id),
+            ("[/THINK]", self.think_end_id),
+            ("[MODEL_SETTINGS]", self.model_settings_start_id),
+            ("[/MODEL_SETTINGS]", self.model_settings_end_id),
+        ):
+            if req_id is None:
+                raise ValueError(f"Tokenizer is missing required Mistral 5 special token {req_name}")
+
+    def encode_chat_for_dpo(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        reasoning_effort: str = "high",
+        max_seq_len: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
+        allow_empty: bool = False,
+    ) -> dict[str, Any]:
+        """Supervise only the final assistant continuation, never a shorter historical turn."""
+        self._require_chat_tokens()
+        if not messages or not isinstance(messages[-1], dict) or messages[-1].get("role") != "assistant":
+            raise ValueError("DPO chat must end with an assistant continuation")
+        pieces = self._build_chat_pieces(
+            messages, reasoning_effort=reasoning_effort, tools=tools, dpo=True, allow_empty=allow_empty
+        )
+        ids, tags = self.encode_spans(pieces)
+        if max_seq_len is not None and len(ids) > max_seq_len:
+            raise ValueError(f"Encoded Mistral 5 chat sequence length {len(ids)} exceeds max_seq_len={max_seq_len}")
+        if not any(tag and tid not in self.template_ids for tid, tag in zip(ids, tags)):
+            if allow_empty is not True and messages[-1].get("allow_empty") is not True:
+                raise ValueError("Empty or template-only DPO assistant continuation")
+        return self._chat_encoding(ids, tags, reasoning_effort, False)
+
     def encode_chat_for_sft(
         self,
         messages: list[dict[str, Any]],
@@ -691,20 +755,7 @@ class TekkenV15Tokenizer:
         - `2`: `[/THINK]` stop-think token (`think_end_id == 35`)
         - `3`: post-`[/THINK]` answer / code / `[TOOL_CALLS]...[ARGS]...` + `</s>` (`eos_token_id == 2`)
         """
-        for req_name, req_id in (
-            ("<s>", self.bos_token_id),
-            ("</s>", self.eos_token_id),
-            ("[INST]", self.inst_start_id),
-            ("[/INST]", self.inst_end_id),
-            ("[SYSTEM_PROMPT]", self.system_start_id),
-            ("[/SYSTEM_PROMPT]", self.system_end_id),
-            ("[THINK]", self.think_start_id),
-            ("[/THINK]", self.think_end_id),
-            ("[MODEL_SETTINGS]", self.model_settings_start_id),
-            ("[/MODEL_SETTINGS]", self.model_settings_end_id),
-        ):
-            if req_id is None:
-                raise ValueError(f"Tokenizer is missing required Mistral 5 special token {req_name}")
+        self._require_chat_tokens()
 
         if max_seq_len is not None and int(max_seq_len) <= 0:
             raise ValueError(f"max_seq_len must be positive, got {max_seq_len}")
@@ -747,6 +798,12 @@ class TekkenV15Tokenizer:
             raise ValueError("No supervised assistant tokens found in chat messages")
 
         input_ids, span_mask, truncated = chosen
+        return self._chat_encoding(input_ids, span_mask, reasoning_effort, truncated)
+
+    @staticmethod
+    def _chat_encoding(
+        input_ids: list[int], span_mask: list[int], reasoning_effort: str, truncated: bool
+    ) -> dict[str, Any]:
         labels = [IGNORE_INDEX if s == 0 else tid for tid, s in zip(input_ids, span_mask, strict=True)]
         loss_mask = [0 if s == 0 else 1 for s in span_mask]
 

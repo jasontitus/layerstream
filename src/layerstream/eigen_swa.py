@@ -714,6 +714,15 @@ class MLXLoRAGeometryController(_BaseGeometryController):
         return out_flat, stats
 
 
+def _geometry_fp64(tensor):
+    # Metal has no FP64. Keep reductions in double precision and only move
+    # inputs to the host on MPS; CUDA can reduce before the host transfer.
+    value = tensor.detach()
+    if value.device.type == "mps":
+        value = value.cpu()
+    return value.double()
+
+
 class TorchLoRAGeometryController(_BaseGeometryController):
     """Zero-extra-forward-pass Rank-Teleport + Eigen-SWA state manager for PyTorch backends."""
 
@@ -727,11 +736,11 @@ class TorchLoRAGeometryController(_BaseGeometryController):
             gb = mod.lora_B.grad
             if ga is not None:
                 # PyTorch lora_A: [rank, in_features]
-                sq_a = ga.detach().double().square().sum(dim=1).cpu().numpy()
+                sq_a = _geometry_fp64(ga).square().sum(dim=1).cpu().numpy()
                 _update_channel_grad_sq_ema(self.grad_sq_a, site, sq_a, beta)
             if gb is not None:
                 # PyTorch lora_B: [out_features, rank]
-                sq_b = gb.detach().double().square().sum(dim=0).cpu().numpy()
+                sq_b = _geometry_fp64(gb).square().sum(dim=0).cpu().numpy()
                 _update_channel_grad_sq_ema(self.grad_sq_b, site, sq_b, beta)
 
     def maybe_teleport_torch(
@@ -761,8 +770,8 @@ class TorchLoRAGeometryController(_BaseGeometryController):
                     continue
                 mod = lora_modules[site]
                 # lora_A: [r, in], lora_B: [out, r]
-                na = mod.lora_A.detach().double().norm(dim=1).cpu().numpy()
-                nb = mod.lora_B.detach().double().norm(dim=0).cpu().numpy()
+                na = _geometry_fp64(mod.lora_A).norm(dim=1).cpu().numpy()
+                nb = _geometry_fp64(mod.lora_B).norm(dim=0).cpu().numpy()
                 c, n_act = compute_lora_teleport_scales_np(
                     na,
                     nb,

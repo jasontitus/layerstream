@@ -106,11 +106,19 @@ layerstream stop     runs/exp1
 layerstream resume   runs/exp1 [--steps 200] [--detach]
 layerstream verify   runs/exp1 [--inspect-only]
 layerstream eval     runs/exp1 --engine builtin|sushi|vllm|llamacpp|mlx-serve|mlx_lm|lm_eval|custom_cmd
+layerstream attribution runs/exp1 [--metric nll|code_nll|code_head_nll|code_top1_miss|dpo_margin]
 layerstream practice --model <MODEL> --output runs/practice-01
 layerstream search   --model <MODEL> --data pool.jsonl --val-data dev.jsonl --output runs/search-01
 layerstream cache    list|purge [path]
 layerstream ui       --port 8765
 ```
+
+### `LayerStream vNext` (Span-Weighted RPO/DPO, Code-Header Attribution, & `5×` Lower-RAM Mistral 5 DPO)
+
+- **Span-Weighted RPO/DPO:** Pair `--objective dpo` with `--dpo-norm span --span-shares 0.15,0.05,0.80 --dpo-beta 1.2 --dpo-nll-weight 0.50 --dpo-ref-source stock` (`stock` or `warmstart` reference anchoring). Because per-token `mean`/`span` normalization scales log-probs to `O(1)` rather than `~500`-token sums, use **`--dpo-beta 1.2–1.5`** in `span`/`mean` mode (vs. `~0.05` in `sum` mode).
+- **`5×` Lower-RAM `Mistral 5 Nano (95B-A7B)` DPO:** Eager layerwise blockwise DPO backward cuts peak training RAM **`5.0×`** (**`85.7 GB → 17.09 GB`** on a `64 GB Apple M2 Max`) with `< 1e-4` dense gradient parity.
+- **Execution-Aligned Attribution & Warm-Start Support:** Tracks per-row `code_nll`, `code_head_nll` (first 64 answer tokens), `code_top1_miss`, and `dpo_margin` across both `sft` and `dpo` runs, including warm-started runs (`baseline_kind: warmstart` vs. `stock`) and disk-cached stock validation reuse (`stock_validation_reused`).
+- **Native `Sushi` `--lora` Serving Export:** Exports `layerstream-sushi-wide1` (`adapter_config.json` + `adapter.safetensors`) for `Qwen4-35B-A3B` (`14` targets) and `Mistral 5 Nano (95B-A7B)` (`13` targets including routed MoE experts), supported upstream in `beamivalice/sushi#1639`.
 
 ---
 
@@ -136,7 +144,7 @@ Paired with [`cpu-xray`](https://github.com/jasontitus/cpu-xray) and [`metal-xra
 
 ## Documentation Index
 
-- **Getting Started & Workflows:** [Getting Started Guide](docs/getting-started.md) · [Observatory & Data Editor](docs/observatory.md) · [Auto-Tune Guide](docs/auto-tune.md) · [Automatic Search](docs/automatic-search.md) · [Preparing Data & Recipes](docs/recipes.md)
+- **Getting Started & Workflows:** [Getting Started Guide](docs/getting-started.md) · [Observatory & Data Editor](docs/observatory.md) · [Auto-Tune Guide](docs/auto-tune.md) · [Automatic Search](docs/automatic-search.md) · [Agent Data Loop](docs/agent-data-loop.md) · [Attribution Guide](docs/attribution.md) · [LayerStream vNext Design](docs/layerstream_vnext_design.md) · [Preparing Data & Recipes](docs/recipes.md)
 - **Model & Platform Guides:** [DeepSeek-V4.1-Flash-1214 (`STQ 2.7 bpw`)](docs/deepseek-1214.md) · [Loop Lab (`Qwen4` & `DeepSeek 1017`)](docs/loop-lab.md) · [Progressive Coding Study](docs/progressive-coding.md) · [Mistral-5 Metal Acceleration](docs/mistral5-metal-xray-acceleration.md) · [Linux & CUDA](docs/linux-cuda.md) · [RunPod Multi-GPU `vLLM` Evaluation Runbook](docs/runpod_vllm_eval_runbook.md)
 - **Distributed & Multi-Mac Training:** [Low-Memory & Cache Handoff](docs/low-memory-training.md) · [Native Workers](docs/native-workers.md) · [Network Workers](docs/network-workers.md) · [Cluster Planner](docs/cluster-plan.md)
 

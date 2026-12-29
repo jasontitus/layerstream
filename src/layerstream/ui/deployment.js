@@ -32,7 +32,7 @@
       $('dpCtx').disabled = runner.value === 'mlx_lm';
       $('dpNote').textContent =
         runner.value === 'sushi'
-          ? 'Sushi needs a compatible DeepSeek export and a build advertising --lora. Stock builds may only support loop adapters.'
+          ? 'Sushi needs a compatible Qwen4 or DeepSeek --lora export and a build advertising --lora. Older builds may only support loop adapters.'
           : 'Runner-specific adapter support varies. For STQ weights use a compatible native runner.';
     }
     runner.onchange = note;

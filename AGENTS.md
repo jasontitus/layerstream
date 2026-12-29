@@ -5,6 +5,18 @@
 - **Hard Ban on Unapproved Paid Cloud / API Spend (`$0.00` Default):** NEVER spend a single cent (`$0.01+`) on **any** paid API, serverless LLM endpoint (`DeepInfra`, `OpenAI`, `Anthropic`, `Together`, `Fireworks`, etc.), cloud VM (`GCP`, `AWS`), or GPU pod (`RunPod`) without **asking the user first**, quoting the projected dollar cost, and receiving explicit user approval.
 - **Local-First Mandate:** Whenever local Apple Silicon machines (`128 GB M5 Max`, `128 GB Mac Studio M1 Ultra`, `64 GB M2 Max`, `M4` / `M1` minis) can run the workload — and especially when the user asks to use an idle local machine — run **100% locally (`$0.00`)** using our local `Sushi` / `mlx-serve` engines and fine-tuned adapters. All trace-generation and evaluation scripts must default to local endpoints (`127.0.0.1` / LAN) and fail closed on external paid URLs unless `--allow-paid-cloud` is explicitly passed after user approval.
 
+## Mandatory LayerStream Fine-Tuning, Attribution, & Regression-Diagnosis Gate
+
+Whenever fine-tuning a model, diagnosing a regression, or investigating why a benchmark pillar lacks lift:
+
+- **Hard Ban on Blind `> 48`-Row Sweeps First:** Never launch a blind `> 48`-row multi-domain SFT run or spend hours on full holdout sweeps to guess why a model regressed. Always run LayerStream's native attribution and rapid cached data-ablation loop first:
+  1. **High-Resolution Attribution (`--eval-every 2..4` + Multi-Pillar Unsealed Canary Bank):** Always pass `--val-data` with independent unsealed canaries covering every target pillar (never `5` synthetic training cousins) and `--eval-every 2` (never `>= 20`). Run `layerstream attribution` (`attribution._marginal_examples`) to identify and evict harmful rows/groups (`marginal_nll_delta > 0`).
+  2. **Warm-`.lscache` 1-Group-at-a-Time Ablations (`docs/agent-data-loop.md`, `layerstream tune`, `scripts/tune-data.py`):** Reuse existing `.lscache` / cached entry states (`0.0s` frozen prefix) to run `6–16`-step single-group trials (`~1–3 min` each) before combining groups.
+  3. **Executable Purification & Format Conditioning:** Every supervised training row must pass real compiler/converter checks (`xcrun metal`, `clang -O3`, live `coremltools` `ct.convert`, `clang -fobjc-arc`) and explicitly match the prompt's output-fence contract (` ```metal ` + ` ```json ` vs. single-fence) so cross-domain EOS never fires early.
+  4. **Matched-Budget Multi-Pillar Dev Gate Before Full Holdouts:** Always screen Clean-Stock WiSE-FT candidates with `fast_tournament.validate_matched_eval_protocol` (identical `max_tokens` across Stock and Candidate, zero length-cap regressions, `regressions == 0` across all target pillars) before running full holdout suites.
+  5. **Always Wrap Multi-Hour Local `M2 Max` Fleet Drivers in `/usr/bin/caffeinate -dimsu`** so macOS idle sleep never drops LAN SSH/HTTP sessions.
+  6. **Hard Fail-Fast Training & Gate Cutoff (No Science Experiments):** Never spend an hour evaluating remaining alphas or full holdout suites on a checkpoint that is already failing a target pillar (`0/2` ANE MIL / ObjC, `>= 1` regression vs. Stock) or clearly under-moving/diverging on early `step 2..6` validation metrics (`dpo_loss`, `avg_margin`, `code_head_nll`). Stop immediately, fix the training knob or data on the warm `.lscache` (`0.0s` precache), and re-run.
+
 ## Mandatory Pre-Optimization Gate (Never Waste Rounds on Ineffective Optimizations)
 
 Before writing or benchmarking **any** GPU (Metal/CUDA), CPU (AMX/NEON/SIMD), or I/O/runtime optimization, verify **all four gates up front**. Reject any candidate that fails a gate before writing implementation code:

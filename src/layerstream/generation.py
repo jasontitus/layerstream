@@ -248,7 +248,8 @@ class Session:
             questions=0, hits=0, misses=0, prefix_passes=0, answer_hits=0, bytes_written=0
         )
         self.store = Store(
-            cfg.cache.cache_dir, model_identity(backend, cfg), cfg.cache.disk_quota_gb, self.stats
+            cfg.output_dir if cfg.require_cache else cfg.cache.cache_dir,
+            model_identity(backend, cfg), cfg.cache.disk_quota_gb, self.stats,
         )
         eos = backend._mlx_cfg.get("eos_token_id")
         self.stop = set(eos if isinstance(eos, list) else [eos])

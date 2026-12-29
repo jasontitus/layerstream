@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import copy
 import gc
+import hashlib
 import inspect
 import json
 import math
@@ -22,24 +23,59 @@ import re
 import shutil
 import tempfile
 import time
-from functools import partial, wraps
+from contextvars import ContextVar
+from functools import wraps
 from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
 
-from ..config import ModelSpec, RunConfig, resolve_model_spec
+from ..config import QWEN4_MODEL_TYPES, ModelSpec, RunConfig, resolve_model_spec, text_model_type, validate_optimizer_value
 from ..cpu_accel import BoundaryCachePrefetcher
 from ..data import TokenizedExample
-from ..loss import mlx_chunked_ce_loss, mlx_chunked_supervised_nll_sum
+from ..loss import (
+    DpoScoringSpec,
+    compute_dpo_pair_loss_and_weights,
+    compute_fixed_share_token_weights,
+    mlx_chunked_ce_loss,
+    mlx_chunked_supervised_nll_sum,
+    mlx_evaluate_row,
+    mlx_weighted_ce_vjp,
+    ordered_pairs,
+)
 from ..optimizations import StepRNGStreams, sample_loop_depth
 from ..quant_cache import LayerPingPongBuffer, PackedBoundaryCache
 from ..quants import TensorSensitivitySpec, classify_tensor_sensitivity, solve_rco_bit_allocation
 from ..shards import SafetensorsShardStreamer, bf16_u16_to_f32, f32_to_bf16_u16
-from .base import StreamingBackend
+from .base import StreamingBackend, warmstart_metadata, warmstart_mlx_weights
 from .mlx_device import on_mlx_cuda, to_device
 
 _EXPERT_PROJ_RE = re.compile(r"^(.*mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
+
+
+def _validate_mlx_gradients(mx: Any, step: int, *groups: tuple[Any, Any]) -> float:
+    """Force lazy clipping and check every group before the first optimizer update."""
+    from mlx.utils import tree_flatten
+
+    norms = [norm for _, norm in groups if norm is not None]
+    if not norms:
+        return 0.0
+    finite = mx.all(mx.stack([
+        mx.all(mx.isfinite(g))
+        for grads, _ in groups if grads is not None
+        for _, g in tree_flatten(grads)
+    ]))
+    mx.eval(*norms, finite)
+    norm = math.hypot(*(float(n.item()) for n in norms))
+    if not math.isfinite(norm) or not finite.item():
+        raise ValueError(f"Non-finite MLX gradient or norm at step {step}")
+    return norm
+
+
+def _validate_mlx_optimizer(optimizer: Any, lr: float) -> None:
+    decay = getattr(optimizer, "weight_decay", 0.0)
+    validate_optimizer_value("optimizer weight_decay", decay)
+    validate_optimizer_value("effective learning_rate * weight_decay", lr * decay)
 
 
 def _u16_to_mlx_bf16(mx: Any, u16_arr: np.ndarray) -> Any:
@@ -63,6 +99,11 @@ def _mlx_bf16_to_u16(mx: Any, arr_mx: Any) -> np.ndarray:
     f32 = arr_mx.astype(mx.float32)
     mx.eval(f32)
     return f32_to_bf16_u16(np.array(f32, dtype=np.float32))
+
+
+# Replay the same adapter dropout in the score pass, branch VJP and block
+# recomputation. Distinct draws of a repeated pair still have independent keys.
+_dpo_draw: ContextVar[tuple[int, int] | None] = ContextVar("dpo_draw", default=None)
 
 
 def _build_mlx_modules():
@@ -100,6 +141,8 @@ def _build_mlx_modules():
             self.alpha = float(alpha)
             self.scale = (self.alpha / float(self.rank)) if rank > 0 else 0.0
             self.dropout = nn.Dropout(float(dropout)) if dropout > 0.0 else None
+            self.dropout_keep = 1.0 - float(dropout)
+            self.dropout_seed = int(seed)
             self.adapter_enabled = True
 
             rng = np.random.default_rng(int(seed))
@@ -113,8 +156,14 @@ def _build_mlx_modules():
             if not self.adapter_enabled or self.scale == 0.0:
                 return y
             x_in = x.astype(mx.float32)
-            if self.dropout is not None:
-                x_in = self.dropout(x_in)
+            if self.dropout is not None and self.training:
+                draw = _dpo_draw.get()
+                if draw is None:
+                    x_in = self.dropout(x_in)
+                else:
+                    key = mx.random.key(hash((self.dropout_seed, *draw)) & 0x7FFFFFFFFFFFFFFF)
+                    keep = mx.random.bernoulli(self.dropout_keep, x_in.shape, key=key)
+                    x_in = mx.where(keep, x_in / self.dropout_keep, 0.0)
             z = x_in @ self.lora_a
             project = getattr(self, "tile_projection", None)
             delta = (project(z, self.lora_b) if project else z @ self.lora_b) * self.scale
@@ -212,6 +261,8 @@ def _inference_mode(fn):
     """Disable adapter dropout while scoring, including nested and failed evaluations."""
     @wraps(fn)
     def run(self, *args, **kwargs):
+        if self.container is None:
+            return fn(self, *args, **kwargs)
         was_training = self.container.training
         self.container.eval()
         try:
@@ -221,7 +272,306 @@ def _inference_mode(fn):
     return run
 
 
-class MLXStreamingBackend(StreamingBackend):
+def _recorded_lora_updates(journal: Path, step: int) -> int:
+    """Count the committed prefix, not the freeze schedule requested on resume."""
+    seen = updates = 0
+    with journal.open(encoding="utf-8") as stream:
+        for line in stream:
+            event = json.loads(line)
+            if event["event"] != "train_step":
+                continue
+            seen += 1
+            if type(event["step"]) is not int or event["step"] != seen:
+                raise ValueError("Incomplete LoRA optimizer history")
+            eligible = event.get("eligible_update")
+            # Historical writers recorded the effective LoRA rate, not the flag.
+            # Base LR alone cannot distinguish a frozen group from an active one.
+            if "lora_lr" in event:
+                validate_optimizer_value("recorded lora_lr", event["lora_lr"])
+                active = event["lora_lr"] > 0
+                if "eligible_update" in event and eligible is not active:
+                    raise ValueError("Inconsistent LoRA optimizer eligibility")
+                eligible = active
+            if type(eligible) is not bool:
+                raise ValueError("Missing LoRA optimizer eligibility")
+            updates += eligible
+            if seen == step:
+                return updates
+    raise ValueError("Incomplete LoRA optimizer history")
+
+
+class _MLXScoringBackend(StreamingBackend):
+    """Shared, frozen-head scoring for ordinary and wide-stream MLX suffixes."""
+
+    def checkpoint_tensors(self):
+        from mlx.utils import tree_flatten
+
+        return dict(tree_flatten(self.container.trainable_parameters()))
+
+    def _checkpoint_optimizers(self):
+        return {name: (opt, root) for name, opt, root in (
+            ("lora", self.lora_optimizer, "blocks_group."),
+            ("gate", self.gate_optimizer, "workspace_entry.gates."),
+            ("mixer", self.mixer_optimizer, "workspace_entry.mixer."),
+        ) if opt is not None}
+
+    def _optimizer_layout(self):
+        return list(self._checkpoint_optimizers())
+
+    def _save_optimizer(self, directory: Path) -> None:
+        from mlx.utils import tree_flatten
+
+        flat = {f"{name}.{key}": value for name, (opt, _) in self._checkpoint_optimizers().items()
+                for key, value in tree_flatten(opt.state)}
+        if flat:
+            self.mx.save_safetensors(str(directory / "optimizer.safetensors"), flat)
+
+    def _read_optimizer(self, path: Path, state: dict[str, Any]):
+        from mlx.utils import tree_unflatten
+
+        step = state.get("step")
+        mx = self.mx
+        params = self.checkpoint_tensors()
+        result = {}
+        try:
+            flat = mx.load(str(path.resolve()))
+            checks = []
+            for name, (opt, root) in self._checkpoint_optimizers().items():
+                # Frozen or unused groups still have a step and learning rate,
+                # but AdamW allocates moments lazily on the first update.
+                items = {}
+                for key in ("step", "learning_rate"):
+                    value = flat.pop(f"{name}.{key}")
+                    if value.shape != () or value.dtype != opt.state[key].dtype:
+                        raise ValueError(f"Invalid {name}.{key}")
+                    items[key] = value
+                validate_optimizer_value("optimizer lr", items["learning_rate"].item())
+                count = items["step"].item()
+                if count < 0 or (step is not None and count > step):
+                    raise ValueError(f"Invalid {name}.step")
+                # A workspace optimizer steps on every batch, even at zero LR.
+                # Only LoRA skips frozen steps. Empty groups never allocate slots.
+                if step and (count or any(key.startswith(root) for key in params)):
+                    expected = step
+                    if name == "lora" and (count < step or "checkpoint_components" not in state):
+                        checkpoints = path.parent.parent
+                        journal = checkpoints.parent / "events.jsonl"
+                        if checkpoints.name == "checkpoints" and journal.is_file():
+                            expected = _recorded_lora_updates(journal, step)
+                    if count != expected:
+                        raise ValueError(f"Invalid {name}.step: expected {expected} updates, got {count}")
+                if count:
+                    for key, param in params.items():
+                        if not key.startswith(root):
+                            continue
+                        for moment in ("m", "v"):
+                            subkey = f"{key[len(root):]}.{moment}"
+                            value = flat.pop(f"{name}.{subkey}")
+                            if value.shape != param.shape or value.dtype != param.dtype:
+                                raise ValueError(f"Incompatible {name}.{subkey}")
+                            checks.append(mx.all(mx.isfinite(value)))
+                            if moment == "v":
+                                checks.append(mx.all(value >= 0))
+                            items[subkey] = value
+                    if len(items) == 2:
+                        raise ValueError(f"No parameters for updated group {name}")
+                result[name] = tree_unflatten(list(items.items()))
+            if flat or (checks and not mx.all(mx.stack(checks)).item()):
+                raise ValueError("Unexpected or invalid AdamW moments")
+        except (OSError, RuntimeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid checkpoint optimizer: {path}: {exc}") from exc
+        return result
+
+    def load_checkpoint(self, ckpt_dir: Path) -> dict[str, Any]:
+        from mlx.utils import tree_unflatten
+
+        path, state, optimizer, geometry = self._read_checkpoint(ckpt_dir)
+        weights = self.mx.load(str(path.resolve()))
+        self.container.update(tree_unflatten(list(weights.items())))
+        for name, (opt, _) in self._checkpoint_optimizers().items():
+            opt.state = optimizer[name]
+        self.mx.eval(self.container.parameters())
+        if geometry is not None:
+            self._geometry = geometry
+        return state
+
+    def scoring_fingerprint(self, cfg):
+        from ..models import stq
+
+        device = self.mx.default_device()
+        runtime = "cpu" if device.type == self.mx.DeviceType.cpu else (
+            "metal" if self.mx.metal.is_available() else "cuda"
+        )
+        decoder = None
+        fused = False
+        precision = hashlib.sha256()
+        for path, mod in self.container.named_modules():
+            if path.startswith("workspace_entry"):
+                continue
+            weight = getattr(mod, "weight", None)
+            if weight is None and not hasattr(mod, "trellis"):
+                continue
+            resident = getattr(mod, "_resident", None)
+            if isinstance(mod, stq.STQLinear):
+                if decoder is None:
+                    decoder = stq.decode_backend()
+                if not mod.routed and (resident is None or resident[0] is not mod.trellis):
+                    fused = decoder == "metal" and stq._stq_fused_enabled()
+            entry = (path.removesuffix(".base"), type(mod).__name__, str(getattr(weight, "dtype", None)),
+                     getattr(mod, "bits", None), getattr(mod, "group_size", None),
+                     getattr(mod, "mode", None), resident is not None)
+            precision.update(json.dumps(entry).encode())
+        return dict(backend=self.name, device=str(device), runtime=runtime,
+                    stq_decode=decoder, stq_fused=fused, compute_dtype=str(self.mx.bfloat16),
+                    precision_sha256=precision.hexdigest(), native_quant=self.spec.native_quant,
+                    train_full_suffix=cfg.train_full_suffix)
+
+
+    @_inference_mode
+    def evaluate_nll(
+        self,
+        examples: list[TokenizedExample],
+        cache: PackedBoundaryCache,
+        *,
+        chunk_tokens: int = 256,
+        adapter_enabled: bool = True,
+        track_questions: bool = False,
+        loop_depth: int | None = None,
+        return_per_example: bool = False,
+        scoring_spec: DpoScoringSpec | None = None,
+    ) -> dict[str, Any]:
+        passes = max(1, int(loop_depth or 1)) if adapter_enabled else 1
+        total_nll = 0.0
+        total_sup = 0
+        rows = []
+        use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+        pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in examples]) if use_pf else None
+        self._set_adapters_enabled(adapter_enabled)
+        try:
+            for ex in examples:
+                inputs = self._get_cached_mx(cache, ex.cache_key, prefetcher=pf)
+                detailed = return_per_example or (track_questions and len(rows) < 32)
+                row = mlx_evaluate_row(
+                    self._forward_container(inputs, loop_passes=passes), ex, self.container.head,
+                    chunk_tokens=chunk_tokens, scoring_spec=scoring_spec, score_only=not detailed,
+                )
+                total_nll += row["nll_sum"]
+                total_sup += row["supervised_tokens"]
+                if detailed:
+                    rows.append(row)
+        finally:
+            self._set_adapters_enabled(True)
+            if pf is not None:
+                pf.close()
+
+        mean_nll = total_nll / max(1, total_sup)
+        return {
+            **({"questions": rows[:32] if len(rows) > 32 else rows} if track_questions else {}),
+            **({"row_nlls": rows} if return_per_example else {}),
+            "nll": round(mean_nll, 6),
+            "perplexity": round(math.exp(min(20.0, mean_nll)), 4),
+            "supervised_tokens": total_sup,
+            "adapter_enabled": adapter_enabled,
+            "loop_depth": passes,
+        }
+
+    def _dpo_readout_vjp(self, weighted_loss: Callable[[Any], Any]) -> Callable[[Any], tuple[Any, Any]]:
+        return self.mx.value_and_grad(lambda h: weighted_loss(self.container.norm(h)))
+
+    def _dpo_batch(
+        self,
+        batch: list[TokenizedExample],
+        cache: PackedBoundaryCache,
+        config: RunConfig,
+        step: int,
+        *,
+        blockwise: Callable | None = None,
+    ) -> tuple[dict[str, Any], int, float, int]:
+        """Score without a tape, then differentiate one scalar-weighted branch at a time.
+
+        The frozen head's CE tiles are always bounded, independently of suffix
+        checkpointing. Materialize each sum before building the next graph.
+        """
+        import mlx.nn as nn
+        from mlx.utils import tree_map
+
+        mx = self.mx
+        spec = DpoScoringSpec.from_config(config)
+        pairs = ordered_pairs(batch)
+        chunk = config.ce_chunk_tokens
+        head = self.container.head
+        use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+        pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in batch]) if use_pf else None
+        acc_grads = None
+        total_loss = 0.0
+        total_tokens = 0
+
+        def score(inputs, ex, draw):
+            _dpo_draw.set((step, draw))
+            hidden = mx.stop_gradient(self._forward_container(inputs))
+            mx.eval(hidden)
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+            return hidden, mlx_evaluate_row(hidden, ex, head, chunk_tokens=chunk, scoring_spec=spec, score_only=True)
+
+        def branch_grad(inputs, hidden, ex, draw, score_ce, anchor_ce):
+            _dpo_draw.set((step, draw))
+            ce, cotangent = mlx_weighted_ce_vjp(
+                hidden, ex, head, spec, score_ce, anchor_ce, chunk_tokens=chunk
+            )
+
+            def weighted_loss(readout):
+                # Feed the materialized cotangent into the replayed suffix, without
+                # tracing any head tiles or retaining a second copy of the logits.
+                linear = mx.sum(readout.astype(mx.float32) * cotangent)
+                return linear - mx.stop_gradient(linear) + ce
+
+            if blockwise is not None:
+                # Routed STQ / eager Mistral5 decoders need concrete layer-by-layer replay.
+                top_vjp = self._dpo_readout_vjp(weighted_loss)
+                value, grads = blockwise(inputs, top_vjp)
+            else:
+                def loss_fn():
+                    return weighted_loss(self._forward_container(inputs, use_ckpt=config.grad_checkpoint))
+
+                value, grads = nn.value_and_grad(self.container, loss_fn)()
+            mx.eval(value, grads)
+            if not math.isfinite(float(value.item())):
+                raise ValueError("Non-finite MLX DPO weighted CE")
+            return grads
+
+        token = _dpo_draw.set(None)
+        try:
+            for i, (ec, er) in enumerate(pairs):
+                rc, rr = self.reference_scores([ec, er], cache, chunk_tokens=chunk)
+                hc = self._get_cached_mx(cache, ec.cache_key, prefetcher=pf)
+                hr = self._get_cached_mx(cache, er.cache_key, prefetcher=pf)
+                out_c, c = score(hc, ec, 2 * i)
+                out_r, r = score(hr, er, 2 * i + 1)
+                pair = compute_dpo_pair_loss_and_weights(
+                    spec, c["dpo_score"], r["dpo_score"], rc, rr, c["dpo_anchor_nll"],
+                )
+                total_loss += pair.loss / len(pairs)
+                total_tokens += c["supervised_tokens"] + r["supervised_tokens"]
+                for args in (
+                    (hc, out_c, ec, 2 * i, pair.chosen_ce, pair.anchor_ce),
+                    (hr, out_r, er, 2 * i + 1, pair.rejected_ce, 0.0),
+                ):
+                    grads = branch_grad(*args)
+                    acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+                    mx.eval(acc_grads)
+                    del grads
+                    if hasattr(mx, "clear_cache"):
+                        mx.clear_cache()
+                del hc, hr, out_c, out_r, args
+        finally:
+            _dpo_draw.reset(token)
+            if pf is not None:
+                pf.close()
+        return acc_grads, len(pairs), total_loss, total_tokens
+
+
+class MLXStreamingBackend(_MLXScoringBackend):
     """Apple Silicon Unified Memory layer-streaming trainer powered by MLX & MLX-LM."""
 
     name = "mlx"
@@ -307,7 +657,7 @@ class MLXStreamingBackend(StreamingBackend):
         self.norm_mod: Any = None
         self.lm_head_mod: Any = None
         self.tie_word_embeddings: bool = bool(
-            self.streamer.config.get("tie_word_embeddings", getattr(self.model_args, "tie_word_embeddings", False))
+            self._mlx_cfg.get("tie_word_embeddings", getattr(self.model_args, "tie_word_embeddings", False))
         )
         self.lora_paths: list[tuple[int, str]] = []
         self.container: Any = None
@@ -320,15 +670,48 @@ class MLXStreamingBackend(StreamingBackend):
         self.prefix_stq_gb = 0.0
         self._rng_streams = StepRNGStreams(42)
         self._geometry: Any = None
+        self._sft_kl_store: Any = None
+        from ..sft_kl_anchor import detect_hf_think_end_id
+
+        self.think_end_id: int | None = detect_hf_think_end_id(self.streamer.model_dir)
+
+    def bind_sft_kl_store(self, store: Any) -> None:
+        self._sft_kl_store = store
+
+    def _compute_sft_sup_and_token_weights(
+        self,
+        ex: TokenizedExample,
+        config: RunConfig,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        from ..sft_kl_anchor import supervised_shift_positions_and_targets
+
+        span_shares = getattr(config, "span_shares", None)
+        span_mask = getattr(ex, "span_mask", None)
+        if span_shares is None and span_mask is None:
+            sup_idx, y_sup = supervised_shift_positions_and_targets(ex.labels)
+            n_sup = int(len(sup_idx))
+            w = np.full((n_sup,), 1.0 / float(n_sup), dtype=np.float32) if n_sup > 0 else np.empty((0,), dtype=np.float32)
+            return sup_idx, y_sup, w
+        if span_shares is not None and self.think_end_id is None and span_mask is None:
+            raise ValueError(
+                f"--span-shares={span_shares!r} requires a single-token '</think>' or '[/THINK]' delimiter in "
+                f"{self.streamer.model_dir} (or pre-tagged ex.span_mask)"
+            )
+        sup_idx, y_sup, tok_w, _used = compute_fixed_share_token_weights(
+            ex.labels,
+            think_end_id=int(self.think_end_id if self.think_end_id is not None else -999999),
+            span_shares=span_shares,
+            span_mask_np=span_mask,
+        )
+        return sup_idx, y_sup, tok_w
 
     @staticmethod
     def _normalize_mlx_config(raw_cfg: dict[str, Any]) -> dict[str, Any]:
         """Bridge HuggingFace `transformers>=5.0` nested config schemas to `mlx_lm` `ModelArgs.from_dict`."""
         cfg = dict(raw_cfg)
         if isinstance(cfg.get("text_config"), dict):
-            tc = dict(cfg["text_config"])
-            for k, v in tc.items():
-                cfg.setdefault(k, v)
+            cfg.update(cfg["text_config"])
+        cfg["model_type"] = text_model_type(raw_cfg)
         rope_p = cfg.get("rope_parameters") or cfg.get("rope_scaling") or {}
         if "rope_theta" not in cfg or cfg["rope_theta"] is None:
             cfg["rope_theta"] = float(rope_p.get("rope_theta", 10000.0)) if isinstance(rope_p, dict) else 10000.0
@@ -342,8 +725,7 @@ class MLXStreamingBackend(StreamingBackend):
         return cfg
 
     def _resolve_mlx_classes(self) -> tuple[Any, Any]:
-        m_type = str(self._mlx_cfg.get("model_type", "")).strip().lower()
-        if m_type in ("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"):
+        if self._mlx_cfg["model_type"] in QWEN4_MODEL_TYPES:
             from ..models.qwen4_moe_mlx import Model as Qwen4Model
             from ..models.qwen4_moe_mlx import ModelArgs as Qwen4ModelArgs
 
@@ -629,7 +1011,7 @@ class MLXStreamingBackend(StreamingBackend):
                 )
                 if not attached:
                     raise ValueError(f"No supported n-gram table for layer {layer_idx}")
-                if (self.streamer.config.get("model_type") == "qwen4_moe"
+                if (self.spec.model_type in ("qwen4_moe", "qwen4_moe_text")
                         and self._mlx_cfg.get("split_ngram_parts") == 128):
                     from ..models.ngram_shards import ShardedNgrams
 
@@ -1153,7 +1535,7 @@ class MLXStreamingBackend(StreamingBackend):
 
         if config.lora_layers is not None and set(config.lora_layers) != {i for i, _ in self.lora_paths}:
             raise ValueError("Some requested layers have no matching LoRA projections")
-        if config.objective == "sft" and not config.train_full_suffix and not self.lora_paths:
+        if config.objective in ("sft", "dpo") and not config.train_full_suffix and not self.lora_paths:
             raise ValueError("No trainable LoRA sites matched the requested suffix and target modules")
 
         # Optional Horizon-Conditioned MLXWorkspaceEntry for `looped_sft` (sized to `boundary_width` for 4-stream HC!)
@@ -1323,6 +1705,79 @@ class MLXStreamingBackend(StreamingBackend):
             return mlx_checkpoint(blk, _step_fn)(h)
         return self._call_decoder_layer(blk, h, mask, cache=None)
 
+    def _loss_and_grad_blockwise(
+        self,
+        h_mx: Any,
+        head_loss_and_norm_grad_fn: Any,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Exact layer-by-layer detached VJP for `loop_passes == 1` LoRA on `stq_4` suffixes.
+
+        `STQLinear` calls `np.asarray(ids)` on MoE router indices, which cannot execute inside
+        `mlx.nn.utils.checkpoint` symbolic traces, while an uncheckpointed 8-layer MoE backward
+        graph materializes all 24 decoded 256-expert FP32 weight matrices (~88 GB) simultaneously.
+        Evaluating forward and backward one suffix block at a time keeps at most 1 block's decoded
+        expert weights live (~11-15 GB peak on Qwen4-35B-A3B at T=7725) with exact chain-rule parity.
+        """
+        from mlx.utils import tree_flatten
+        from mlx_lm.models.base import create_attention_mask
+
+        mx = self.mx
+        mask = None if self._layer_kw_qwen4 else create_attention_mask(h_mx)
+        blocks = self.container.blocks
+        saved_inputs: list[Any] = []
+        h_cur = mx.stop_gradient(h_mx)
+        for blk in blocks:
+            saved_inputs.append(h_cur)
+            h_next = mx.stop_gradient(self._call_decoder_layer(blk, h_cur, mask, cache=None))
+            mx.eval(h_next)
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+            h_cur = h_next
+
+        loss_mx, dh_cur = head_loss_and_norm_grad_fn(h_cur)
+        mx.eval(loss_mx, dh_cur)
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+        full_tparams = self.container.trainable_parameters()
+        blk_tparams_list = full_tparams.get("blocks_group", {}).get(
+            "blocks", [blk.trainable_parameters() for blk in blocks]
+        )
+        block_grads: list[Any] = [None] * len(blocks)
+        for b_idx in range(len(blocks) - 1, -1, -1):
+            blk = blocks[b_idx]
+            h_in = saved_inputs[b_idx]
+            saved_inputs[b_idx] = None
+            cotangent = mx.stop_gradient(dh_cur)
+            tp = blk_tparams_list[b_idx]
+            if tree_flatten(tp):
+                def _blk_vjp_fn(params: Any, x_in: Any, _blk: Any = blk, _cot: Any = cotangent) -> Any:
+                    _blk.update(params)
+                    out = self._call_decoder_layer(_blk, x_in, mask, cache=None)
+                    return mx.sum(out.astype(mx.float32) * _cot.astype(mx.float32))
+
+                try:
+                    _, (b_grad, dh_prev) = mx.value_and_grad(_blk_vjp_fn, argnums=(0, 1))(tp, h_in)
+                    mx.eval(b_grad, dh_prev)
+                finally:
+                    blk.update(tp)
+                block_grads[b_idx] = b_grad
+            else:
+                def _frozen_blk_vjp_fn(x_in: Any, _blk: Any = blk, _cot: Any = cotangent) -> Any:
+                    out = self._call_decoder_layer(_blk, x_in, mask, cache=None)
+                    return mx.sum(out.astype(mx.float32) * _cot.astype(mx.float32))
+
+                _, dh_prev = mx.value_and_grad(_frozen_blk_vjp_fn)(h_in)
+                mx.eval(dh_prev)
+                block_grads[b_idx] = tp
+            dh_cur = dh_prev.astype(h_in.dtype)
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+
+        grads = dict(full_tparams)
+        grads["blocks_group"] = {"blocks": block_grads}
+        return loss_mx, grads
+
     def _loop_start(self, h: Any, mask: Any, *, use_ckpt: bool) -> tuple[Any, Any]:
         """Prelude and first core pass precede all horizon-conditioned gates."""
         c0, c1 = self.loop_core_range
@@ -1395,43 +1850,58 @@ class MLXStreamingBackend(StreamingBackend):
             mask_np[:] = 1.0
         return self.mx.array(mask_np)
 
-    def cache_reference_logprobs(
+    @_inference_mode
+    def cache_sft_kl_topk(
         self,
         examples: list[TokenizedExample],
         cache: PackedBoundaryCache,
         *,
+        requested_topk: int = 64,
         chunk_tokens: int = 256,
     ) -> int:
-        mx = self.mx
+        from ..sft_kl_anchor import (
+            SFTKLTopKStore,
+            extract_teacher_topk_mlx,
+            supervised_shift_positions_and_targets,
+        )
+
+        if self._sft_kl_store is None:
+            ro_cache = bool(getattr(cache, "_read_only", False))
+            fallback_out = (
+                Path(tempfile.gettempdir()) / f"ls_sft_kl_mlx_{os.getpid()}"
+                if ro_cache
+                else cache.dir
+            )
+            self._sft_kl_store = SFTKLTopKStore(
+                cache_dir=cache.dir,
+                run_out_dir=fallback_out,
+                context_sha16=f"adhoc_mlx_b{self.boundary_layer}_k{int(requested_topk)}",
+                requested_topk=requested_topk,
+                cache_writable=not ro_cache,
+            )
+        store = self._sft_kl_store
         computed = 0
         self._set_adapters_enabled(False)
         try:
             for ex in examples:
-                if cache.get_ref_logprob(ex.cache_key, labels=ex.labels) is not None:
+                sup_idx, _ = supervised_shift_positions_and_targets(ex.labels)
+                if len(sup_idx) == 0 or store.has(ex.cache_key, sup_idx):
                     continue
                 h_mx = self._get_cached_mx(cache, ex.cache_key)
                 h_out = self._forward_container(h_mx, use_ckpt=False, loop_passes=1)
-                nll_sum, _ = mlx_chunked_supervised_nll_sum(
-                    h_out, ex.labels, self.container.head, chunk_tokens=chunk_tokens
+                shift_h = h_out[:, :-1, :].reshape(-1, h_out.shape[-1])
+                top_idx, top_logp, vocab_sz = extract_teacher_topk_mlx(
+                    shift_h,
+                    sup_idx,
+                    self.container.head,
+                    requested_topk=requested_topk,
+                    chunk_tokens=chunk_tokens,
                 )
-                mx.eval(nll_sum)
-                cache.set_ref_logprob(ex.cache_key, -float(nll_sum.item()), labels=ex.labels)
+                store.put(ex.cache_key, sup_idx, top_idx, top_logp, vocab_size=vocab_sz)
                 computed += 1
         finally:
             self._set_adapters_enabled(True)
         return computed
-
-    def _compute_lrs(self, step: int, total_steps: int, config: RunConfig) -> tuple[float, float, float]:
-        warmup = max(1, int(round(total_steps * config.warmup_ratio)))
-        if step <= warmup:
-            mult = float(step) / float(warmup)
-        else:
-            prog = float(step - warmup) / float(max(1, total_steps - warmup))
-            mult = max(0.0, 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog))))
-        base_lr = max(0.0, config.learning_rate * mult)
-        lora_lr = 0.0 if step <= int(config.freeze_lora_steps) else base_lr
-        gate_lr = base_lr * float(config.gate_lr_mult)
-        return base_lr, lora_lr, gate_lr
 
     def train_step(
         self,
@@ -1448,13 +1918,19 @@ class MLXStreamingBackend(StreamingBackend):
         from mlx.utils import tree_flatten, tree_map
 
         mx = self.mx
+        base_lr, lora_lr, gate_lr = config.optimizer_rates(step, total_steps)
+        _validate_mlx_optimizer(self.lora_optimizer, lora_lr)
+        _validate_mlx_optimizer(self.gate_optimizer, gate_lr)
+        _validate_mlx_optimizer(self.mixer_optimizer, base_lr)
         self._set_adapters_enabled(True)
-        base_lr, lora_lr, gate_lr = self._compute_lrs(step, total_steps, config)
-        self.lora_optimizer.learning_rate = lora_lr
-        self.gate_optimizer.learning_rate = gate_lr
-        self.mixer_optimizer.learning_rate = base_lr
 
         use_ckpt = bool(config.grad_checkpoint) and self.spec.native_quant != "stq_4"
+        use_stq_blockwise_sft = (
+            bool(config.grad_checkpoint)
+            and self.spec.native_quant == "stq_4"
+            and not self.inkling
+            and not config.train_full_suffix
+        )
         acc_grads = None
         phone_stats = {"attempts": 0, "accepted": 0}
         native_stats = dict(site="head", rows=0, jobs=0, verified=config.native_verify) if getattr(config, "native_workspace", None) else None
@@ -1462,53 +1938,10 @@ class MLXStreamingBackend(StreamingBackend):
         total_tokens = 0
 
         if config.objective == "dpo":
-            pairs: dict[str, dict[str, TokenizedExample]] = {}
-            for ex in batch:
-                pairs.setdefault(ex.pair_id or ex.example_id, {})["chosen" if ex.is_chosen else "rejected"] = ex
-            valid = [p for p in pairs.values() if "chosen" in p and "rejected" in p]
-            denom = max(1, len(valid))
-
-            def _dpo_fn(model: Any, hc_mx: Any, yc: list[int], hr_mx: Any, yr: list[int], rc: float, rr: float):
-                nll_c, _ = mlx_chunked_supervised_nll_sum(
-                    self._forward_container(hc_mx, use_ckpt=use_ckpt, loop_passes=1),
-                    yc,
-                    model.head,
-                    chunk_tokens=config.ce_chunk_tokens,
-                )
-                nll_r, _ = mlx_chunked_supervised_nll_sum(
-                    self._forward_container(hr_mx, use_ckpt=use_ckpt, loop_passes=1),
-                    yr,
-                    model.head,
-                    chunk_tokens=config.ce_chunk_tokens,
-                )
-                logits = float(config.dpo_beta) * (((-nll_c) - (-nll_r)) - (rc - rr))
-                return mx.logaddexp(mx.array(0.0, dtype=mx.float32), -logits)
-
-            vg = nn.value_and_grad(self.container, partial(_dpo_fn, self.container))
-            use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
-            dpo_keys = [ex.cache_key for pair in valid for ex in (pair["chosen"], pair["rejected"])]
-            pf = BoundaryCachePrefetcher(cache, dpo_keys) if use_pf else None
-            try:
-                for pair in valid:
-                    ec, er = pair["chosen"], pair["rejected"]
-                    hc = self._get_cached_mx(cache, ec.cache_key, prefetcher=pf)
-                    hr = self._get_cached_mx(cache, er.cache_key, prefetcher=pf)
-                    rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
-                    rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
-                    if rc_opt is None or rr_opt is None:
-                        self.cache_reference_logprobs([ec, er], cache, chunk_tokens=config.ce_chunk_tokens)
-                        rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
-                        rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
-                        if rc_opt is None or rr_opt is None:
-                            raise RuntimeError("Missing DPO reference score for the current labels")
-                    loss_mx, grads = vg(hc, ec.labels, hr, er.labels, rc_opt, rr_opt)
-                    mx.eval(loss_mx, grads)
-                    total_loss += float(loss_mx.item()) / float(denom)
-                    total_tokens += ec.supervised_tokens + er.supervised_tokens
-                    acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
-            finally:
-                if pf is not None:
-                    pf.close()
+            blockwise = self.spec.native_quant == "stq_4" and not self.inkling and not config.train_full_suffix
+            acc_grads, denom, total_loss, total_tokens = self._dpo_batch(
+                batch, cache, config, step, blockwise=self._loss_and_grad_blockwise if blockwise else None,
+            )
 
         elif config.objective == "looped_sft":
             depth = sampled_depth
@@ -1592,9 +2025,18 @@ class MLXStreamingBackend(StreamingBackend):
         else:
             active_batch = [ex for ex in batch if ex.supervised_tokens > 0]
             denom = max(1, len(active_batch))
+            sft_kl_w = float(getattr(config, "sft_kl_weight", 0.0) or 0.0)
+            has_span_shares = getattr(config, "span_shares", None) is not None
+            sft_ce_acc = 0.0
+            sft_kl_acc = 0.0
             from ..native_head import ane_pipelined_batch, assisted_head, is_ane_head_enabled
 
-            use_ane_head = is_ane_head_enabled(config) and not config.phone_gradient
+            use_ane_head = (
+                is_ane_head_enabled(config)
+                and not config.phone_gradient
+                and sft_kl_w <= 0.0
+                and not has_span_shares
+            )
             if use_ane_head and active_batch:
                 if native_stats is None:
                     native_stats = dict(site="ane_head", rows=0, jobs=0, verified=config.native_verify)
@@ -1603,19 +2045,174 @@ class MLXStreamingBackend(StreamingBackend):
                 total_loss, total_tokens, acc_grads = ane_pipelined_batch(
                     self, active_batch, cache, config, native_stats, use_ckpt=use_ckpt
                 )
+            elif sft_kl_w > 0.0 or (has_span_shares and not config.train_full_suffix):
+                if config.train_full_suffix:
+                    raise ValueError("sft_kl_weight > 0 requires LoRA SFT (frozen lm_head)")
+                from ..sft_kl_anchor import chunked_head_ce_kl_loss_and_grad
+                from ..models.mistral5_ce_fast import fast_head_ce_loss_and_grad
+
+                use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
+                pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in active_batch]) if use_pf else None
+                try:
+                    for ex in active_batch:
+                        sup_idx, y_sup, tok_weights = self._compute_sft_sup_and_token_weights(ex, config)
+                        n_sup = int(len(sup_idx))
+                        if n_sup == 0:
+                            continue
+                        top_idx_np: np.ndarray | None = None
+                        top_lp_np: np.ndarray | None = None
+                        if sft_kl_w > 0.0:
+                            if self._sft_kl_store is None or not self._sft_kl_store.has(ex.cache_key, sup_idx):
+                                self.cache_sft_kl_topk(
+                                    [ex],
+                                    cache,
+                                    requested_topk=config.sft_kl_topk,
+                                    chunk_tokens=config.ce_chunk_tokens,
+                                )
+                            top_idx_np, top_lp_np = self._sft_kl_store.get(ex.cache_key, sup_idx)
+                        doc_w = (1.0 / math.sqrt(max(1, n_sup))) * 16.0 if config.per_doc_ce == "sqrt" else 1.0
+                        sup_idx_mx = mx.array(sup_idx)
+                        h_mx = self._get_cached_mx(cache, ex.cache_key, prefetcher=pf)
+                        step_stats: dict[str, float] = {}
+
+                        if use_stq_blockwise_sft:
+                            def _top_ce_kl_and_dh(
+                                h_top_det: Any,
+                                _sup_idx: np.ndarray = sup_idx,
+                                _sup_idx_mx: Any = sup_idx_mx,
+                                _y_sup: np.ndarray = y_sup,
+                                _tok_w: np.ndarray = tok_weights,
+                                _t_idx: np.ndarray | None = top_idx_np,
+                                _t_lp: np.ndarray | None = top_lp_np,
+                                _doc_w: float = doc_w,
+                                _stats: dict[str, float] = step_stats,
+                            ) -> tuple[Any, Any]:
+                                h_out_det = mx.stop_gradient(self.container.norm(h_top_det))
+                                shift_det = h_out_det[:, :-1, :].reshape(-1, h_out_det.shape[-1])
+                                act_det = mx.take(shift_det, _sup_idx_mx, axis=0)
+                                if type(self.container.head).__name__ == "STQLinear":
+                                    act_det = act_det.astype(mx.float32)
+                                mx.eval(act_det)
+                                if sft_kl_w > 0.0 and _t_idx is not None and _t_lp is not None:
+                                    tot_v, ce_v, kl_v, dh_sup = chunked_head_ce_kl_loss_and_grad(
+                                        act_det,
+                                        _y_sup,
+                                        _tok_w,
+                                        _t_idx,
+                                        _t_lp,
+                                        self.container.head,
+                                        doc_weight=_doc_w,
+                                        sft_kl_weight=sft_kl_w,
+                                        chunk_tokens=config.ce_chunk_tokens,
+                                        cast_input_bf16=False,
+                                    )
+                                else:
+                                    tot_v, grad_shift = fast_head_ce_loss_and_grad(
+                                        mx.stop_gradient(shift_det.astype(mx.float32)),
+                                        _sup_idx,
+                                        _y_sup,
+                                        _tok_w,
+                                        self.container.head,
+                                        doc_weight=_doc_w,
+                                        chunk_tokens=config.ce_chunk_tokens,
+                                        cast_input_bf16=False,
+                                    )
+                                    ce_v, kl_v = tot_v, 0.0
+                                    dh_sup = mx.take(grad_shift, _sup_idx_mx, axis=0)
+                                mx.eval(dh_sup)
+                                _stats["ce"] = ce_v
+                                _stats["kl"] = kl_v
+                                dh_sup_det = mx.stop_gradient(dh_sup.astype(mx.float32))
+
+                                def _norm_surrogate(ht: Any) -> Any:
+                                    ho = self.container.norm(ht)
+                                    sh = ho[:, :-1, :].reshape(-1, ho.shape[-1])
+                                    ac = mx.take(sh, _sup_idx_mx, axis=0).astype(mx.float32)
+                                    return mx.sum(ac * dh_sup_det)
+
+                                _, dh_top = mx.value_and_grad(_norm_surrogate)(h_top_det)
+                                return mx.array(tot_v, dtype=mx.float32), dh_top.astype(h_top_det.dtype)
+
+                            loss_mx, grads = self._loss_and_grad_blockwise(h_mx, _top_ce_kl_and_dh)
+                        else:
+                            def _surrogate_ce_kl_fn(
+                                h_in: Any,
+                                _sup_idx: np.ndarray = sup_idx,
+                                _sup_idx_mx: Any = sup_idx_mx,
+                                _y_sup: np.ndarray = y_sup,
+                                _tok_w: np.ndarray = tok_weights,
+                                _t_idx: np.ndarray | None = top_idx_np,
+                                _t_lp: np.ndarray | None = top_lp_np,
+                                _doc_w: float = doc_w,
+                                _stats: dict[str, float] = step_stats,
+                            ) -> Any:
+                                h_out = self._forward_container(h_in, use_ckpt=use_ckpt, loop_passes=1)
+                                shift_h = h_out[:, :-1, :].reshape(-1, h_out.shape[-1])
+                                act = mx.take(shift_h, _sup_idx_mx, axis=0)
+                                if type(self.container.head).__name__ == "STQLinear":
+                                    act = act.astype(mx.float32)
+                                if sft_kl_w > 0.0 and _t_idx is not None and _t_lp is not None:
+                                    tot_v, ce_v, kl_v, dh_sup = chunked_head_ce_kl_loss_and_grad(
+                                        act,
+                                        _y_sup,
+                                        _tok_w,
+                                        _t_idx,
+                                        _t_lp,
+                                        self.container.head,
+                                        doc_weight=_doc_w,
+                                        sft_kl_weight=sft_kl_w,
+                                        chunk_tokens=config.ce_chunk_tokens,
+                                        cast_input_bf16=False,
+                                    )
+                                else:
+                                    tot_v, grad_shift = fast_head_ce_loss_and_grad(
+                                        mx.stop_gradient(shift_det := shift_h.astype(mx.float32)),
+                                        _sup_idx,
+                                        _y_sup,
+                                        _tok_w,
+                                        self.container.head,
+                                        doc_weight=_doc_w,
+                                        chunk_tokens=config.ce_chunk_tokens,
+                                        cast_input_bf16=False,
+                                    )
+                                    ce_v, kl_v = tot_v, 0.0
+                                    dh_sup = mx.take(grad_shift, _sup_idx_mx, axis=0)
+                                _stats["ce"] = ce_v
+                                _stats["kl"] = kl_v
+                                linear = mx.sum(act.astype(mx.float32) * mx.stop_gradient(dh_sup))
+                                return linear - mx.stop_gradient(linear) + mx.array(tot_v, dtype=mx.float32)
+
+                            vg_kl = nn.value_and_grad(self.container, _surrogate_ce_kl_fn)
+                            loss_mx, grads = vg_kl(h_mx)
+                        mx.eval(loss_mx, grads)
+                        total_loss += float(loss_mx.item()) / float(denom)
+                        sft_ce_acc += float(step_stats.get("ce", 0.0)) / float(denom)
+                        sft_kl_acc += float(step_stats.get("kl", 0.0)) / float(denom)
+                        total_tokens += n_sup
+                        acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+                        if acc_grads is not grads:
+                            mx.eval(acc_grads)
+                        del loss_mx, grads, h_mx
+                        if hasattr(mx, "clear_cache"):
+                            mx.clear_cache()
+                finally:
+                    if pf is not None:
+                        pf.close()
             else:
-                def _ce_fn(model: Any, h_in: Any, labels: list[int], doc_weight: float):
+                if has_span_shares:
+                    raise ValueError("--span-shares requires LoRA SFT (--no-train-full-suffix)")
+                def _ce_fn(h_in: Any, labels: list[int], doc_weight: float):
                     h_out = self._forward_container(h_in, use_ckpt=use_ckpt, loop_passes=1)
                     # STQ returns its input dtype. Keep supervised logits and CE
                     # gradients in FP32, as on the decoded native output head.
-                    if type(model.head).__name__ == "STQLinear":
+                    if type(self.container.head).__name__ == "STQLinear":
                         h_out = h_out.astype(mx.float32)
                     loss, _ = mlx_chunked_ce_loss(
-                        h_out, labels, model.head, chunk_tokens=config.ce_chunk_tokens
+                        h_out, labels, self.container.head, chunk_tokens=config.ce_chunk_tokens
                     )
                     return loss * doc_weight
 
-                vg = nn.value_and_grad(self.container, partial(_ce_fn, self.container))
+                vg = nn.value_and_grad(self.container, _ce_fn)
                 use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
                 pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in active_batch]) if use_pf else None
                 try:
@@ -1623,25 +2220,54 @@ class MLXStreamingBackend(StreamingBackend):
                         h_mx = self._get_cached_mx(cache, ex.cache_key, prefetcher=pf)
                         doc_w = (1.0 / math.sqrt(max(1, ex.supervised_tokens))) * 16.0 if config.per_doc_ce == "sqrt" else 1.0
                         assisted = None
-                        if native_stats is not None:
+                        if native_stats is not None and sft_kl_w <= 0.0:
                             assisted = assisted_head(
                                 self, h_mx, ex.labels, doc_w, config, native_stats, use_ckpt=use_ckpt
                             )
                         if config.phone_gradient and not phone_stats["attempts"] and lora_lr > 0:
                             from ..phone import assisted_grad
                             assisted = assisted_grad(
-                                self, _ce_fn, ex, h_mx, doc_w, phone_stats,
+                                self, lambda _m, hi, lb, dw: _ce_fn(hi, lb, dw), ex, h_mx, doc_w, phone_stats,
                                 step=step, projection=config.phone_target,
                             )
-                        loss_mx, grads = assisted if assisted is not None else vg(h_mx, ex.labels, doc_w)
+                        if assisted is not None:
+                            loss_mx, grads = assisted
+                        elif use_stq_blockwise_sft:
+                            def _top_ce_and_dh(
+                                h_top_det: Any,
+                                _labels: list[int] = ex.labels,
+                                _dw: float = doc_w,
+                            ) -> tuple[Any, Any]:
+                                def _norm_ce(ht: Any) -> Any:
+                                    ho = self.container.norm(ht)
+                                    if type(self.container.head).__name__ == "STQLinear":
+                                        ho = ho.astype(mx.float32)
+                                    l_val, _ = mlx_chunked_ce_loss(
+                                        ho, _labels, self.container.head, chunk_tokens=config.ce_chunk_tokens
+                                    )
+                                    return l_val * _dw
+
+                                l_mx, dh_top = mx.value_and_grad(_norm_ce)(h_top_det)
+                                return l_mx, dh_top.astype(h_top_det.dtype)
+
+                            loss_mx, grads = self._loss_and_grad_blockwise(h_mx, _top_ce_and_dh)
+                        else:
+                            loss_mx, grads = vg(h_mx, ex.labels, doc_w)
                         mx.eval(loss_mx, grads)
                         total_loss += float(loss_mx.item()) / float(denom)
                         total_tokens += ex.supervised_tokens
                         acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+                        if acc_grads is not grads:
+                            mx.eval(acc_grads)
+                        del loss_mx, grads, h_mx
+                        if hasattr(mx, "clear_cache"):
+                            mx.clear_cache()
                 finally:
                     if pf is not None:
                         pf.close()
 
+        if not math.isfinite(total_loss):
+            raise ValueError(f"Non-finite MLX loss at step {step}")
         grad_norm_val = 0.0
         teleport_stats: dict[str, Any] | None = None
         if acc_grads is not None:
@@ -1658,37 +2284,34 @@ class MLXStreamingBackend(StreamingBackend):
                 mean_grads = tree_map(lambda g: g / float(denom), acc_grads)
                 # Separate gradient norm clipping & optimizer updates for LoRA/blocks vs WorkspaceEntry gates/mixer!
                 blk_grads = mean_grads.get("blocks_group")
-                if blk_grads and tree_flatten(blk_grads) and lora_lr > 0.0:
+                if blk_grads and tree_flatten(blk_grads) and (lora_lr > 0.0 or config.objective == "dpo"):
                     clipped_blk, b_gnorm = optim.clip_grad_norm(blk_grads, max_norm=config.max_grad_norm)
-                    if native_stats is not None:
-                        mx.eval(b_gnorm)
-                        if not math.isfinite(float(b_gnorm.item())):
-                            raise ValueError("Non-finite native gradient norm. No optimizer update applied.")
-                    self.lora_optimizer.update(self.container.blocks_group, clipped_blk)
-
                 entry_grads = mean_grads.get("workspace_entry")
+                clipped_ent = None
                 if self.workspace_entry is not None and entry_grads:
                     clipped_ent, e_gnorm = optim.clip_grad_norm(entry_grads, max_norm=config.max_grad_norm)
+
+                grad_norm_val = _validate_mlx_gradients(
+                    mx, step, (clipped_blk, b_gnorm), (clipped_ent, e_gnorm)
+                )
+
+                self.lora_optimizer.learning_rate = lora_lr
+                self.gate_optimizer.learning_rate = gate_lr
+                self.mixer_optimizer.learning_rate = base_lr
+                if clipped_blk is not None and lora_lr > 0.0:
+                    self.lora_optimizer.update(self.container.blocks_group, clipped_blk)
+                if clipped_ent is not None:
                     if "gates" in clipped_ent:
                         self.gate_optimizer.update(self.workspace_entry.gates, clipped_ent["gates"])
                     if "mixer" in clipped_ent:
                         self.mixer_optimizer.update(self.workspace_entry.mixer, clipped_ent["mixer"])
 
-                eval_targets = [
+                mx.eval(
                     self.container.parameters(),
                     self.lora_optimizer.state,
                     self.gate_optimizer.state,
                     self.mixer_optimizer.state,
-                ]
-                if b_gnorm is not None:
-                    eval_targets.append(b_gnorm)
-                if e_gnorm is not None:
-                    eval_targets.append(e_gnorm)
-                mx.eval(*eval_targets)
-                if b_gnorm is not None:
-                    grad_norm_val = float(b_gnorm.item())
-                if e_gnorm is not None:
-                    grad_norm_val = math.hypot(grad_norm_val, float(e_gnorm.item()))
+                )
 
                 if self._geometry is not None and self._geometry.active:
                     if clipped_blk is not None:
@@ -1720,6 +2343,14 @@ class MLXStreamingBackend(StreamingBackend):
                 if teleport_stats and teleport_stats.get("teleported_sites", 0) > 0
                 else {}
             ),
+            **(
+                {
+                    "sft_ce_loss": round(sft_ce_acc, 6),
+                    "sft_kl_loss": round(sft_kl_acc, 6),
+                }
+                if config.objective == "sft" and float(getattr(config, "sft_kl_weight", 0.0) or 0.0) > 0.0
+                else {}
+            ),
             "loss": round(total_loss, 6),
             "grad_norm": round(grad_norm_val, 6),
             "lr": base_lr,
@@ -1738,59 +2369,6 @@ class MLXStreamingBackend(StreamingBackend):
             out_stats["tanh_gs_t2"] = round(float(gs_v.item()), 5)
             out_stats["tanh_gm_t2"] = round(float(gm_v.item()), 5)
         return out_stats
-
-    @_inference_mode
-    def evaluate_nll(
-        self,
-        examples: list[TokenizedExample],
-        cache: PackedBoundaryCache,
-        *,
-        chunk_tokens: int = 256,
-        adapter_enabled: bool = True,
-        track_questions: bool = False,
-        loop_depth: int | None = None,
-        return_per_example: bool = False,
-    ) -> dict[str, Any]:
-        mx = self.mx
-        self._set_adapters_enabled(adapter_enabled)
-        passes = max(1, int(loop_depth or 1)) if adapter_enabled else 1
-        total_nll = 0.0
-        total_sup = 0
-        questions = []
-        row_nlls: list[dict[str, Any]] | None = [] if return_per_example else None
-        use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in ("1", "true", "yes", "on")
-        pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in examples]) if use_pf else None
-        try:
-            for ex in examples:
-                h_mx = self._get_cached_mx(cache, ex.cache_key, prefetcher=pf)
-                h_out = self._forward_container(h_mx, use_ckpt=False, loop_passes=passes)
-                matches = [] if track_questions and len(questions) < 32 else None
-                nll_sum, n_sup = mlx_chunked_supervised_nll_sum(
-                    h_out, ex.labels, self.container.head, chunk_tokens=chunk_tokens, matches=matches
-                )
-                mx.eval(nll_sum)
-                loss = float(nll_sum.item())
-                total_nll += loss
-                if matches is not None:
-                    questions.append(dict(nll=round(loss / max(1, n_sup), 6), exact=bool(matches) and all(matches)))
-                if row_nlls is not None:
-                    row_nlls.append({"example_id": ex.example_id, "cache_key": ex.cache_key, "nll_sum": loss, "supervised_tokens": n_sup})
-                total_sup += n_sup
-        finally:
-            if pf is not None:
-                pf.close()
-            self._set_adapters_enabled(True)
-
-        mean_nll = total_nll / max(1, total_sup)
-        return {
-            **({"questions": questions} if questions else {}),
-            **({"row_nlls": row_nlls} if row_nlls is not None else {}),
-            "nll": round(mean_nll, 6),
-            "perplexity": round(math.exp(min(20.0, mean_nll)), 4),
-            "supervised_tokens": total_sup,
-            "adapter_enabled": adapter_enabled,
-            "loop_depth": passes,
-        }
 
     @_inference_mode
     def evaluate_multi_depth_nll(
@@ -1962,52 +2540,7 @@ class MLXStreamingBackend(StreamingBackend):
         return ids[len(prompt_ids) :]
 
     def warmstart_weights(self, donor_path: str | Path) -> dict[str, Any]:
-        """Load matching LoRA / WorkspaceEntry / suffix tensors from a donor checkpoint on MLX."""
-        from mlx.utils import tree_flatten, tree_unflatten
-
-        mx = self.mx
-        dp = Path(donor_path).expanduser()
-        cand_files: list[Path] = []
-        if dp.is_file():
-            cand_files.append(dp)
-        elif dp.is_dir():
-            for name in ("trainable.safetensors", "adapters.safetensors", "loop.safetensors", "adapter_model.safetensors"):
-                if (dp / name).is_file():
-                    cand_files.append(dp / name)
-
-        donor_tensors: dict[str, Any] = {}
-        for cf in cand_files:
-            loaded = mx.load(str(os.path.abspath(str(cf))))
-            donor_tensors.update(loaded)
-
-        for layer, path in self.lora_paths:
-            for factor in ("lora_a", "lora_b"):
-                source = f"model.layers.{layer}.{path}.{factor}"
-                dest = f"blocks_group.blocks.{layer - self.boundary_layer}.{path}.{factor}"
-                if source in donor_tensors:
-                    donor_tensors[dest] = donor_tensors[source]
-
-        cur_flat = dict(tree_flatten(self.container.trainable_parameters()))
-        updates: list[tuple[str, Any]] = []
-        skipped_mismatch: list[str] = []
-        for k, cur_v in cur_flat.items():
-            cand_v = donor_tensors.get(k)
-            if cand_v is None:
-                continue
-            if tuple(cand_v.shape) != tuple(cur_v.shape):
-                skipped_mismatch.append(f"{k}: donor={tuple(cand_v.shape)} vs model={tuple(cur_v.shape)}")
-                continue
-            updates.append((k, cand_v.astype(cur_v.dtype)))
-
-        if updates:
-            self.container.update(tree_unflatten(updates))
-            mx.eval(self.container.parameters())
-
-        return {
-            "copied": len(updates),
-            "skipped_missing": len(cur_flat) - len(updates) - len(skipped_mismatch),
-            "skipped_shape_mismatch": skipped_mismatch,
-        }
+        return warmstart_mlx_weights(self, donor_path, layout="mlx")
 
     def save_checkpoint(self, ckpt_dir: Path, metadata: dict[str, Any]) -> None:
         from mlx.utils import tree_flatten
@@ -2020,7 +2553,8 @@ class MLXStreamingBackend(StreamingBackend):
             # 1. Persist ALL trainable parameters (covers LoRA, WorkspaceEntry, AND train_full_suffix=True!)
             trainable_flat = {k: v for k, v in tree_flatten(self.container.trainable_parameters())}
             if trainable_flat:
-                mx.save_safetensors(str(tmp_dir / "trainable.safetensors"), trainable_flat)
+                mx.save_safetensors(str(tmp_dir / "trainable.safetensors"), trainable_flat,
+                                    metadata=warmstart_metadata(self.boundary_layer))
 
             # 2. Also save canonical LoRA keys for direct inspection/compatibility
             lora_tensors: dict[str, Any] = {}
@@ -2030,79 +2564,13 @@ class MLXStreamingBackend(StreamingBackend):
             if lora_tensors:
                 mx.save_safetensors(str(tmp_dir / "adapters.safetensors"), lora_tensors)
 
-            # 3. Persist exact AdamW optimizer moment states so `--resume` never spikes loss!
-            opt_flat: dict[str, Any] = {}
-            for prefix, opt in (
-                ("lora", self.lora_optimizer),
-                ("gate", self.gate_optimizer),
-                ("mixer", self.mixer_optimizer),
-            ):
-                if opt is not None and opt.state:
-                    for k, v in tree_flatten(opt.state):
-                        if isinstance(v, mx.array):
-                            opt_flat[f"{prefix}.{k}"] = v
-            if opt_flat:
-                mx.save_safetensors(str(tmp_dir / "optimizer.safetensors"), opt_flat)
-            if self._geometry is not None and self._geometry.active:
-                self._geometry.save(tmp_dir / "geometry_state.npz")
-
-            (tmp_dir / "state.json").write_text(json.dumps(metadata, indent=2))
+            self._save_checkpoint_state(tmp_dir, metadata)
             if ckpt_dir.exists():
                 shutil.rmtree(ckpt_dir)
             os.replace(tmp_dir, ckpt_dir)
         except Exception:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
-
-    def load_checkpoint(self, ckpt_dir: Path) -> dict[str, Any]:
-        from mlx.utils import tree_unflatten
-
-        mx = self.mx
-        trainable_path = Path(os.path.abspath(str(ckpt_dir / "trainable.safetensors")))
-        st_path = Path(os.path.abspath(str(ckpt_dir / "adapters.safetensors")))
-        opt_path = Path(os.path.abspath(str(ckpt_dir / "optimizer.safetensors")))
-
-        if trainable_path.is_file():
-            loaded_tr = mx.load(str(trainable_path))
-            if self.workspace_entry is not None:
-                from mlx.utils import tree_flatten
-
-                for name, tensor in tree_flatten(self.workspace_entry.gates.parameters()):
-                    saved = loaded_tr.get(f"workspace_entry.gates.{name}")
-                    if saved is None or saved.shape != tensor.shape:
-                        raise ValueError("Loop gate shapes changed. Use the original depth for resume.")
-            self.container.update(tree_unflatten(list(loaded_tr.items())))
-        elif st_path.is_file():
-            loaded = mx.load(str(st_path))
-            for lidx, mpath, mod in self._iter_lora_wrappers():
-                mod.lora_a = loaded[f"model.layers.{lidx}.{mpath}.lora_a"]
-                mod.lora_b = loaded[f"model.layers.{lidx}.{mpath}.lora_b"]
-
-        if opt_path.is_file():
-            loaded_opt = mx.load(str(opt_path))
-            for prefix, opt in (
-                ("lora", self.lora_optimizer),
-                ("gate", self.gate_optimizer),
-                ("mixer", self.mixer_optimizer),
-            ):
-                sub_items = [
-                    (k[len(prefix) + 1 :], v)
-                    for k, v in loaded_opt.items()
-                    if k.startswith(f"{prefix}.")
-                ]
-                if opt is not None and sub_items:
-                    opt.state = tree_unflatten(sub_items)
-
-        mx.eval(
-            self.container.parameters(),
-            self.lora_optimizer.state,
-            self.gate_optimizer.state,
-            self.mixer_optimizer.state,
-        )
-        geom_path = Path(os.path.abspath(str(ckpt_dir / "geometry_state.npz")))
-        if geom_path.is_file() and self._geometry is not None:
-            self._geometry.load(geom_path)
-        return json.loads((ckpt_dir / "state.json").read_text())
 
     def export_adapters(self, export_dir: Path, config: RunConfig) -> dict[str, Any]:
         from mlx.utils import tree_flatten
@@ -2179,15 +2647,29 @@ class MLXStreamingBackend(StreamingBackend):
             )
         )
 
-        sushi_meta: dict[str, Any] = {
-            "format": "layerstream-sushi-wide1",
-            "base_model": config.model,
-            "boundary_layer": self.boundary_layer,
-            "rank": config.lora_rank,
-            "scale": scale_val,
-            **({"lora_layers": sorted_layers} if is_restricted_layers else {}),
-        }
-        if self.workspace_entry is not None and self.loop_core_range is not None:
+        from ..config import build_sushi_lora_metadata
+
+        exported_targets = sorted({mpath for _, mpath, _ in self._iter_lora_wrappers()})
+        has_loop = (
+            getattr(self, "workspace_entry", None) is not None
+            and getattr(self, "loop_core_range", None) is not None
+        )
+        sushi_meta: dict[str, Any] = build_sushi_lora_metadata(
+            base_model=config.model,
+            boundary_layer=self.boundary_layer,
+            rank=config.lora_rank,
+            alpha=config.lora_alpha,
+            scale=scale_val,
+            adapter_layers=sorted_layers,
+            is_restricted_layers=is_restricted_layers,
+            targets=exported_targets,
+            sushi_safetensors_path=sushi_dir / "adapter.safetensors",
+            model_type=self.spec.model_type,
+            objective=config.objective,
+            train_full_suffix=config.train_full_suffix,
+            has_loop=has_loop,
+        )
+        if has_loop:
             loop_flat = {k: v for k, v in tree_flatten(self.workspace_entry.parameters())}
             mx.save_safetensors(str(sushi_dir / "loop.safetensors"), loop_flat)
             sushi_meta["loop"] = {
@@ -2207,6 +2689,7 @@ class MLXStreamingBackend(StreamingBackend):
             "sushi_adapter_dir": str(sushi_dir),
             "num_lora_tensors": len(peft_t),
             "native_text_adapter": self.inkling is not None or self._layer_kw_qwen4,
+            "sushi_compatible": bool(sushi_meta["sushi_compatible"]),
         }
 
     def memory_limit_gb(self) -> float | None:

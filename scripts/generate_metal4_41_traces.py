@@ -439,9 +439,17 @@ def discover_decontaminated_m4_and_m41_work_queue(
     m41_Quota = max(1, round(len(selected) * 0.32))
     m41_assigned = 0
 
+    def _extract_kbench_user_prompt(task_obj: Any) -> str:
+        raw_pm = build_prompt(task_obj, with_profile=False)
+        if isinstance(raw_pm, list):
+            for msg in raw_pm:
+                if isinstance(msg, dict) and msg.get("role") == "user":
+                    return str(msg.get("content") or "").strip()
+        return str(raw_pm).strip()
+
     for idx, t_obj in enumerate(selected):
         tid = str(t_obj.name)
-        base_prompt = str(build_prompt(t_obj, with_profile=False))
+        base_prompt = _extract_kbench_user_prompt(t_obj)
         base_src = str(getattr(t_obj, "source", "") or "")
         wants_41 = (m41_assigned < m41_Quota) and (bool(METAL41_PRIORITY_RE.search(tid)) or (idx % 3 == 2))
         target_std = "metal4.1" if wants_41 else "metal4.0"
@@ -471,7 +479,7 @@ def discover_decontaminated_m4_and_m41_work_queue(
                     "task_id": tid,
                     "target_std": dual_std,
                     "family": str(getattr(t_obj, "family", "matmul")),
-                    "base_prompt": str(build_prompt(t_obj, with_profile=False)),
+                    "base_prompt": _extract_kbench_user_prompt(t_obj),
                     "baseline_code": str(getattr(t_obj, "source", "") or ""),
                 })
     work_items.sort(key=lambda w: (0 if w["task_id"] in front_names else 1, w["work_id"]))

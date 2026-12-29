@@ -8,9 +8,9 @@ from pathlib import Path
 import numpy as np
 
 from .backends import create_backend
-from .config import RunConfig
+from .config import RunConfig, local_text_config, sushi_lora_capability, text_model_type
 from .data import SimpleTokenizerAdapter, prepare_dataset
-from .datasets import question_bank
+from .datasets import matches_question_bank
 from .deepseek_eval import META, sha
 from .quant_cache import PackedBoundaryCache
 
@@ -54,6 +54,7 @@ def seal_export(
         manifest["sha256"] = _fingerprints(root, Path(cfg.model).expanduser())
         manifest["training_backend"] = backend or cfg.backend
         manifest["validation_key"] = validation_key
+        manifest["validation_version"] = 3
 
 
 def _check_factors(root, manifest, cfg, layers):
@@ -115,7 +116,7 @@ def _check_factors(root, manifest, cfg, layers):
 def _deepseek_layout(model: Path) -> str:
     """Distinguish physical layouts even when their text configuration is identical."""
     raw = json.loads((model / "config.json").read_text())
-    cfg = raw.get("text_config", raw)
+    cfg = raw.get("text_config") or raw
     expected = dict(
         num_hidden_layers=40,
         hidden_size=5120,
@@ -124,7 +125,7 @@ def _deepseek_layout(model: Path) -> str:
         o_groups=8,
         engram_layer_ids=[1, 14],
     )
-    if raw.get("model_type") != "deepseek_v41" or any(cfg.get(k) != v for k, v in expected.items()):
+    if text_model_type(raw) not in ("deepseek_v41", "deepseek_v41_text") or any(cfg.get(k) != v for k, v in expected.items()):
         raise ValueError("Expected the supported 40-layer DeepSeek Flash text architecture")
     if "omlx_deepseek_v41" in raw:
         raise ValueError("The oQ4e layout cannot use the publisher or STQ deployment profile")
@@ -265,21 +266,48 @@ def inspect_export(directory: Path, *, model_dir: Path | None = None) -> dict:
     paths, inactive = _check_factors(root, manifest, cfg, layers)
     if inactive == manifest["num_lora_tensors"] // 2 or scale == 0:
         warnings.append("All LoRA updates are zero. Check supervision and optimizer settings.")
+    if "alpha" in sushi and sushi["alpha"] is not None and sushi["alpha"] != alpha:
+        raise ValueError("Sushi adapter alpha mismatch")
+    if "lora_round" in sushi and sushi["lora_round"] not in ("sushi", "trainer"):
+        raise ValueError("Invalid Sushi adapter lora_round")
+    if "weight_dtype" in sushi and sushi["weight_dtype"] not in ("float32", "bfloat16", "float16"):
+        raise ValueError("Invalid Sushi adapter weight_dtype")
+    if "adapter_sha256" in sushi and sushi["adapter_sha256"] is not None:
+        if sushi["adapter_sha256"] != hashes["files"]["sushi_adapter/adapter.safetensors"]:
+            raise ValueError("Sushi adapter_sha256 does not match adapter.safetensors")
+    if "adapter_layers" in sushi and sushi["adapter_layers"] != sorted(layers):
+        raise ValueError("Sushi adapter_layers do not match exported LoRA layers")
+    if "targets" in sushi and sushi["targets"] != paths:
+        raise ValueError("Sushi targets do not match exported LoRA projections")
     native = bool(manifest.get("native_text_adapter")) or cfg.quant_mode.startswith("stq_")
-    if (model / "config.json").is_file():
-        config = json.loads((model / "config.json").read_text())
-        model_type = str(
-            config.get("text_config", config).get("model_type", config.get("model_type", ""))
-        )
-        result["model_type"] = model_type
-        native |= model_type.startswith(("inkling2", "qwen4"))
-        if model_type.startswith("inkling"):
+    kind, _ = local_text_config(model)
+    if kind:
+        result["model_type"] = kind
+        native |= kind.startswith(("inkling2", "qwen4", "mistral5"))
+        if kind.startswith("inkling"):
             warnings.append(
                 "Verify the exact Inkling size and quantization. Reduced fixtures cannot certify a full pack."
             )
-    elif (model / "params.json").is_file():
-        result["model_type"] = "mistral5"
-        native = True
+    if "sushi_compatible" in sushi and not isinstance(sushi["sushi_compatible"], bool):
+        raise ValueError("Invalid sushi_compatible flag in Sushi adapter_config.json")
+    compatible, unsupported_sushi = sushi_lora_capability(
+        kind, paths, rank=rank, objective=cfg.objective,
+        train_full_suffix=cfg.train_full_suffix, has_loop="loop" in sushi,
+    )
+    if "unsupported_sushi_targets" in sushi:
+        if not isinstance(sushi["unsupported_sushi_targets"], list) or sorted(
+            sushi["unsupported_sushi_targets"]
+        ) != unsupported_sushi:
+            raise ValueError("Sushi unsupported_sushi_targets mismatch")
+    family = "Qwen4" if kind.startswith("qwen4") else kind
+    if sushi.get("sushi_compatible") is True and unsupported_sushi:
+        base = "Qwen4" if kind.startswith("qwen4") else f"non-Qwen4 ({kind})"
+        raise ValueError(f"Sushi adapter claims incompatible projections on a {base} base model")
+    sushi_compatible = bool(
+        compatible and sushi.get("sushi_compatible") is True
+        and isinstance(sushi.get("adapter_sha256"), str)
+        and sushi["adapter_sha256"] == hashes["files"]["sushi_adapter/adapter.safetensors"]
+    )
     unbound = {}
     for name, keys in (("peft", peft.get("target_modules", [])), ("mlx", params.get("keys", []))):
         missing = [
@@ -300,9 +328,15 @@ def inspect_export(directory: Path, *, model_dir: Path | None = None) -> dict:
         factors_match=True,
         unmapped_targets=unbound,
         native_text_adapter=native,
-        deployment="Use LayerStream built-in evaluation. External adapter binding requires a compatible runtime."
-        if native or unbound
-        else "MLX and PEFT exports agree. Test the intended runtime with the same base before serving.",
+        sushi_compatible=sushi_compatible,
+        unsupported_sushi_targets=unsupported_sushi,
+        deployment=f"Use LayerStream built-in evaluation or Sushi --lora on {family} with a compatible runtime."
+        if sushi_compatible
+        else (
+            "Use LayerStream built-in evaluation. External adapter binding requires a compatible runtime."
+            if native or unbound
+            else "MLX and PEFT exports agree. Test the intended runtime with the same base before serving."
+        ),
     )
 
 
@@ -353,7 +387,7 @@ def verify_adapter(directory: Path, tolerance: float = 1e-4) -> dict:
     bank_file = directory / "questions.json"
     if bank_file.is_file():
         recorded = json.loads(bank_file.read_text())
-        if question_bank([], rows[:32])["id"] != recorded["id"]:
+        if not matches_question_bank(recorded, rows[:32]):
             raise ValueError("Validation questions or supervision changed since training")
     k = cfg.boundary_layer
     if (
@@ -361,25 +395,28 @@ def verify_adapter(directory: Path, tolerance: float = 1e-4) -> dict:
         or not (Path(cfg.cache.cache_dir).expanduser() / "index.json").is_file()
     ):
         raise ValueError("Verification requires the original boundary cache")
+    from .trainer import _cache_binding
+
     cache = PackedBoundaryCache(
         cfg.cache.cache_dir,
-        {
-            "backend_family": "hf-causal-lm",
-            "boundary_layer": k,
-            "hidden_size": backend.spec.hidden_size,
-            "model_sha256": backend.streamer.identity_sha256(k),
-        },
+        _cache_binding(backend, k, Path(cfg.cache.cache_dir).expanduser()),
+        require_cache=True,
         cache_dtype=cfg.cache.cache_dtype,
         group_size=cfg.cache.group_size,
     )
+    backend.setup_suffix(k, cfg)
     if manifest.get("validation_key"):
-        from .trainer import _validation_key
+        from .trainer import _execution_fingerprint, _model_fingerprint, _scoring_binding, _validation_key
 
-        if _validation_key(cfg, rows, cache.binding, backend.name) != manifest["validation_key"]:
+        version = manifest.get("validation_version", 1)
+        binding = cache.binding
+        if version == 3:
+            binding = _scoring_binding(binding, dict(scoring=_execution_fingerprint(backend, cfg),
+                                                      model_sha256=_model_fingerprint(backend, k, cache.dir)))
+        if _validation_key(cfg, rows, binding, backend.name, version=version) != manifest["validation_key"]:
             raise ValueError("Validation rows, supervision or model binding changed since training")
     for row in rows:
         cache.get(row.cache_key, verify_checksum=True)
-    backend.setup_suffix(k, cfg)
     fmt = "mlx_adapter" if backend.name == "mlx" else "peft"
     audit = backend.warmstart_weights(directory / "exported_adapters" / fmt)
     loaded = audit.get("copied", audit.get("copied_tensors"))

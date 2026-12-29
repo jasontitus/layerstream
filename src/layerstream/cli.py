@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -15,8 +16,6 @@ from .config import (
     VALID_EVAL_ENGINES,
     VALID_OBJECTIVES,
     VALID_QUANTS,
-    CacheConfig,
-    EvalConfig,
     RunConfig,
     lora_targets,
     parse_lora_layers,
@@ -117,239 +116,76 @@ def cmd_plan(args: argparse.Namespace) -> int:
 
 
 def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
-    explicit: set[str] = set(getattr(args, "_explicit_dests", set()) or ())
-    if getattr(args, "config", None):
-        cfg = RunConfig.load(args.config)
-        direct_overrides = {
-            "model": "model",
-            "data": "data",
-            "val_data": "val_data",
-            "output": "output_dir",
-            "backend": "backend",
-            "target_memory_gb": "target_memory_gb",
-            "reserve_memory_gb": "reserve_memory_gb",
-            "boundary_layer": "boundary_layer",
-            "pin_suffix_layers": "pin_suffix_layers",
-            "quant_mode": "quant_mode",
-            "rco_bpw": "rco_target_bpw",
-            "objective": "objective",
-            "lora_rank": "lora_rank",
-            "lora_alpha": "lora_alpha",
-            "freeze_readout_layers": "freeze_readout_layers",
-            "train_full_suffix": "train_full_suffix",
-            "loop_core_span": "loop_core_span",
-            "freeze_lora_steps": "freeze_lora_steps",
-            "anchor_dropout": "anchor_dropout",
-            "prog_margin_w": "prog_margin_w",
-            "pass_tokens": "pass_tokens",
-            "pack_bfd": "pack_bfd",
-            "per_doc_ce": "per_doc_ce",
-            "span_shares": "span_shares",
-            "export_sushi_fold": "export_sushi_fold",
-            "cache_only": "cache_only",
-            "require_cache": "require_cache",
-            "warmstart_from": "warmstart_from",
-            "steps": "steps",
-            "batch_size": "batch_size",
-            "grad_accum": "grad_accum_steps",
-            "lr": "learning_rate",
-            "max_seq_len": "max_seq_len",
-            "ce_chunk_tokens": "ce_chunk_tokens",
-            "save_every": "save_every_steps",
-            "early_stopping_patience": "early_stopping_patience",
-            "phone_gradient": "phone_gradient",
-            "phone_target": "phone_target",
-            "tracker": "tracker",
-        }
-        for arg_name, cfg_field in direct_overrides.items():
-            if arg_name in explicit or (
-                not explicit
-                and arg_name in ("model", "data", "val_data", "output", "warmstart_from", "span_shares")
-                and getattr(args, arg_name, None) is not None
-            ):
-                setattr(cfg, cfg_field, getattr(args, arg_name))
-        if "no_delta_rms_match" in explicit or getattr(args, "no_delta_rms_match", False):
-            cfg.delta_rms_match = not bool(args.no_delta_rms_match)
+    # Parse file structure without resolving defaults or validating combinations
+    # until every explicit override has been applied, including nested options.
+    options = RunConfig.load_fields(args.config) if args.config else {}
+    explicit = getattr(args, "_explicit_dests", ())
+    aliases = {
+        "output_dir": "output",
+        "rco_target_bpw": "rco_bpw",
+        "grad_accum_steps": "grad_accum",
+        "learning_rate": "lr",
+        "save_every_steps": "save_every",
+        "teleport_every_steps": "teleport_every",
+    }
+    for field in fields(RunConfig):
+        dest = aliases.get(field.name, field.name)
+        if dest in explicit:
+            options[field.name] = getattr(args, dest)
+    if not all(options.get(k) for k in ("model", "data", "output_dir")):
+        raise ValueError("Provide --config <file.yaml|json> OR --model, --data, and --output")
+    if args.lora_layers is not None:
+        options["lora_layers"] = parse_lora_layers(args.lora_layers)
+    cfg = RunConfig(**options)
 
-        cache_overrides = {
-            "cache_dir": "cache_dir",
-            "cache_dtype": "cache_dtype",
-            "stem_ram_gb": "stem_ram_cache_gb",
-            "disk_quota_gb": "disk_quota_gb",
-            "purge_prefix_shards": "purge_prefix_shards",
-        }
-        for arg_name, cache_field in cache_overrides.items():
-            if arg_name in explicit:
-                setattr(cfg.cache, cache_field, getattr(args, arg_name))
+    for dest, name in (
+        ("cache_dir", "cache_dir"),
+        ("cache_dtype", "cache_dtype"),
+        ("stem_ram_gb", "stem_ram_cache_gb"),
+        ("disk_quota_gb", "disk_quota_gb"),
+        ("purge_prefix_shards", "purge_prefix_shards"),
+    ):
+        if dest in explicit:
+            setattr(cfg.cache, name, getattr(args, dest))
+    for dest, name in (
+        ("eval_engine", "engine"),
+        ("eval_every", "eval_every_steps"),
+        ("eval_url", "server_url"),
+        ("eval_model", "server_model"),
+        ("eval_cmd", "custom_command"),
+        ("loop_eval_depths", "loop_eval_depths"),
+    ):
+        if dest in explicit:
+            setattr(cfg.eval, name, getattr(args, dest))
+    if "eval_tasks" in explicit:
+        cfg.eval.lm_eval_tasks = [t.strip() for t in args.eval_tasks.split(",") if t.strip()]
+    if args.gen_compare or args.no_gen_compare:
+        cfg.eval.compare_generations = not args.no_gen_compare
 
-        eval_overrides = {
-            "eval_engine": "engine",
-            "eval_every": "eval_every_steps",
-            "eval_url": "server_url",
-            "eval_model": "server_model",
-            "eval_cmd": "custom_command",
-        }
-        for arg_name, eval_field in eval_overrides.items():
-            if arg_name in explicit:
-                setattr(cfg.eval, eval_field, getattr(args, arg_name))
-        if "eval_tasks" in explicit:
-            cfg.eval.lm_eval_tasks = (
-                [t.strip() for t in args.eval_tasks.split(",") if t.strip()]
-                if args.eval_tasks
-                else []
-            )
-        if "gen_compare" in explicit and args.gen_compare:
-            cfg.eval.compare_generations = True
-        if "no_gen_compare" in explicit and args.no_gen_compare:
-            cfg.eval.compare_generations = False
-    else:
-        if not args.model or not args.data or not args.output:
-            raise ValueError("Provide --config <file.yaml|json> OR --model, --data, and --output")
-        cfg = RunConfig(
-            model=args.model,
-            data=args.data,
-            output_dir=args.output,
-            val_data=args.val_data,
-            backend=args.backend,
-            target_memory_gb=args.target_memory_gb,
-            reserve_memory_gb=args.reserve_memory_gb,
-            boundary_layer=args.boundary_layer,
-            pin_suffix_layers=args.pin_suffix_layers,
-            quant_mode=args.quant_mode,
-            rco_target_bpw=args.rco_bpw,
-            objective=args.objective,
-            lora_rank=args.lora_rank,
-            lora_alpha=args.lora_alpha,
-            freeze_readout_layers=args.freeze_readout_layers,
-            train_full_suffix=args.train_full_suffix,
-            loop_core_span=args.loop_core_span,
-            freeze_lora_steps=args.freeze_lora_steps,
-            delta_rms_match=not args.no_delta_rms_match,
-            anchor_dropout=args.anchor_dropout,
-            prog_margin_w=args.prog_margin_w,
-            pass_tokens=args.pass_tokens,
-            pack_bfd=bool(getattr(args, "pack_bfd", False)),
-            per_doc_ce=args.per_doc_ce,
-            span_shares=getattr(args, "span_shares", None),
-            export_sushi_fold=bool(getattr(args, "export_sushi_fold", False)),
-            cache_only=args.cache_only,
-            require_cache=args.require_cache,
-            warmstart_from=args.warmstart_from,
-            steps=args.steps,
-            batch_size=args.batch_size,
-            grad_accum_steps=args.grad_accum,
-            learning_rate=args.lr,
-            max_seq_len=args.max_seq_len,
-            ce_chunk_tokens=args.ce_chunk_tokens,
-            eigen_swa=bool(getattr(args, "eigen_swa", False))
-            and not bool(getattr(args, "no_eigen_swa", False)),
-            eigen_swa_val_gate=not bool(getattr(args, "no_eigen_swa_val_gate", False)),
-            eigen_swa_procrustes=not bool(getattr(args, "no_eigen_swa_procrustes", False)),
-            eigen_swa_tau=getattr(args, "eigen_swa_tau", None),
-            eigen_swa_start_frac=(
-                args.eigen_swa_start_frac
-                if getattr(args, "eigen_swa_start_frac", None) is not None
-                else 0.70
-            ),
-            eigen_swa_lam_min=(
-                args.eigen_swa_lam_min
-                if getattr(args, "eigen_swa_lam_min", None) is not None
-                else -0.2
-            ),
-            eigen_swa_lam_max=(
-                args.eigen_swa_lam_max
-                if getattr(args, "eigen_swa_lam_max", None) is not None
-                else 1.0
-            ),
-            rank_teleport=bool(getattr(args, "rank_teleport", False))
-            and not bool(getattr(args, "no_rank_teleport", False)),
-            teleport_every_steps=(
-                args.teleport_every
-                if getattr(args, "teleport_every", None) is not None
-                else 15
-            ),
-            teleport_start_frac=(
-                args.teleport_start_frac
-                if getattr(args, "teleport_start_frac", None) is not None
-                else 0.20
-            ),
-            teleport_alpha=(
-                args.teleport_alpha
-                if getattr(args, "teleport_alpha", None) is not None
-                else 0.25
-            ),
-            teleport_max_scale=(
-                args.teleport_max_scale
-                if getattr(args, "teleport_max_scale", None) is not None
-                else 1.5
-            ),
-            save_every_steps=args.save_every,
-            early_stopping_patience=args.early_stopping_patience,
-            phone_gradient=args.phone_gradient,
-            phone_target=args.phone_target,
-            tracker=args.tracker,
-            cache=CacheConfig(
-                cache_dir=args.cache_dir,
-                cache_dtype=args.cache_dtype,
-                stem_ram_cache_gb=args.stem_ram_gb,
-                disk_quota_gb=args.disk_quota_gb,
-                purge_prefix_shards=args.purge_prefix_shards,
-            ),
-            eval=EvalConfig(
-                engine=args.eval_engine,
-                eval_every_steps=args.eval_every,
-                server_url=args.eval_url,
-                server_model=args.eval_model,
-                lm_eval_tasks=[t.strip() for t in args.eval_tasks.split(",") if t.strip()] if args.eval_tasks else [],
-                custom_command=args.eval_cmd,
-                compare_generations=bool(args.gen_compare and not args.no_gen_compare),
-            ),
-        )
-    if getattr(args, "config", None):
-        if getattr(args, "eigen_swa", False):
-            cfg.eigen_swa = True
-        if getattr(args, "no_eigen_swa", False):
-            cfg.eigen_swa = False
-        if getattr(args, "no_eigen_swa_val_gate", False):
-            cfg.eigen_swa_val_gate = False
-        if getattr(args, "no_eigen_swa_procrustes", False):
-            cfg.eigen_swa_procrustes = False
-        if getattr(args, "eigen_swa_tau", None) is not None:
-            cfg.eigen_swa_tau = args.eigen_swa_tau
-        if getattr(args, "eigen_swa_start_frac", None) is not None:
-            cfg.eigen_swa_start_frac = args.eigen_swa_start_frac
-        if getattr(args, "eigen_swa_lam_min", None) is not None:
-            cfg.eigen_swa_lam_min = args.eigen_swa_lam_min
-        if getattr(args, "eigen_swa_lam_max", None) is not None:
-            cfg.eigen_swa_lam_max = args.eigen_swa_lam_max
-        if getattr(args, "rank_teleport", False):
-            cfg.rank_teleport = True
-        if getattr(args, "no_rank_teleport", False):
-            cfg.rank_teleport = False
-        if getattr(args, "teleport_every", None) is not None:
-            cfg.teleport_every_steps = args.teleport_every
-        if getattr(args, "teleport_start_frac", None) is not None:
-            cfg.teleport_start_frac = args.teleport_start_frac
-        if getattr(args, "teleport_alpha", None) is not None:
-            cfg.teleport_alpha = args.teleport_alpha
-        if getattr(args, "teleport_max_scale", None) is not None:
-            cfg.teleport_max_scale = args.teleport_max_scale
-    if getattr(args, "lora_layers", None) is not None:
-        cfg.lora_layers = parse_lora_layers(args.lora_layers)
+    # Mutually exclusive groups use argparse's own actions, not the dest tracker.
+    if args.eigen_swa or args.no_eigen_swa:
+        cfg.eigen_swa = args.eigen_swa
+    if args.rank_teleport or args.no_rank_teleport:
+        cfg.rank_teleport = args.rank_teleport
+    if args.no_eigen_swa_val_gate:
+        cfg.eigen_swa_val_gate = False
+    if args.no_eigen_swa_procrustes:
+        cfg.eigen_swa_procrustes = False
+    if args.no_delta_rms_match:
+        cfg.delta_rms_match = False
     if getattr(args, "lora_sites", None):
         if cfg.train_full_suffix or cfg.lora_rank < 1:
             raise ValueError("--lora-sites requires positive-rank LoRA training")
         cfg.target_modules = lora_targets(resolve_model_spec(cfg.model).model_type, args.lora_sites)
-    if args.stq_resident_gb is not None:
-        cfg.stq_resident_gb = args.stq_resident_gb
-    if args.loop_eval_depths is not None:
-        cfg.eval.loop_eval_depths = args.loop_eval_depths
-    if args.min_train_passes is not None:
-        cfg.min_train_passes = args.min_train_passes
-    if args.max_train_passes is not None:
-        cfg.max_train_passes = args.max_train_passes
-    if args.t2_prob is not None:
-        cfg.t2_prob = args.t2_prob
+    if getattr(args, "lora_targets", None):
+        if getattr(args, "lora_sites", None):
+            raise ValueError("Choose either --lora-sites or --lora-targets")
+        if cfg.train_full_suffix or cfg.lora_rank < 1:
+            raise ValueError("--lora-targets requires positive-rank LoRA training")
+        parsed_targets = [t.strip() for t in str(args.lora_targets).split(",") if t.strip()]
+        if not parsed_targets:
+            raise ValueError("--lora-targets must specify at least one projection name")
+        cfg.target_modules = parsed_targets
     if args.generate_bank:
         if args.no_gen_compare:
             raise ValueError("Choose either --generate-bank or --no-gen-compare")
@@ -357,31 +193,21 @@ def _build_run_config_from_args(args: argparse.Namespace) -> RunConfig:
         cfg.eval.max_new_tokens = args.answer_tokens or 16
     elif args.answer_tokens:
         raise ValueError("--answer-tokens requires --generate-bank")
-    # Keep YAML/JSON values unless the user supplied explicit native overrides.
-    for key in ("native_workspace", "native_model", "native_target", "native_rows", "native_timeout"):
-        override = getattr(args, key, None)
-        if override is not None:
-            setattr(cfg, key, override)
     if args.native_workspace is not None:
         cfg.native_verify = True
-        if args.backend != "auto":
-            cfg.backend = args.backend
     if args.native_trust_results:
         cfg.native_verify = False
     if cfg.native_workspace is not None:
         if args.phone_gradient:
             raise ValueError("Choose either native sharing or browser tiles")
-        cfg.validate()
-        # Keep the same coordinator when a detached or resumed process changes cwd.
-        cfg.native_workspace = str(Path(cfg.native_workspace).expanduser().resolve())
     elif any(getattr(args, key, None) is not None for key in (
         "native_model", "native_target", "native_rows", "native_timeout"
     )) or args.native_trust_results:
         raise ValueError("Supply --native-workspace to opt in before setting native sharing options")
-    for key in ("deepseek_group_size", "deepseek_expert_cache_gb", "deepseek_skip_prompt_experts"):
-        if getattr(args, key, None) is not None:
-            setattr(cfg, key, getattr(args, key))
     cfg.validate()
+    if cfg.native_workspace is not None:
+        # Keep the same coordinator when a detached or resumed process changes cwd.
+        cfg.native_workspace = str(Path(cfg.native_workspace).expanduser().resolve())
     return cfg
 
 
@@ -427,9 +253,11 @@ def cmd_worker(args: argparse.Namespace) -> int:
 def cmd_resume(args: argparse.Namespace) -> int:
     run_dir = Path(args.run_dir).expanduser().resolve()
     cfg = RunConfig.load(run_dir / "run_config.json")
+    cfg.output_dir = str(run_dir)
+    # The supervisor or foreground trainer preflights against the original
+    # run_config.json before persisting any change to the step horizon.
     if args.steps is not None:
         cfg.steps = max(cfg.steps, int(args.steps))
-        cfg.save(run_dir / "run_config.json")
     if args.detach:
         sup = JobSupervisor(".")
         _print_json(sup.launch_run(cfg, resume=True))
@@ -824,8 +652,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--quant-mode", choices=VALID_QUANTS, default="auto")
     sp_train.add_argument("--rco-bpw", type=float, default=2.25)
     sp_train.add_argument("--objective", choices=VALID_OBJECTIVES, default="sft")
+    sp_train.add_argument("--dpo-beta", type=float, default=0.1, help="DPO inverse-temperature beta (default: 0.1)")
+    sp_train.add_argument("--dpo-norm", choices=("sum", "mean", "span"), default="sum",
+                          help="Preference log-probability reduction (span defaults to shares 0.15,0.05,0.80)")
+    sp_train.add_argument("--dpo-nll-weight", type=float, default=0.0,
+                          help="Weight of the chosen-answer NLL anchor (default: 0)")
+    sp_train.add_argument("--dpo-ref-source", choices=("stock", "warmstart"), default="stock",
+                          help="Reference policy: stock model or immutable --warmstart-from donor")
     sp_train.add_argument("--lora-rank", type=int, default=16)
     sp_train.add_argument("--lora-sites", choices=["attention", "mlp"], help="Restrict LoRA to a projection family")
+    sp_train.add_argument("--lora-targets", default=None, help="Comma-separated LoRA target projection names (e.g. in_proj_qkv,...,down_proj)")
     sp_train.add_argument("--lora-layers", help="Train only these zero-based layers within the MLX suffix, e.g. 18,20-22")
     sp_train.add_argument("--lora-alpha", type=float, default=32.0)
     sp_train.add_argument("--freeze-readout-layers", type=int, default=0)
@@ -844,6 +680,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp_train.add_argument("--pack-bfd", action="store_true", help="Pack micro-batches with O(1) 3-level bitset BFD")
     sp_train.add_argument("--per-doc-ce", choices=("mean", "sqrt"), default="mean")
     sp_train.add_argument("--span-shares", default=None, help="Fixed-share loss weights 'think,delim,final' for reasoning traces (e.g. 0.45,0.05,0.50)")
+    sp_train.add_argument("--sft-kl-weight", type=float, default=0.0, help="Frozen-Stock Top-K+Tail KL anchor weight for zero-regression LoRA SFT (0.0 disables)")
+    sp_train.add_argument("--sft-kl-topk", type=int, default=64, help="Cached Stock Top-K logits per supervised token when --sft-kl-weight > 0 (default: 64)")
     sp_train.add_argument("--export-sushi-fold", action="store_true", help="Fold Mistral 5 trunk LoRA weights into a zero-overhead Sushi pack on export")
     sp_train.add_argument("--cache-only", action="store_true", help="Produce the frozen prefix cache and stop")
     sp_train.add_argument("--require-cache", action="store_true", help="Verify all cache records, refuse misses")

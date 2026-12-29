@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .quant_cache import CACHE_FORMAT_VERSION, CacheEntryMeta, PackedBoundaryCache
-from .trainer import _cache_access
+from .trainer import _atomic_write_json, _cache_access, _producer_dir, _sha
 
 MAX_BATCH = 64
 MAX_ROW = 512 << 20
@@ -132,12 +132,26 @@ def validate_entry(key, e, mode):
         raise ValueError("Invalid cache row length")
 
 
+def _validate_receipt(binding, files):
+    if not isinstance(files, dict) or binding.get("source_sha256") != _sha(files):
+        raise ValueError("Missing or invalid producer receipt")
+    for name, digest in files.items():
+        if (Path(name).is_absolute() or ".." in Path(name).parts
+                or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)):
+            raise ValueError("Invalid shard identity in producer receipt")
+
+
 def snapshot(root):
     meta = json.loads((root / "binding.json").read_text())
     index = json.loads((root / "index.json").read_text())
     mode = index["cache_dtype"]
     if index["format"] != CACHE_FORMAT_VERSION or meta["format"] != CACHE_FORMAT_VERSION:
         raise ValueError("Incompatible boundary cache")
+    if "source_sha256" in meta["binding"]:
+        with os.fdopen(os.open(root / "source_files.json", os.O_RDONLY | os.O_NOFOLLOW)) as f:
+            files = json.load(f)
+        _validate_receipt(meta["binding"], files)
+        meta["source_files"] = files
     rows = {}
     for key, e in index["entries"].items():
         validate_entry(key, e, mode)
@@ -290,6 +304,8 @@ def pull(args):
             raise ValueError("Invalid model binding or precision")
         if args.model_sha and binding["model_sha256"] != args.model_sha:
             raise ValueError("Model digest mismatch")
+        files = meta.get("source_files")
+        _validate_receipt(binding, files)
         keys = meta["entries"].keys()
         if args.keys:
             keys = dict.fromkeys(Path(args.keys).read_text().split())
@@ -305,7 +321,14 @@ def pull(args):
                 "cache_dtype"
             ] != mode:
                 raise ValueError("Destination precision mismatch")
+            marker = dest / "source_files.json"
+            fresh = _producer_dir(dest) is None
+            if not fresh and (not (dest / "binding.json").is_file() or not marker.is_file()
+                              or json.loads(marker.read_text()) != files):
+                raise ValueError("Missing or inconsistent local producer receipt")
             cache = PackedBoundaryCache(dest, binding, cache_dtype=mode, disk_quota_gb=args.quota)
+            if fresh:
+                _atomic_write_json(marker, files)
             missing = []
             for key in keys:
                 e = meta["entries"][key]

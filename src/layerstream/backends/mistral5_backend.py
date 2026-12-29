@@ -25,9 +25,9 @@ import re
 import shutil
 import tempfile
 import time
-from functools import partial, wraps
 from pathlib import Path
 from typing import Any, Callable
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -36,20 +36,17 @@ from ..config import (
     MISTRAL5_MLP_LORA_TARGETS,
     ModelSpec,
     RunConfig,
-    parse_span_shares,
+    build_sushi_lora_metadata,
     resolve_model_spec,
 )
 from ..cpu_accel import BoundaryCachePrefetcher
-from ..data import IGNORE_INDEX, TokenizedExample
-from ..loss import mlx_chunked_supervised_nll_sum
-from ..models.mistral5_ce_fast import (
-    fast_head_ce_loss_and_grad,
-    fast_head_supervised_nll_sum,
-    fused_weighted_ce_sum,
-)
+from ..data import TokenizedExample
+from ..loss import compute_fixed_share_token_weights
+from ..models.mistral5_ce_fast import fast_head_ce_loss_and_grad, fused_weighted_ce_sum
 from ..quant_cache import PackedBoundaryCache
-from ..shards import bf16_u16_to_f32, read_safetensors_header, tensor_layer_index
-from .base import StreamingBackend
+from ..shards import bf16_u16_to_f32, prefix_identity_sha256, read_safetensors_header, tensor_layer_index
+from .base import warmstart_metadata, warmstart_mlx_weights
+from .mlx_backend import _MLXScoringBackend, _inference_mode, _validate_mlx_gradients, _validate_mlx_optimizer
 from .mlx_device import on_mlx_cuda, to_device
 
 DEFAULT_TEKKEN_THINK_START_ID = 34
@@ -151,98 +148,6 @@ def normalize_mistral5_lora_targets(target_modules: list[str] | None) -> list[st
     return out_custom
 
 
-def compute_fixed_share_token_weights(
-    labels_np: Any,
-    *,
-    think_end_id: int = DEFAULT_TEKKEN_THINK_END_ID,
-    span_shares: str | tuple[float, float, float] | None = None,
-    span_mask_np: Any | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
-    """Compute causal-shifted supervised indices, target IDs, and per-token normalized loss weights.
-
-    Returns `(sup_indices_i32, y_sup_i32, weights_f32, used_span_shares)`.
-    When `span_shares` (e.g. `"0.45,0.05,0.50"`) is set and `think_end_id` (`[/THINK]`) appears in
-    the supervised targets `y_sup` (or `span_mask_np` contains Tekken v15 span tags `1/2/3`), assigns:
-      - Span 0 (`think`: tokens preceding `[/THINK]` within each supervised assistant turn)
-      - Span 1 (`think_end`: the `[/THINK]` token(s))
-      - Span 2 (`code`: tokens after `[/THINK]` within the turn, plus turns without `[/THINK]`)
-    such that each non-empty span receives its exact normalized share of the total loss (summing to 1.0),
-    independent of reasoning trace length. Falls back to uniform `1 / N_sup` mean CE otherwise.
-    """
-    lbl = np.asarray(labels_np, dtype=np.int64).reshape(-1)
-    shift_y = lbl[1:]
-    sup_indices = np.flatnonzero(shift_y != IGNORE_INDEX).astype(np.int32)
-    n_sup = int(len(sup_indices))
-    if n_sup == 0:
-        return (
-            sup_indices,
-            np.empty((0,), dtype=np.int32),
-            np.empty((0,), dtype=np.float32),
-            False,
-        )
-
-    y_sup = shift_y[sup_indices].astype(np.int32)
-    has_end_tok = bool(np.any(y_sup == int(think_end_id)))
-    sup_span_tags: np.ndarray | None = None
-    if span_mask_np is not None:
-        sm = np.asarray(span_mask_np, dtype=np.int8).reshape(-1)
-        if len(sm) == len(lbl):
-            cand = sm[1:][sup_indices]
-            if np.any(cand == 2):
-                sup_span_tags = cand
-
-    if span_shares is None or (not has_end_tok and sup_span_tags is None):
-        uniform = np.full((n_sup,), 1.0 / float(n_sup), dtype=np.float32)
-        return sup_indices, y_sup, uniform, False
-
-    shares = parse_span_shares(span_shares) if isinstance(span_shares, str) else (
-        float(span_shares[0]),
-        float(span_shares[1]),
-        float(span_shares[2]),
-    )
-
-    if sup_span_tags is not None:
-        # TekkenV15Tokenizer.encode_chat_for_sft tags: 1 -> think (0), 2 -> [/THINK] (1), 3 -> code (2)
-        span_ids = np.clip(sup_span_tags - 1, 0, 2).astype(np.int8)
-    else:
-        # Partition supervised tokens into contiguous assistant turns (separated by -100 context gaps).
-        span_ids = np.full((n_sup,), 2, dtype=np.int8)
-        turn_starts = [0]
-        for j in range(1, n_sup):
-            if int(sup_indices[j]) > int(sup_indices[j - 1]) + 1:
-                turn_starts.append(j)
-        turn_starts.append(n_sup)
-
-        end_tok = int(think_end_id)
-        for t_idx in range(len(turn_starts) - 1):
-            lo, hi = turn_starts[t_idx], turn_starts[t_idx + 1]
-            turn_y = y_sup[lo:hi]
-            end_locs = np.flatnonzero(turn_y == end_tok)
-            if len(end_locs) == 0:
-                span_ids[lo:hi] = 2
-                continue
-            last_end = int(end_locs[-1])
-            if last_end > 0:
-                span_ids[lo : lo + last_end] = 0
-            for e_rel in end_locs:
-                span_ids[lo + int(e_rel)] = 1
-            if last_end + 1 < (hi - lo):
-                span_ids[lo + last_end + 1 : hi] = 2
-
-    counts = [int(np.sum(span_ids == b)) for b in (0, 1, 2)]
-    active_mass = sum(shares[b] for b in (0, 1, 2) if counts[b] > 0 and shares[b] > 0.0)
-    if active_mass <= 0.0:
-        uniform = np.full((n_sup,), 1.0 / float(n_sup), dtype=np.float32)
-        return sup_indices, y_sup, uniform, False
-
-    weights = np.zeros((n_sup,), dtype=np.float32)
-    for b in (0, 1, 2):
-        if counts[b] > 0 and shares[b] > 0.0:
-            norm_share = float(shares[b]) / float(active_mass)
-            weights[span_ids == b] = norm_share / float(counts[b])
-    return sup_indices, y_sup, weights, True
-
-
 def find_cross_boundary_dsa_provider(sharing: str | None, boundary_layer: int, num_layers: int) -> int | None:
     """Return prefix `full` DSA sublayer index if any suffix `shared` sublayer `>= boundary_layer` consumes it."""
     if not sharing or boundary_layer <= 0 or boundary_layer >= num_layers:
@@ -296,6 +201,9 @@ class _Mistral5StreamerView:
                         continue
 
     def identity_sha256(self, boundary_layer: int) -> str:
+        return prefix_identity_sha256(self, boundary_layer)
+
+    def legacy_identity_sha256(self, boundary_layer: int) -> str:
         h = hashlib.sha256()
         h.update(json.dumps(self.config, sort_keys=True).encode())
         prefix_map = {
@@ -328,7 +236,7 @@ class _Mistral5StreamerView:
                 needed.add(shard)
         return all((self.model_dir / s).is_file() for s in needed)
 
-    def purge_prefix_shards(self, boundary_layer: int) -> dict[str, Any]:
+    def exclusive_prefix_names(self, boundary_layer: int) -> set[str]:
         prefix_shards: set[str] = set()
         protected_shards: set[str] = set()
         for k, shard in self.weight_map.items():
@@ -337,9 +245,12 @@ class _Mistral5StreamerView:
                 prefix_shards.add(shard)
             else:
                 protected_shards.add(shard)
+        return prefix_shards - protected_shards
+
+    def purge_prefix_shards(self, boundary_layer: int) -> dict[str, Any]:
         purged: list[str] = []
         freed = 0
-        for shard in sorted(prefix_shards - protected_shards):
+        for shard in sorted(self.exclusive_prefix_names(boundary_layer)):
             sp = self.model_dir / shard
             if sp.is_file():
                 freed += sp.stat().st_size
@@ -387,22 +298,7 @@ class _WideStreamScratchBuffer:
         shutil.rmtree(self.work_dir, ignore_errors=True)
 
 
-def _inference_mode(fn: Callable[..., Any]) -> Callable[..., Any]:
-    @wraps(fn)
-    def _wrapped(self: "Mistral5StreamingBackend", *args: Any, **kwargs: Any) -> Any:
-        if self.container is None:
-            return fn(self, *args, **kwargs)
-        was_training = bool(getattr(self.container, "training", True))
-        self.container.eval()
-        try:
-            return fn(self, *args, **kwargs)
-        finally:
-            self.container.train(was_training)
-
-    return _wrapped
-
-
-class Mistral5StreamingBackend(StreamingBackend):
+class Mistral5StreamingBackend(_MLXScoringBackend):
     """Apple Silicon MLX layer-streaming backend for Mistral 5 / NemoChonk-Nano Sushi packs."""
 
     name = "mlx"
@@ -464,6 +360,10 @@ class Mistral5StreamingBackend(StreamingBackend):
         self._saved_lora_state: dict[int, tuple[str, Any]] = {}
         self._active_config: RunConfig | None = None
         self._geometry: Any = None
+        self._sft_kl_store: Any = None
+
+    def bind_sft_kl_store(self, store: Any) -> None:
+        self._sft_kl_store = store
 
     # ------------------------------------------------------------------
     # Sibling Module Construction & Invocation Adapters
@@ -856,73 +756,65 @@ class Mistral5StreamingBackend(StreamingBackend):
             captured = dsa_state.get("kv")
         return res, captured
 
-    def _validate_or_prepare_dsa_boundary(
-        self,
-        boundary_layer: int,
-        cache: PackedBoundaryCache | None = None,
-    ) -> tuple[int | None, Path | None]:
-        """Verify `boundary_layer` against `dsa.sharing` / `valid_dsa_cut_layers` & prepare sidecar dir."""
-        _, _, _, _, _, valid_dsa_cut_layers = _import_mistral5_mlx()
-        params, _ = self._ensure_params_and_loader()
+    def _prefix_dsa_provider(self, boundary_layer: int) -> int | None:
+        dsa = self.streamer.config.get("dsa") or {}
+        return find_cross_boundary_dsa_provider(dsa.get("sharing"), boundary_layer, self.spec.num_layers)
 
-        sharing: str | None = None
-        if isinstance(self.streamer.config.get("dsa"), dict):
-            sharing = self.streamer.config["dsa"].get("sharing")
-        if sharing is None and hasattr(params, "dsa_sharing"):
-            sharing = getattr(params, "dsa_sharing")
-        elif sharing is None and hasattr(params, "dsa") and hasattr(params.dsa, "sharing"):
-            sharing = getattr(params.dsa, "sharing")
+    @staticmethod
+    def _read_dsa_kv(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Read the entire producer tuple, including the archive's CRC checks."""
+        try:
+            archive = np.load(path, allow_pickle=False)
+            if not isinstance(archive, np.lib.npyio.NpzFile):
+                raise ValueError("Expected an NPZ archive")
+            with archive:
+                return archive["kv_0"], archive["kv_1"], archive["kv_2"]
+        except FileNotFoundError as exc:
+            raise ValueError(f"Missing DSA sidecar: {path}") from exc
+        except (BadZipFile, EOFError, KeyError, ValueError) as exc:
+            raise ValueError(f"Invalid DSA sidecar: {path}") from exc
 
-        provider = find_cross_boundary_dsa_provider(sharing, boundary_layer, self.spec.num_layers)
-        sidecar_dir = (cache.dir / "dsa_kv_sidecar") if (cache is not None and provider is not None) else None
-        if sidecar_dir is not None:
-            sidecar_dir.mkdir(parents=True, exist_ok=True)
-        return provider, sidecar_dir
+    def validate_prefix_cache(
+        self, examples: list[TokenizedExample], cache: PackedBoundaryCache, boundary_layer: int
+    ) -> None:
+        """Validate required auxiliaries without constructing a pack loader or opening scratch."""
+        if self._prefix_dsa_provider(boundary_layer) is None:
+            return
+        params_cls, *_ = _import_mistral5_mlx()
+        params = self.params or params_cls.from_dict(self.streamer.config)
+        seen: set[str] = set()
+        for ex in examples:
+            if ex.cache_key in seen:
+                continue
+            seen.add(ex.cache_key)
+            path = cache.dir / "dsa_kv_sidecar" / f"{ex.cache_key}.npz"
+            picks, k, v = self._read_dsa_kv(path)
+            topk = params.dsa.topk
+            picks_shape = (0,) if ex.seq_len <= topk else (1, ex.seq_len, topk)
+            kv_shape = (1, ex.seq_len, params.n_kv_heads, params.head_dim)
+            if (picks.shape != picks_shape or picks.dtype != np.int32
+                    or k.shape != kv_shape or v.shape != kv_shape
+                    or k.dtype != np.float32 or v.dtype != np.float32):
+                raise ValueError(f"Invalid DSA sidecar for {ex.example_id}: {path}")
+            del picks, k, v
 
-    def _save_dsa_sidecar(self, sidecar_dir: Path, ckey: str, kv_obj: Any) -> None:
+    def _save_dsa_sidecar(self, path: Path, kv: Any) -> None:
         mx = self.mx
-        arrays: dict[str, np.ndarray] = {}
-        if isinstance(kv_obj, mx.array):
-            mx.eval(kv_obj)
-            arrays["kv_0"] = np.array(kv_obj.astype(mx.float32), dtype=np.float32)
-        elif isinstance(kv_obj, (tuple, list)):
-            for i, item in enumerate(kv_obj):
-                if isinstance(item, mx.array):
-                    mx.eval(item)
-                    dt = np.int32 if item.dtype in (mx.int32, mx.uint32) else np.float32
-                    arrays[f"kv_{i}"] = np.array(
-                        item if dt is np.int32 else item.astype(mx.float32), dtype=dt
-                    )
-        elif isinstance(kv_obj, dict):
-            for k, item in kv_obj.items():
-                if isinstance(item, mx.array):
-                    mx.eval(item)
-                    dt = np.int32 if item.dtype in (mx.int32, mx.uint32) else np.float32
-                    arrays[str(k)] = np.array(
-                        item if dt is np.int32 else item.astype(mx.float32), dtype=dt
-                    )
-        if arrays:
-            np.savez(sidecar_dir / f"{ckey}.npz", **arrays)
+        picks, k, v = kv
+        mx.eval(picks, k, v)
+        np.savez(path, kv_0=np.asarray(picks), kv_1=np.asarray(k.astype(mx.float32)),
+                 kv_2=np.asarray(v.astype(mx.float32)))
+
+    def _dsa_state(self, path: Path) -> dict[str, Any]:
+        mx = self.mx
+        picks, k, v = self._read_dsa_kv(path)
+        return {"kv": (to_device(mx.array(picks)), to_device(mx.array(k, dtype=mx.bfloat16)),
+                       to_device(mx.array(v, dtype=mx.bfloat16)))}
 
     def _load_dsa_sidecar(self, cache: PackedBoundaryCache, ckey: str) -> dict[str, Any] | None:
-        p = cache.dir / "dsa_kv_sidecar" / f"{ckey}.npz"
-        if not p.is_file():
+        if self._cross_boundary_provider is None:
             return None
-        mx = self.mx
-        with np.load(p) as z:
-            keys = sorted(z.files)
-            if keys == ["kv_0"]:
-                return {"kv": mx.array(z["kv_0"]).astype(mx.bfloat16)}
-            if all(k.startswith("kv_") for k in keys):
-                tup = tuple(
-                    mx.array(z[k]) if z[k].dtype == np.int32 else mx.array(z[k]).astype(mx.bfloat16)
-                    for k in keys
-                )
-                return {"kv": tup}
-            return {
-                k: (mx.array(z[k]) if z[k].dtype == np.int32 else mx.array(z[k]).astype(mx.bfloat16))
-                for k in keys
-            }
+        return self._dsa_state(cache.dir / "dsa_kv_sidecar" / f"{ckey}.npz")
 
     # ------------------------------------------------------------------
     # Phase 1: Single-Layer Frozen-Prefix Pre-Caching (< 6 GiB Peak RAM)
@@ -944,16 +836,23 @@ class Mistral5StreamingBackend(StreamingBackend):
                 f"boundary_layer={boundary_k} out of range for Mistral 5 ({self.spec.num_layers} layers)"
             )
 
-        provider_idx, sidecar_dir = self._validate_or_prepare_dsa_boundary(boundary_k, cache=cache)
+        provider_idx = self._prefix_dsa_provider(boundary_k)
+        sidecar_dir = cache.dir / "dsa_kv_sidecar" if provider_idx is not None else None
+        if cache.require_cache:
+            for key in dict.fromkeys(ex.cache_key for ex in examples):
+                cache.verify_entry(key)
+            self.validate_prefix_cache(examples, cache, boundary_k)
+            return {
+                "cached_hits": len(examples),
+                "newly_computed": 0,
+                "boundary_layer": boundary_k,
+                "peak_memory_gb": self.peak_memory_gb(),
+            }
         unique_uncached: list[TokenizedExample] = []
         seen_keys: set[str] = set()
         cached_hits = 0
         for ex in examples:
-            sidecar_ok = (
-                provider_idx is None
-                or sidecar_dir is None
-                or (sidecar_dir / f"{ex.cache_key}.npz").is_file()
-            )
+            sidecar_ok = sidecar_dir is None or (sidecar_dir / f"{ex.cache_key}.npz").is_file()
             if cache.has(ex.cache_key) and sidecar_ok:
                 cached_hits += 1
                 continue
@@ -969,7 +868,14 @@ class Mistral5StreamingBackend(StreamingBackend):
                 "peak_memory_gb": self.peak_memory_gb(),
             }
 
-        _, loader = self._ensure_params_and_loader()
+        params, loader = self._ensure_params_and_loader()
+        # A shared consumer always refers to the most recent full producer.
+        # Groups cannot overlap, so one scratch tuple per row suffices.
+        consumers = {
+            s.layer_idx: s.dsa_producer_sublayer for s in getattr(params, "sublayers", ())
+            if s.dsa_sharing_mode == "shared"
+        }
+        last_consumer = {p: c for c, p in consumers.items()}
         scratch_dir = Path(tempfile.mkdtemp(dir=str(cache.dir), prefix=".m5_pingpong_"))
         scratch = _WideStreamScratchBuffer(scratch_dir, max_ram_bytes=512 << 20)
         peak_gb = 0.0
@@ -992,7 +898,9 @@ class Mistral5StreamingBackend(StreamingBackend):
             # Step 2: Stream prefix layers 0 .. boundary_k - 1 strictly ONE layer at a time!
             for layer_idx in range(boundary_k):
                 layer = self._build_single_layer(layer_idx, lora_rank=0)
-                if getattr(layer, "is_noop", False) and provider_idx != layer_idx:
+                capture = layer_idx in last_consumer
+                source = consumers.get(layer_idx)
+                if getattr(layer, "is_noop", False) and not capture and source is None:
                     del layer
                     if on_progress is not None:
                         on_progress(
@@ -1009,24 +917,23 @@ class Mistral5StreamingBackend(StreamingBackend):
                 for ex_i, ex in enumerate(unique_uncached, 1):
                     cur_np = scratch.read(ex.cache_key)
                     streams_in = to_device(mx.array(cur_np[None, :, :, :], dtype=mx.float32))
-                    dsa_box: dict[str, Any] = {}
+                    dsa_path = scratch_dir / f"{ex.cache_key}.npz" if capture or source is not None else None
                     streams_out, captured_kv = self._forward_single_layer(
                         layer,
                         streams_in,
-                        dsa_state=dsa_box if provider_idx == layer_idx else None,
-                        want_shared_dsa=(provider_idx == layer_idx),
+                        dsa_state=self._dsa_state(dsa_path) if source is not None else None,
+                        want_shared_dsa=capture,
                     )
                     streams_f32 = streams_out.astype(mx.float32)
                     mx.eval(streams_f32)
-                    if provider_idx == layer_idx and sidecar_dir is not None:
+                    if capture:
                         if captured_kv is None:
-                            raise ValueError(
-                                f"boundary_layer={boundary_k} crosses DSA sharing group starting at "
-                                f"layer {provider_idx}, and layer {provider_idx} did not emit shared DSA KV."
-                            )
-                        self._save_dsa_sidecar(sidecar_dir, ex.cache_key, captured_kv)
+                            raise ValueError(f"Layer {layer_idx} did not emit required shared DSA KV.")
+                        self._save_dsa_sidecar(dsa_path, captured_kv)
+                    elif source is not None and last_consumer[source] == layer_idx:
+                        dsa_path.unlink()
                     scratch.write(ex.cache_key, np.array(streams_f32[0], dtype=np.float32))
-                    del streams_in, streams_out, streams_f32
+                    del streams_in, streams_out, streams_f32, captured_kv
                     if ex_i % 16 == 0:
                         mx.clear_cache()
 
@@ -1045,8 +952,13 @@ class Mistral5StreamingBackend(StreamingBackend):
                         }
                     )
 
-            # Step 3: Flatten [S, 3, 3072] -> [S, 9216] and pack into PackedBoundaryCache.
+            # Step 3: Publish only tuples still live across the cut, then pack activations.
+            if sidecar_dir is not None:
+                sidecar_dir.mkdir(exist_ok=True)
             for ex in unique_uncached:
+                if sidecar_dir is not None:
+                    name = f"{ex.cache_key}.npz"
+                    (scratch_dir / name).replace(sidecar_dir / name)
                 final_streams = scratch.read(ex.cache_key)  # [S, 3, 3072]
                 flat_state = final_streams.reshape(final_streams.shape[0], -1)  # [S, 9216]
                 cache.put(ex.cache_key, flat_state, flush=False)
@@ -1089,7 +1001,7 @@ class Mistral5StreamingBackend(StreamingBackend):
         if not 0 <= boundary_k < n_layers:
             raise ValueError(f"boundary_layer={boundary_k} must be in [0, {n_layers - 1}]")
 
-        self._validate_or_prepare_dsa_boundary(boundary_k, cache=None)
+        self._cross_boundary_provider = self._prefix_dsa_provider(boundary_k)
         self.boundary_layer = boundary_k
         self._active_config = config
         self.suffix_layers.clear()
@@ -1169,6 +1081,8 @@ class Mistral5StreamingBackend(StreamingBackend):
         self._check_memory_limit("setup_suffix")
         n_trainable = sum(int(v.size) for _, v in tree_flatten(self.container.trainable_parameters()))
         lora_dict = self._collect_canonical_lora_tensors()
+        if config.objective == "dpo" and not n_trainable:
+            raise ValueError("No trainable Mistral 5 suffix parameters matched the requested DPO configuration")
         return {
             "backend": "mlx",
             "model_type": "mistral5",
@@ -1282,17 +1196,140 @@ class Mistral5StreamingBackend(StreamingBackend):
         seq_len = int(flat_bf16.shape[0])
         return flat_bf16.reshape(1, seq_len, self.spec.hc_streams, self.spec.hidden_size)
 
-    def _get_cached_mx(self, cache: PackedBoundaryCache, ckey: str) -> Any:
-        """Studio evaluation hook (`studio_eval.py:85`): load cached wide streams + optional DSA sidecar."""
-        return (self._load_cached_wide_streams(cache, ckey), self._load_dsa_sidecar(cache, ckey))
+    def _get_cached_mx(
+        self,
+        cache: PackedBoundaryCache,
+        ckey: str,
+        prefetcher: BoundaryCachePrefetcher | None = None,
+    ) -> Any:
+        """Load cached wide streams and the optional prefix DSA provider."""
+        return self._load_cached_wide_streams(cache, ckey, prefetcher), self._load_dsa_sidecar(cache, ckey)
 
-    def _forward_container(self, cached_input: Any) -> Any:
-        """Studio evaluation hook (`studio_eval.py:85`): run suffix + final RMSNorm readout `[1, S, dim]`."""
+    def _dpo_readout_vjp(self, weighted_loss: Any) -> Any:
+        mx = self.mx
+        return mx.value_and_grad(lambda h: weighted_loss(self._call_readout_wide_streams(h).astype(mx.float32)))
+
+    def _loss_and_grad_blockwise(
+        self,
+        cached_input: Any,
+        head_loss_and_norm_grad_fn: Any,
+    ) -> tuple[Any, dict[str, Any]]:
+        """Eager layer-by-layer forward/backward for Mistral 5 DPO (matches `_eager_layerwise_sft_step`)."""
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten, tree_unflatten
+
+        mx = self.mx
+        if isinstance(cached_input, tuple) and len(cached_input) == 2:
+            streams_in, dsa_side = cached_input
+        else:
+            streams_in, dsa_side = cached_input, None
+
+        blocks = list(self.container.blocks)
+        saved_inputs: list[Any] = [None] * len(blocks)
+        saved_dsa: list[Any] = [None] * len(blocks)
+        cur_dsa: dict[str, Any] | None = dict(dsa_side) if dsa_side is not None else None
+        h = mx.stop_gradient(streams_in)
+        mx.eval(h)
+        for b_i, blk in enumerate(blocks):
+            saved_inputs[b_i] = h
+            saved_dsa[b_i] = cur_dsa.get("kv") if cur_dsa is not None else None
+            if getattr(blk, "is_noop", False):
+                continue
+            if cur_dsa is not None:
+                h_next, captured = self._forward_single_layer(blk, h, dsa_state=cur_dsa)
+                if captured is not None:
+                    cur_dsa["kv"] = captured
+            else:
+                h_next, _ = self._forward_single_layer(blk, h, dsa_state=None)
+            h = mx.stop_gradient(h_next)
+            mx.eval(h)
+            mx.synchronize()
+
+        h_final = h
+        loss_mx, cotangent = head_loss_and_norm_grad_fn(h_final)
+        mx.eval(loss_mx, cotangent)
+        mx.synchronize()
+        del h_final
+        if hasattr(mx, "clear_cache"):
+            mx.clear_cache()
+
+        blk_grads_list: list[Any] = [{} for _ in range(len(blocks))]
+        for b_i in range(len(blocks) - 1, -1, -1):
+            blk = blocks[b_i]
+            h_in = saved_inputs[b_i]
+            saved_inputs[b_i] = None
+            if getattr(blk, "is_noop", False):
+                continue
+            dsa_kv_in = saved_dsa[b_i]
+
+            if hasattr(blk, "eager_backward_from_input"):
+                cot_prev, g_blk = blk.eager_backward_from_input(
+                    h_in, cotangent, shared_dsa=dsa_kv_in
+                )
+                blk_grads_list[b_i] = g_blk
+                cotangent = cot_prev
+                del h_in
+                mx.synchronize()
+                if hasattr(mx, "clear_cache"):
+                    mx.clear_cache()
+                continue
+
+            def _run_blk(st_arg: Any, _blk: Any = blk, _kv: Any = dsa_kv_in) -> Any:
+                if _kv is not None:
+                    out_st, _ = self._forward_single_layer(_blk, st_arg, dsa_state={"kv": _kv})
+                else:
+                    out_st, _ = self._forward_single_layer(_blk, st_arg, dsa_state=None)
+                return out_st
+
+            tr_params = blk.trainable_parameters() if isinstance(blk, nn.Module) else {}
+            flat_tr = tree_flatten(tr_params) if tr_params else []
+            if flat_tr:
+                p_keys = [k for k, _ in flat_tr]
+                p_vals = [v for _, v in flat_tr]
+
+                def _blk_with_flat(
+                    *primals_in: Any,
+                    _blk: Any = blk,
+                    _keys: list[str] = p_keys,
+                ) -> Any:
+                    st_arg = primals_in[0]
+                    p_tree = tree_unflatten(list(zip(_keys, primals_in[1:])))
+                    _blk.update(p_tree)
+                    return _run_blk(st_arg).astype(mx.float32)
+
+                _, all_grads = mx.vjp(
+                    _blk_with_flat,
+                    [h_in, *p_vals],
+                    [cotangent.astype(mx.float32)],
+                )
+                cot_prev = all_grads[0]
+                g_vals = list(all_grads[1:])
+                mx.eval(cot_prev, *g_vals)
+                blk_grads_list[b_i] = tree_unflatten(list(zip(p_keys, g_vals)))
+            else:
+                _, (cot_prev,) = mx.vjp(
+                    lambda st_arg: _run_blk(st_arg).astype(mx.float32),
+                    [h_in],
+                    [cotangent.astype(mx.float32)],
+                )
+                mx.eval(cot_prev)
+            cotangent = cot_prev
+            del h_in
+            mx.synchronize()
+            if hasattr(mx, "clear_cache"):
+                mx.clear_cache()
+
+        return loss_mx, {"blocks_group": {"blocks": blk_grads_list}}
+
+    def _forward_container(self, cached_input: Any, *, use_ckpt: bool = False, loop_passes: int = 1) -> Any:
+        """Run suffix + final RMSNorm readout `[1, S, dim]`."""
+        if loop_passes != 1:
+            raise ValueError("Mistral 5 does not support looped suffix evaluation")
         if isinstance(cached_input, tuple) and len(cached_input) == 2:
             streams, dsa_side = cached_input
         else:
             streams, dsa_side = cached_input, None
-        return self._forward_suffix_readout(streams, use_ckpt=False, dsa_state=dsa_side)
+        return self._forward_suffix_readout(streams, use_ckpt=use_ckpt, dsa_state=dsa_side)
 
     def _forward_suffix_readout(
         self,
@@ -1306,6 +1343,14 @@ class Mistral5StreamingBackend(StreamingBackend):
         mlx_ckpt = getattr(nn, "checkpoint", None)
         if mlx_ckpt is None:
             from mlx.nn.utils import checkpoint as mlx_ckpt
+
+        # Never mutate a cached prefix provider: DPO replays this sequence
+        # during backward. A full provider may also live entirely in the suffix.
+        if dsa_state is not None:
+            dsa_state = dict(dsa_state)
+        elif any(getattr(getattr(b, "spec", None), "dsa_sharing_mode", "off") == "shared"
+                 for b in self.container.blocks):
+            dsa_state = {}
 
         h = streams_in
         for blk in self.container.blocks:
@@ -1351,16 +1396,27 @@ class Mistral5StreamingBackend(StreamingBackend):
         weights_np: np.ndarray,
         *,
         chunk_tokens: int = 256,
+        kl_top_idx_np: np.ndarray | None = None,
+        kl_top_logp_np: np.ndarray | None = None,
+        sft_kl_weight: float = 0.0,
     ) -> Any:
-        """Memory-bounded float32 cross-entropy (`unemb_logits_in_fp32=True`) with exact token weights."""
+        """Memory-bounded float32 cross-entropy (+ optional Top-K+Tail Stock KL) with exact token weights."""
         mx = self.mx
         n_sup = int(len(sup_indices_np))
         if n_sup == 0:
             return mx.sum(hidden_states) * 0.0
 
+        use_kl = (
+            float(sft_kl_weight) > 0.0
+            and kl_top_idx_np is not None
+            and kl_top_logp_np is not None
+        )
+        if use_kl:
+            from ..sft_kl_anchor import mlx_weighted_ce_plus_topk_kl_chunk
+
         shift_h = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1])
         total = mx.array(0.0, dtype=mx.float32)
-        step = max(16, int(chunk_tokens))
+        step = max(1, int(chunk_tokens))
         head_fn = self.container.head
         for start in range(0, n_sup, step):
             end = min(n_sup, start + step)
@@ -1369,48 +1425,88 @@ class Mistral5StreamingBackend(StreamingBackend):
             w_c = mx.stop_gradient(mx.array(weights_np[start:end], dtype=mx.float32))
             h_c = mx.take(shift_h, idx_c, axis=0)
 
-            def _ce_chunk(h_in: Any, _y: Any = y_c, _w: Any = w_c) -> Any:
-                return fused_weighted_ce_sum(head_fn(h_in), _y, _w)
+            if use_kl:
+                assert kl_top_idx_np is not None and kl_top_logp_np is not None
+                ti_c = mx.stop_gradient(mx.array(kl_top_idx_np[start:end], dtype=mx.int32))
+                tl_c = mx.stop_gradient(mx.array(kl_top_logp_np[start:end], dtype=mx.float32))
 
-            total = total + mx.checkpoint(_ce_chunk)(h_c)
+                def _ce_kl_chunk(
+                    h_in: Any,
+                    _y: Any = y_c,
+                    _w: Any = w_c,
+                    _ti: Any = ti_c,
+                    _tl: Any = tl_c,
+                ) -> Any:
+                    return mlx_weighted_ce_plus_topk_kl_chunk(
+                        head_fn(h_in),
+                        _y,
+                        _w,
+                        _ti,
+                        _tl,
+                        sft_kl_weight=float(sft_kl_weight),
+                    )
+
+                total = total + mx.checkpoint(_ce_kl_chunk)(h_c)
+            else:
+                def _ce_chunk(h_in: Any, _y: Any = y_c, _w: Any = w_c) -> Any:
+                    return fused_weighted_ce_sum(head_fn(h_in), _y, _w)
+
+                total = total + mx.checkpoint(_ce_chunk)(h_c)
         return total
 
-    def _compute_lr(self, step: int, total_steps: int, config: RunConfig) -> float:
-        warmup = max(1, int(round(total_steps * config.warmup_ratio)))
-        if step <= warmup:
-            mult = float(step) / float(warmup)
-        else:
-            prog = float(step - warmup) / float(max(1, total_steps - warmup))
-            mult = max(0.0, 0.1 + 0.9 * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog))))
-        base_lr = max(0.0, float(config.learning_rate) * mult)
-        return 0.0 if step <= int(config.freeze_lora_steps) else base_lr
-
     @_inference_mode
-    def cache_reference_logprobs(
+    def cache_sft_kl_topk(
         self,
         examples: list[TokenizedExample],
         cache: PackedBoundaryCache,
         *,
+        requested_topk: int = 64,
         chunk_tokens: int = 256,
     ) -> int:
-        mx = self.mx
+        from ..sft_kl_anchor import SFTKLTopKStore, extract_teacher_topk_mlx
+
+        if self._sft_kl_store is None:
+            ro_cache = bool(getattr(cache, "_read_only", False))
+            cfg_out = getattr(self._active_config, "output_dir", None)
+            fallback_out = (
+                Path(cfg_out)
+                if (ro_cache and cfg_out)
+                else (Path(tempfile.gettempdir()) / f"ls_sft_kl_m5_{os.getpid()}" if ro_cache else cache.dir)
+            )
+            self._sft_kl_store = SFTKLTopKStore(
+                cache_dir=cache.dir,
+                run_out_dir=fallback_out,
+                context_sha16=f"adhoc_mistral5_b{self.boundary_layer}_k{int(requested_topk)}",
+                requested_topk=requested_topk,
+                cache_writable=not ro_cache,
+            )
+        store = self._sft_kl_store
         computed = 0
         self._set_adapters_enabled(False)
         try:
             for ex in examples:
-                if cache.get_ref_logprob(ex.cache_key, labels=ex.labels) is not None:
+                if ex.supervised_tokens <= 0:
+                    continue
+                sup_idx, _y_sup, _tw, _used = compute_fixed_share_token_weights(
+                    ex.labels,
+                    think_end_id=self.think_end_id,
+                    span_shares=getattr(self._active_config, "span_shares", None),
+                    span_mask_np=getattr(ex, "span_mask", None),
+                )
+                if len(sup_idx) == 0 or store.has(ex.cache_key, sup_idx):
                     continue
                 streams = self._load_cached_wide_streams(cache, ex.cache_key)
                 dsa_side = self._load_dsa_sidecar(cache, ex.cache_key)
                 h_out = self._forward_suffix_readout(streams, use_ckpt=False, dsa_state=dsa_side)
-                nll_sum, _ = fast_head_supervised_nll_sum(
-                    h_out,
-                    ex.labels,
+                shift_h = h_out[:, :-1, :].reshape(-1, h_out.shape[-1])
+                top_idx, top_logp, vocab_sz = extract_teacher_topk_mlx(
+                    shift_h,
+                    sup_idx,
                     self.container.head,
+                    requested_topk=requested_topk,
                     chunk_tokens=chunk_tokens,
                 )
-                mx.eval(nll_sum)
-                cache.set_ref_logprob(ex.cache_key, -float(nll_sum.item()), labels=ex.labels)
+                store.put(ex.cache_key, sup_idx, top_idx, top_logp, vocab_size=vocab_sz)
                 computed += 1
         finally:
             self._set_adapters_enabled(True)
@@ -1432,9 +1528,9 @@ class Mistral5StreamingBackend(StreamingBackend):
 
         del sampled_depth
         mx = self.mx
+        _, lr, _ = config.optimizer_rates(step, total_steps)
+        _validate_mlx_optimizer(self.lora_optimizer, lr)
         self._set_adapters_enabled(True)
-        lr = self._compute_lr(step, total_steps, config)
-        self.lora_optimizer.learning_rate = lr
         use_ckpt = bool(config.grad_checkpoint)
 
         acc_grads = None
@@ -1443,54 +1539,15 @@ class Mistral5StreamingBackend(StreamingBackend):
         span_loss_rows = 0
 
         if config.objective == "dpo":
-            pairs: dict[str, dict[str, TokenizedExample]] = {}
-            for ex in batch:
-                pairs.setdefault(ex.pair_id or ex.example_id, {})["chosen" if ex.is_chosen else "rejected"] = ex
-            valid_pairs = [p for p in pairs.values() if "chosen" in p and "rejected" in p]
-            denom = max(1, len(valid_pairs))
-
-            def _dpo_loss(
-                model: Any,
-                sc_mx: Any,
-                yc: list[int],
-                dsa_c: dict[str, Any] | None,
-                sr_mx: Any,
-                yr: list[int],
-                dsa_r: dict[str, Any] | None,
-                rc: float,
-                rr: float,
-            ) -> Any:
-                hc_out = self._forward_suffix_readout(sc_mx, use_ckpt=use_ckpt, dsa_state=dsa_c)
-                hr_out = self._forward_suffix_readout(sr_mx, use_ckpt=use_ckpt, dsa_state=dsa_r)
-                nll_c, _ = mlx_chunked_supervised_nll_sum(
-                    hc_out, yc, lambda x: model.head(x).astype(mx.float32), chunk_tokens=config.ce_chunk_tokens
-                )
-                nll_r, _ = mlx_chunked_supervised_nll_sum(
-                    hr_out, yr, lambda x: model.head(x).astype(mx.float32), chunk_tokens=config.ce_chunk_tokens
-                )
-                logits = float(config.dpo_beta) * (((-nll_c) - (-nll_r)) - (rc - rr))
-                return mx.logaddexp(mx.array(0.0, dtype=mx.float32), -logits)
-
-            vg_dpo = nn.value_and_grad(self.container, partial(_dpo_loss, self.container))
-            for pair in valid_pairs:
-                ec, er = pair["chosen"], pair["rejected"]
-                sc = self._load_cached_wide_streams(cache, ec.cache_key)
-                sr = self._load_cached_wide_streams(cache, er.cache_key)
-                dsa_c = self._load_dsa_sidecar(cache, ec.cache_key)
-                dsa_r = self._load_dsa_sidecar(cache, er.cache_key)
-                rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
-                rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
-                if rc_opt is None or rr_opt is None:
-                    self.cache_reference_logprobs([ec, er], cache, chunk_tokens=config.ce_chunk_tokens)
-                    rc_opt = cache.get_ref_logprob(ec.cache_key, labels=ec.labels)
-                    rr_opt = cache.get_ref_logprob(er.cache_key, labels=er.labels)
-                    if rc_opt is None or rr_opt is None:
-                        raise RuntimeError("Missing DPO reference logprobs for Mistral 5 pair")
-                loss_mx, grads = vg_dpo(sc, ec.labels, dsa_c, sr, er.labels, dsa_r, rc_opt, rr_opt)
-                mx.eval(loss_mx, grads)
-                total_loss += float(loss_mx.item()) / float(denom)
-                total_tokens += ec.supervised_tokens + er.supervised_tokens
-                acc_grads = grads if acc_grads is None else tree_map(lambda a, b: a + b, acc_grads, grads)
+            blocks = list(self.container.blocks)
+            has_intra_suffix_shared_dsa = any(
+                getattr(getattr(b, "spec", None), "dsa_sharing_mode", "off") == "shared"
+                for b in blocks
+            )
+            bw = self._loss_and_grad_blockwise if (use_ckpt and not has_intra_suffix_shared_dsa) else None
+            acc_grads, denom, total_loss, total_tokens = self._dpo_batch(
+                batch, cache, config, step, blockwise=bw,
+            )
         else:
             prepared_batch: list[tuple[TokenizedExample, np.ndarray, np.ndarray, np.ndarray, bool]] = []
             for ex in batch:
@@ -1511,6 +1568,10 @@ class Mistral5StreamingBackend(StreamingBackend):
                 for b in blocks
             )
 
+            sft_kl_w = float(getattr(config, "sft_kl_weight", 0.0) or 0.0)
+            sft_ce_acc = 0.0
+            sft_kl_acc = 0.0
+
             def _sft_loss(
                 streams_in: Any,
                 sup_idx: np.ndarray,
@@ -1518,6 +1579,8 @@ class Mistral5StreamingBackend(StreamingBackend):
                 tok_weights: np.ndarray,
                 doc_weight: float,
                 dsa_side: dict[str, Any] | None,
+                kl_top_idx: np.ndarray | None = None,
+                kl_top_logp: np.ndarray | None = None,
             ) -> Any:
                 h_out = self._forward_suffix_readout(streams_in, use_ckpt=use_ckpt, dsa_state=dsa_side)
                 ce_val = self._chunked_weighted_fp32_ce(
@@ -1526,6 +1589,9 @@ class Mistral5StreamingBackend(StreamingBackend):
                     y_sup,
                     tok_weights,
                     chunk_tokens=config.ce_chunk_tokens,
+                    kl_top_idx_np=kl_top_idx,
+                    kl_top_logp_np=kl_top_logp,
+                    sft_kl_weight=sft_kl_w,
                 )
                 return ce_val * float(doc_weight)
 
@@ -1536,6 +1602,8 @@ class Mistral5StreamingBackend(StreamingBackend):
                 tok_weights: np.ndarray,
                 doc_weight: float,
                 dsa_side: dict[str, Any] | None,
+                kl_top_idx: np.ndarray | None = None,
+                kl_top_logp: np.ndarray | None = None,
             ) -> tuple[float, dict[str, Any]]:
                 # 1. Eager layer-by-layer forward saving only boundary wide-stream activations (`[1, S, 3, D]`).
                 saved_inputs: list[Any] = [None] * len(blocks)
@@ -1558,7 +1626,7 @@ class Mistral5StreamingBackend(StreamingBackend):
                     mx.eval(h)
                     mx.synchronize()
 
-                # 2. Eager chunk-by-chunk FP32 lm_head cross-entropy forward + backward (`<= 256` tokens/chunk).
+                # 2. Eager chunk-by-chunk FP32 lm_head cross-entropy (+ optional Top-K Stock KL) forward + backward.
                 h_final = h
                 h_readout = mx.stop_gradient(self._call_readout_wide_streams(h_final).astype(mx.float32))
                 mx.eval(h_readout)
@@ -1566,18 +1634,42 @@ class Mistral5StreamingBackend(StreamingBackend):
                 seq_l = int(h_readout.shape[1])
                 d_out = int(h_readout.shape[2])
                 shift_h = h_readout[:, :-1, :].reshape(seq_l - 1, d_out)
-                step_ce = max(16, int(config.ce_chunk_tokens))
+                step_ce = max(1, int(config.ce_chunk_tokens))
                 doc_w_f = float(doc_weight)
                 head_mod = self.container.head
-                loss_acc, grad_shift_f32 = fast_head_ce_loss_and_grad(
-                    shift_h,
-                    sup_idx,
-                    y_sup,
-                    tok_weights,
-                    head_mod,
-                    doc_weight=doc_w_f,
-                    chunk_tokens=step_ce,
-                )
+                kl_step_stat: dict[str, float] = {"ce": 0.0, "kl": 0.0}
+                if sft_kl_w > 0.0 and kl_top_idx is not None and kl_top_logp is not None:
+                    from ..sft_kl_anchor import chunked_head_ce_kl_loss_and_grad
+
+                    sup_idx_mx = mx.array(np.ascontiguousarray(sup_idx, dtype=np.int32))
+                    h_sup = mx.stop_gradient(mx.take(shift_h, sup_idx_mx, axis=0))
+                    loss_acc, _ce_v, _kl_v, dh_sup = chunked_head_ce_kl_loss_and_grad(
+                        h_sup,
+                        y_sup,
+                        tok_weights,
+                        kl_top_idx,
+                        kl_top_logp,
+                        head_mod,
+                        doc_weight=doc_w_f,
+                        sft_kl_weight=sft_kl_w,
+                        chunk_tokens=step_ce,
+                        cast_input_bf16=True,
+                    )
+                    kl_step_stat["ce"] = _ce_v
+                    kl_step_stat["kl"] = _kl_v
+                    grad_shift_f32 = mx.zeros(shift_h.shape, dtype=mx.float32).at[sup_idx_mx].add(dh_sup)
+                    mx.eval(grad_shift_f32)
+                else:
+                    loss_acc, grad_shift_f32 = fast_head_ce_loss_and_grad(
+                        shift_h,
+                        sup_idx,
+                        y_sup,
+                        tok_weights,
+                        head_mod,
+                        doc_weight=doc_w_f,
+                        chunk_tokens=step_ce,
+                    )
+                    kl_step_stat["ce"] = loss_acc
                 mx.synchronize()
 
                 zero_tail = mx.zeros((1, d_out), dtype=mx.float32)
@@ -1656,7 +1748,7 @@ class Mistral5StreamingBackend(StreamingBackend):
                     del h_in
                     mx.clear_cache()
 
-                return loss_acc, {"blocks_group": {"blocks": blk_grads_list}}
+                return loss_acc, {"blocks_group": {"blocks": blk_grads_list}}, kl_step_stat
 
             vg_sft = nn.value_and_grad(self.container, _sft_loss) if (not use_ckpt or has_intra_suffix_shared_dsa) else None
             use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in (
@@ -1677,11 +1769,30 @@ class Mistral5StreamingBackend(StreamingBackend):
                         if config.per_doc_ce == "sqrt"
                         else 1.0
                     )
+                    kl_t_idx: np.ndarray | None = None
+                    kl_t_lp: np.ndarray | None = None
+                    if sft_kl_w > 0.0:
+                        if self._sft_kl_store is None or not self._sft_kl_store.has(ex.cache_key, sup_idx):
+                            self.cache_sft_kl_topk(
+                                [ex],
+                                cache,
+                                requested_topk=config.sft_kl_topk,
+                                chunk_tokens=config.ce_chunk_tokens,
+                            )
+                        kl_t_idx, kl_t_lp = self._sft_kl_store.get(ex.cache_key, sup_idx)
+
                     if vg_sft is None:
                         for _attempt in range(3):
                             try:
-                                loss_val, grads = _eager_layerwise_sft_step(
-                                    streams_mx, sup_idx, y_sup, tok_weights, doc_w, dsa_side
+                                loss_val, grads, kl_st = _eager_layerwise_sft_step(
+                                    streams_mx,
+                                    sup_idx,
+                                    y_sup,
+                                    tok_weights,
+                                    doc_w,
+                                    dsa_side,
+                                    kl_top_idx=kl_t_idx,
+                                    kl_top_logp=kl_t_lp,
                                 )
                                 break
                             except RuntimeError as exc:
@@ -1692,8 +1803,19 @@ class Mistral5StreamingBackend(StreamingBackend):
                                         continue
                                 raise
                         total_loss += loss_val / float(denom)
+                        sft_ce_acc += float(kl_st.get("ce", 0.0)) / float(denom)
+                        sft_kl_acc += float(kl_st.get("kl", 0.0)) / float(denom)
                     else:
-                        loss_mx, grads = vg_sft(streams_mx, sup_idx, y_sup, tok_weights, doc_w, dsa_side)
+                        loss_mx, grads = vg_sft(
+                            streams_mx,
+                            sup_idx,
+                            y_sup,
+                            tok_weights,
+                            doc_w,
+                            dsa_side,
+                            kl_t_idx,
+                            kl_t_lp,
+                        )
                         mx.eval(loss_mx, grads)
                         total_loss += float(loss_mx.item()) / float(denom)
                     total_tokens += int(len(sup_idx))
@@ -1702,7 +1824,10 @@ class Mistral5StreamingBackend(StreamingBackend):
                 if pf is not None:
                     pf.close()
 
+        if not math.isfinite(total_loss):
+            raise ValueError(f"Non-finite Mistral 5 loss at step {step}")
         grad_norm_val = 0.0
+        teleport_stats: dict[str, Any] | None = None
         if acc_grads is not None:
             use_cpu_opt = (
                 not config.train_full_suffix
@@ -1710,17 +1835,16 @@ class Mistral5StreamingBackend(StreamingBackend):
                 and os.environ.get("LAYERSTREAM_CPU_OPTIM", "0").strip().lower() in ("1", "true", "yes", "on")
             )
             opt_stream = mx.cpu if use_cpu_opt else mx.default_device()
-            teleport_stats: dict[str, Any] | None = None
             with mx.stream(opt_stream):
                 mean_grads = tree_map(lambda g: g / float(denom), acc_grads)
                 has_bg = "blocks_group" in mean_grads
                 blk_grads = mean_grads.get("blocks_group", mean_grads)
-                if blk_grads and tree_flatten(blk_grads) and lr > 0.0:
+                clipped = None
+                if blk_grads and tree_flatten(blk_grads) and (lr > 0.0 or config.objective == "dpo"):
                     clipped, gnorm = optim.clip_grad_norm(blk_grads, max_norm=config.max_grad_norm)
-                    mx.eval(gnorm)
-                    grad_norm_val = float(gnorm.item())
-                    if not math.isfinite(grad_norm_val):
-                        raise ValueError(f"Non-finite Mistral 5 gradient norm at step {step}: {grad_norm_val}")
+                    grad_norm_val = _validate_mlx_gradients(mx, step, (clipped, gnorm))
+                self.lora_optimizer.learning_rate = lr
+                if clipped is not None and lr > 0.0:
                     target_mod = self.container.blocks_group if has_bg else self.container
                     key_prefix = "blocks_group" if has_bg else ""
                     self.lora_optimizer.update(target_mod, clipped)
@@ -1749,6 +1873,14 @@ class Mistral5StreamingBackend(StreamingBackend):
                 if teleport_stats and teleport_stats.get("teleported_sites", 0) > 0
                 else {}
             ),
+            **(
+                {
+                    "sft_ce_loss": round(sft_ce_acc, 6),
+                    "sft_kl_loss": round(sft_kl_acc, 6),
+                }
+                if config.objective == "sft" and float(getattr(config, "sft_kl_weight", 0.0) or 0.0) > 0.0
+                else {}
+            ),
             "loss": round(total_loss, 6),
             "grad_norm": round(grad_norm_val, 6),
             "lr": lr,
@@ -1762,69 +1894,6 @@ class Mistral5StreamingBackend(StreamingBackend):
     # ------------------------------------------------------------------
     # Evaluation & Stream-Capable Generation
     # ------------------------------------------------------------------
-
-    @_inference_mode
-    def evaluate_nll(
-        self,
-        examples: list[TokenizedExample],
-        cache: PackedBoundaryCache,
-        *,
-        chunk_tokens: int = 256,
-        adapter_enabled: bool = True,
-        track_questions: bool = False,
-        loop_depth: int | None = None,
-    ) -> dict[str, Any]:
-        mx = self.mx
-        passes = max(1, int(loop_depth or 1)) if adapter_enabled else 1
-        self._set_adapters_enabled(adapter_enabled)
-        total_nll = 0.0
-        total_sup = 0
-        questions: list[dict[str, Any]] = []
-        use_pf = os.environ.get("LAYERSTREAM_PREFETCH_CACHE", "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
-        pf = BoundaryCachePrefetcher(cache, [ex.cache_key for ex in examples]) if use_pf else None
-        try:
-            for ex in examples:
-                streams = self._load_cached_wide_streams(cache, ex.cache_key, prefetcher=pf)
-                dsa_side = self._load_dsa_sidecar(cache, ex.cache_key)
-                h_out = self._forward_suffix_readout(streams, use_ckpt=False, dsa_state=dsa_side)
-                matches: list[bool] | None = [] if (track_questions and len(questions) < 32) else None
-                nll_sum, n_sup = fast_head_supervised_nll_sum(
-                    h_out,
-                    ex.labels,
-                    self.container.head,
-                    chunk_tokens=chunk_tokens,
-                    matches=matches,
-                )
-                mx.eval(nll_sum)
-                loss_val = float(nll_sum.item())
-                total_nll += loss_val
-                total_sup += n_sup
-                if matches is not None:
-                    questions.append(
-                        {
-                            "nll": round(loss_val / max(1, n_sup), 6),
-                            "exact": bool(matches) and all(matches),
-                        }
-                    )
-        finally:
-            if pf is not None:
-                pf.close()
-            self._set_adapters_enabled(True)
-
-        mean_nll = total_nll / max(1, total_sup)
-        return {
-            **({"questions": questions} if questions else {}),
-            "nll": round(mean_nll, 6),
-            "perplexity": round(math.exp(min(20.0, mean_nll)), 4),
-            "supervised_tokens": total_sup,
-            "adapter_enabled": adapter_enabled,
-            "loop_depth": passes,
-        }
 
     @_inference_mode
     def generate_text(
@@ -1880,62 +1949,13 @@ class Mistral5StreamingBackend(StreamingBackend):
     # ------------------------------------------------------------------
 
     def warmstart_weights(self, donor_path: str | Path) -> dict[str, Any]:
-        from mlx.utils import tree_flatten, tree_unflatten
-
-        mx = self.mx
-        dp = Path(donor_path).expanduser()
-        cand_files: list[Path] = []
-        if dp.is_file():
-            cand_files.append(dp)
-        elif dp.is_dir():
-            for fname in ("trainable.safetensors", "adapters.safetensors", "adapter.safetensors"):
-                if (dp / fname).is_file():
-                    cand_files.append(dp / fname)
-
-        donor_tensors: dict[str, Any] = {}
-        for cf in cand_files:
-            donor_tensors.update(mx.load(str(cf.resolve())))
-
-        # Map canonical `layers.{L}.{sub}.lora_{a,b}` or `model.layers.{L}.{sub}.lora_{a,b}` to container paths
-        for lidx, subpath, mod in self._iter_lora_submodules():
-            rel_idx = lidx - self.boundary_layer
-            leaf = f".{subpath}" if subpath else ""
-            dest_base = f"blocks_group.blocks.{rel_idx}{leaf}"
-            canon = str(getattr(mod, "canonical_prefix", "") or "")
-            candidates: list[str] = []
-            if canon:
-                candidates.append(f"model.{canon}" if not canon.startswith("model.") else canon)
-                candidates.append(canon)
-                if canon.startswith("layers."):
-                    candidates.append(f"blocks.{canon[len('layers.'):]}")
-            candidates.extend([f"model.layers.{lidx}{leaf}", f"layers.{lidx}{leaf}", f"blocks.{lidx}{leaf}"])
-            for src_base in candidates:
-                for factor in ("lora_a", "lora_b"):
-                    src_k = f"{src_base}.{factor}"
-                    if src_k in donor_tensors:
-                        donor_tensors[f"{dest_base}.{factor}"] = donor_tensors[src_k]
-
-        cur_flat = dict(tree_flatten(self.container.trainable_parameters()))
-        updates: list[tuple[str, Any]] = []
-        skipped_mismatch: list[str] = []
-        for k, cur_v in cur_flat.items():
-            cand_v = donor_tensors.get(k)
-            if cand_v is None:
-                continue
-            if tuple(cand_v.shape) != tuple(cur_v.shape):
-                skipped_mismatch.append(f"{k}: donor={tuple(cand_v.shape)} vs model={tuple(cur_v.shape)}")
-                continue
-            updates.append((k, cand_v.astype(cur_v.dtype)))
-
-        if updates:
-            self.container.update(tree_unflatten(updates))
-            mx.eval(self.container.parameters())
-
-        return {
-            "copied": len(updates),
-            "skipped_missing": len(cur_flat) - len(updates) - len(skipped_mismatch),
-            "skipped_shape_mismatch": skipped_mismatch,
-        }
+        paths = {}
+        for layer, subpath, mod in self._iter_lora_submodules():
+            canonical = getattr(mod, "canonical_prefix", "")
+            if canonical:
+                module = f"model.layers.{layer}" + (f".{subpath}" if subpath else "")
+                paths[module] = canonical if canonical.startswith("model.") else f"model.{canonical}"
+        return warmstart_mlx_weights(self, donor_path, layout="mistral5", canonical_paths=paths)
 
     def save_checkpoint(self, ckpt_dir: Path, metadata: dict[str, Any]) -> None:
         from mlx.utils import tree_flatten
@@ -1947,61 +1967,20 @@ class Mistral5StreamingBackend(StreamingBackend):
         try:
             trainable_flat = {k: v for k, v in tree_flatten(self.container.trainable_parameters())}
             if trainable_flat:
-                mx.save_safetensors(str(tmp_dir / "trainable.safetensors"), trainable_flat)
+                mx.save_safetensors(str(tmp_dir / "trainable.safetensors"), trainable_flat,
+                                    metadata=warmstart_metadata(self.boundary_layer))
 
             lora_tensors = self._collect_canonical_lora_tensors()
             if lora_tensors:
                 mx.save_safetensors(str(tmp_dir / "adapters.safetensors"), lora_tensors)
 
-            if self.lora_optimizer is not None and self.lora_optimizer.state:
-                opt_flat = {
-                    f"lora.{k}": v
-                    for k, v in tree_flatten(self.lora_optimizer.state)
-                    if isinstance(v, mx.array)
-                }
-                if opt_flat:
-                    mx.save_safetensors(str(tmp_dir / "optimizer.safetensors"), opt_flat)
-            if self._geometry is not None and self._geometry.active:
-                self._geometry.save(tmp_dir / "geometry_state.npz")
-
-            (tmp_dir / "state.json").write_text(json.dumps(metadata, indent=2))
+            self._save_checkpoint_state(tmp_dir, metadata)
             if ckpt_dir.exists():
                 shutil.rmtree(ckpt_dir)
             os.replace(tmp_dir, ckpt_dir)
         except Exception:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
-
-    def load_checkpoint(self, ckpt_dir: Path) -> dict[str, Any]:
-        from mlx.utils import tree_unflatten
-
-        mx = self.mx
-        trainable_path = (ckpt_dir / "trainable.safetensors").resolve()
-        adapters_path = (ckpt_dir / "adapters.safetensors").resolve()
-        opt_path = (ckpt_dir / "optimizer.safetensors").resolve()
-
-        if trainable_path.is_file():
-            loaded_tr = mx.load(str(trainable_path))
-            self.container.update(tree_unflatten(list(loaded_tr.items())))
-        elif adapters_path.is_file():
-            self.warmstart_weights(adapters_path)
-
-        if opt_path.is_file() and self.lora_optimizer is not None:
-            loaded_opt = mx.load(str(opt_path))
-            sub_items = [
-                (k[len("lora.") :], v) for k, v in loaded_opt.items() if k.startswith("lora.")
-            ]
-            if sub_items:
-                self.lora_optimizer.state = tree_unflatten(sub_items)
-
-        mx.eval(
-            self.container.parameters(),
-            self.lora_optimizer.state if self.lora_optimizer is not None else [],
-        )
-        geom_path = (ckpt_dir / "geometry_state.npz").resolve()
-        if geom_path.is_file() and self._geometry is not None:
-            self._geometry.load(geom_path)
-        return json.loads((ckpt_dir / "state.json").read_text())
 
     def reset_geometry_state(self, config: RunConfig) -> None:
         from ..eigen_swa import MLXLoRAGeometryController
@@ -2190,7 +2169,8 @@ class Mistral5StreamingBackend(StreamingBackend):
 
         scale_val = (float(config.lora_alpha) / float(config.lora_rank)) if config.lora_rank > 0 else 0.0
         mlx_num_layers = int(self.spec.num_layers - self.boundary_layer)
-        sorted_keys = sorted(target_paths) if target_paths else normalize_mistral5_lora_targets(config.target_modules)
+        sorted_keys = sorted(target_paths)
+        sorted_layers = sorted(layer_set)
 
         (mlx_dir / "adapter_config.json").write_text(
             json.dumps(
@@ -2221,25 +2201,28 @@ class Mistral5StreamingBackend(StreamingBackend):
                     "lora_dropout": config.lora_dropout,
                     "target_modules": sorted_keys,
                     "bias": "none",
-                    "layers_to_transform": sorted(layer_set),
+                    "layers_to_transform": sorted_layers,
                 },
                 indent=2,
             )
         )
-        (sushi_dir / "adapter_config.json").write_text(
-            json.dumps(
-                {
-                    "format": "layerstream-sushi-wide1",
-                    "arch": "mistral5",
-                    "base_model": config.model,
-                    "boundary_layer": self.boundary_layer,
-                    "rank": config.lora_rank,
-                    "alpha": config.lora_alpha,
-                    "scale": scale_val,
-                },
-                indent=2,
-            )
+        sushi_meta = build_sushi_lora_metadata(
+            base_model=config.model,
+            boundary_layer=self.boundary_layer,
+            rank=config.lora_rank,
+            alpha=config.lora_alpha,
+            scale=scale_val,
+            adapter_layers=sorted_layers,
+            is_restricted_layers=bool(layer_set) and len(layer_set) != mlx_num_layers,
+            targets=sorted_keys,
+            sushi_safetensors_path=sushi_dir / "adapter.safetensors",
+            model_type=self.spec.model_type,
+            objective=config.objective,
+            train_full_suffix=config.train_full_suffix,
+            has_loop=False,
         )
+        sushi_meta["arch"] = self.spec.model_type
+        (sushi_dir / "adapter_config.json").write_text(json.dumps(sushi_meta, indent=2))
 
         manifest: dict[str, Any] = {
             "peft_dir": str(peft_dir),

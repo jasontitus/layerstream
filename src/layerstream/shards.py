@@ -17,10 +17,13 @@ import struct
 import sys
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from .config import text_model_type
 
 _LAYER_RE = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)\.")
 
@@ -277,6 +280,66 @@ def _default_hf_hub_cache_root() -> Path:
     return (Path.home() / ".cache" / "huggingface" / "hub").resolve()
 
 
+def _file_version(st: os.stat_result) -> tuple[int, ...]:
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _shard_sha256(path: Path, version: tuple[int, ...]) -> str:
+    """Hash the complete file and reject changes during the read."""
+    with path.open("rb") as f:
+        _apply_fd_nocache_on_darwin(f.fileno())
+        digest = hashlib.file_digest(f, "sha256").hexdigest()
+        if _file_version(os.fstat(f.fileno())) != version or _file_version(path.stat()) != version:
+            raise ValueError(f"Model shard changed while hashing: {path}")
+    return digest
+
+
+@lru_cache(maxsize=8192)
+def _large_shard_sha256(path: Path, version: tuple[int, ...]) -> str:
+    return _shard_sha256(path, version)
+
+
+def _verify_shard(path: Path, expected: str | None, st: os.stat_result) -> str:
+    hash_file = _shard_sha256 if st.st_size <= 16 * 1024 * 1024 else _large_shard_sha256
+    digest = hash_file(path, _file_version(st))
+    if expected is not None and digest != expected:
+        raise ValueError(f"Model shard does not match pinned Hub SHA-256: {path}")
+    return digest
+
+
+def shard_digests(streamer, names: set[str]) -> dict[str, str]:
+    """Unstaged Hub shards are identified by the pinned revision's LFS content hashes."""
+    remote = getattr(streamer, "remote_digests", {})
+    files = {}
+    for name in names:
+        path = streamer.model_dir / name
+        try:
+            st = path.stat()
+        except FileNotFoundError:
+            if name in remote:
+                files[name] = remote[name]
+        else:
+            files[name] = _verify_shard(path, remote.get(name), st)
+    return files
+
+
+def prefix_identity_sha256(streamer, boundary_layer: int, files: dict[str, str] | None = None) -> str:
+    prefix = {}
+    for key, name in streamer.weight_map.items():
+        layer = tensor_layer_index(key)
+        if (layer is not None and layer < boundary_layer) or (
+            layer is None and ("embed" in key.lower() or "wte" in key.lower())
+        ):
+            prefix[key] = name
+    names = set(prefix.values())
+    if files is None:
+        files = shard_digests(streamer, names)
+    if not names <= files.keys():
+        raise ValueError("Missing prefix weights and no verified producer receipt")
+    payload = [getattr(streamer, "config", {}), boundary_layer, prefix, {n: files[n] for n in names}]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+
+
 @dataclass
 class ShardResolution:
     """Local model folder + weight map across 1 or N safetensors shards."""
@@ -301,7 +364,10 @@ class SafetensorsShardStreamer:
         self.evict_page_cache = evict_page_cache
         self.local_cache_dir = Path(local_cache_dir).expanduser().resolve() if local_cache_dir else None
         self._header_cache: dict[Path, tuple[dict[str, Any], int]] = {}
+        self.remote_digests: dict[str, str] = {}
+        self.revision: str | None = None
         self.resolution = self._resolve()
+        self._qwen4 = text_model_type(self.config).startswith("qwen4")
 
     def _resolve(self) -> ShardResolution:
         p = Path(self.source).expanduser()
@@ -324,11 +390,15 @@ class SafetensorsShardStreamer:
             return ShardResolution(model_dir=p.resolve(), config=cfg, weight_map=wmap, is_remote_cache=False)
 
         # Remote HuggingFace Hub ID: download ONLY lightweight metadata files first!
-        from huggingface_hub import hf_hub_download, list_repo_files
+        from huggingface_hub import hf_hub_download, model_info
 
-        repo_files = set(list_repo_files(self.source))
+        info = model_info(self.source, files_metadata=True)
+        if not info.sha:
+            raise ValueError("Cannot establish an immutable Hub revision")
+        self.revision = info.sha
+        repo_files = {item.rfilename: item for item in info.siblings}
         target_dir = self.local_cache_dir
-        dl_kwargs: dict[str, Any] = {"repo_id": self.source}
+        dl_kwargs: dict[str, Any] = {"repo_id": self.source, "revision": self.revision}
         if target_dir is not None:
             target_dir.mkdir(parents=True, exist_ok=True)
             dl_kwargs["local_dir"] = str(target_dir)
@@ -359,18 +429,22 @@ class SafetensorsShardStreamer:
 
         assert local_root is not None
         cfg = json.loads((local_root / "config.json").read_text())
-        if (local_root / "model.safetensors.index.json").is_file():
+        if "model.safetensors.index.json" in repo_files:
             idx = json.loads((local_root / "model.safetensors.index.json").read_text())
             wmap = dict(idx["weight_map"])
         elif "model.safetensors" in repo_files:
-            # Single-shard model: parse header if already present or fetch once when needed
-            sf_candidate = local_root / "model.safetensors"
-            if not sf_candidate.is_file():
-                sf_candidate = Path(hf_hub_download(filename="model.safetensors", **dl_kwargs))
+            sf_candidate = Path(hf_hub_download(filename="model.safetensors", **dl_kwargs))
             hdr, _ = read_safetensors_header(sf_candidate)
             wmap = {k: "model.safetensors" for k in hdr if k != "__metadata__"}
         else:
             raise FileNotFoundError(f"No safetensors weights found in HF repo {self.source!r}")
+
+        for name in set(wmap.values()):
+            item = repo_files.get(name)
+            digest = item.lfs.sha256 if item and item.lfs else None
+            if not digest or not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError(f"Missing immutable Hub SHA-256 for shard {name!r}")
+            self.remote_digests[name] = digest
 
         return ShardResolution(
             model_dir=local_root.resolve(),
@@ -404,7 +478,10 @@ class SafetensorsShardStreamer:
         return False, {}
 
     def identity_sha256(self, boundary_layer: int) -> str:
-        """Compute cryptographic identity binding over config, weight map, and boundary layer."""
+        return prefix_identity_sha256(self, boundary_layer)
+
+    def legacy_identity_sha256(self, boundary_layer: int) -> str:
+        """Historical metadata-only key for v1 validation receipts, never for cache reuse."""
         h = hashlib.sha256()
         h.update(json.dumps(self.config, sort_keys=True).encode())
         prefix_map = {
@@ -432,18 +509,25 @@ class SafetensorsShardStreamer:
     def ensure_shard(self, shard_filename: str) -> Path:
         """Ensure a specific `.safetensors` shard exists locally, downloading only that shard if remote."""
         shard_path = self.model_dir / shard_filename
-        if shard_path.is_file():
+        try:
+            st = shard_path.stat()
+        except FileNotFoundError:
+            if self.revision is None:
+                raise FileNotFoundError(
+                    f"Local shard {shard_filename!r} is missing from {self.model_dir} (was it purged via --purge-prefix-shards?)"
+                ) from None
+        else:
+            if self.revision is not None:
+                _verify_shard(shard_path, self.remote_digests[shard_filename], st)
             return shard_path
-        if Path(self.source).expanduser().exists():
-            raise FileNotFoundError(
-                f"Local shard {shard_filename!r} is missing from {self.model_dir} (was it purged via --purge-prefix-shards?)"
-            )
         from huggingface_hub import hf_hub_download
 
-        dl_kwargs: dict[str, Any] = {"repo_id": self.source, "filename": shard_filename}
+        dl_kwargs: dict[str, Any] = {"repo_id": self.source, "filename": shard_filename, "revision": self.revision}
         if self.local_cache_dir is not None:
             dl_kwargs["local_dir"] = str(self.model_dir)
-        return Path(hf_hub_download(**dl_kwargs))
+        path = Path(hf_hub_download(**dl_kwargs))
+        _verify_shard(path, self.remote_digests[shard_filename], path.stat())
+        return path
 
     def _get_header(self, shard_path: Path) -> tuple[dict[str, Any], int]:
         cached = self._header_cache.get(shard_path)
@@ -453,7 +537,7 @@ class SafetensorsShardStreamer:
         return cached
 
     def _text_key(self, key: str) -> bool:
-        if str(self.config.get("model_type", "")).startswith("qwen4"):
+        if self._qwen4:
             return key.startswith(("model.layers.", "model.embed_tokens.", "model.hyper_connection_mixer.",
                                    "model.language_model.", "language_model.model.", "language_model.lm_head.",
                                    "lm_head."))
@@ -612,8 +696,8 @@ class SafetensorsShardStreamer:
         except ValueError:
             return False
 
-    def exclusive_prefix_shards(self, boundary_layer: int, up_to_layer: int | None = None) -> list[Path]:
-        """Identify shard files whose tensors ALL lie strictly inside the completed frozen prefix."""
+    def exclusive_prefix_names(self, boundary_layer: int, up_to_layer: int | None = None) -> set[str]:
+        """Shards eligible for purge, even when only the producer receipt remains."""
         cfg = self.config.get("text_config", self.config)
         has_explicit_head = bool(self.keys_for_non_layer("head"))
         tied = bool(cfg.get("tie_word_embeddings", not has_explicit_head)) or (not has_explicit_head)
@@ -636,7 +720,10 @@ class SafetensorsShardStreamer:
                 else:
                     still_needed.add(shard_name)
 
-        removable = sorted(candidate_shards - still_needed)
+        return candidate_shards - still_needed
+
+    def exclusive_prefix_shards(self, boundary_layer: int, up_to_layer: int | None = None) -> list[Path]:
+        removable = sorted(self.exclusive_prefix_names(boundary_layer, up_to_layer))
         return [self.model_dir / s for s in removable if (self.model_dir / s).is_file()]
 
     def purge_prefix_shards(

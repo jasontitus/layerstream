@@ -112,7 +112,14 @@ def ingest_kbench_teachers(
                 real_baseline_msl = str(getattr(t_obj, "source", "") or getattr(t_obj, "baseline_src", "") or "")
             if t_obj is not None and callable(build_prompt_fn):
                 try:
-                    prompt_spec = str(build_prompt_fn(t_obj, with_profile=False))
+                    raw_pm = build_prompt_fn(t_obj, with_profile=False)
+                    if isinstance(raw_pm, list):
+                        prompt_spec = next(
+                            (str(m.get("content") or "") for m in raw_pm if isinstance(m, dict) and m.get("role") == "user"),
+                            str(raw_pm[-1].get("content") if raw_pm and isinstance(raw_pm[-1], dict) else ""),
+                        ).strip()
+                    else:
+                        prompt_spec = str(raw_pm).strip()
                 except Exception:
                     prompt_spec = f"Optimize Metal kernel `{base_tid}`.\n```metal\n{real_baseline_msl}\n```"
             else:
@@ -183,7 +190,17 @@ def ingest_kbench_teachers(
                 },
             }
             try:
-                prompt_spec = str(build_prompt_fn(t_obj, with_profile=False)) if callable(build_prompt_fn) else f"Optimize `{base_tid}`:\n```metal\n{real_baseline_msl}\n```"
+                if callable(build_prompt_fn):
+                    raw_pm2 = build_prompt_fn(t_obj, with_profile=False)
+                    if isinstance(raw_pm2, list):
+                        prompt_spec = next(
+                            (str(m.get("content") or "") for m in raw_pm2 if isinstance(m, dict) and m.get("role") == "user"),
+                            f"Optimize `{base_tid}`:\n```metal\n{real_baseline_msl}\n```",
+                        ).strip()
+                    else:
+                        prompt_spec = str(raw_pm2).strip()
+                else:
+                    prompt_spec = f"Optimize `{base_tid}`:\n```metal\n{real_baseline_msl}\n```"
                 rec = convert_kbench_manifest_entry_to_ir(
                     synth_row,
                     teacher_txt=teacher_txt,

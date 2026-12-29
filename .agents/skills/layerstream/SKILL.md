@@ -6,7 +6,10 @@ description: >-
   user asks to train or fine-tune a model larger than RAM/VRAM (such as DeepSeek-V4.1-1017 552B,
   Qwen3.8-Flash-Next 180B, Qwen4-35B-A3B, Qwen3-235B, or Llama-3.3-70B on 64 GB or 128 GB hardware),
   pre-cache frozen non-trained layers, use STQ / EXL3 / GSQ-RCO / MXFP4 / NF4 quants, watch training
-  in the LayerStream UI, run cached data ablations to improve benchmarks, or evaluate adapters across Sushi, vLLM, llama.cpp, lm-eval, or custom scripts.
+  in the LayerStream UI, diagnose fine-tuning regressions, identify which training examples helped
+  or hurt (`layerstream attribution`), run warm-`.lscache` 1-group-at-a-time data ablations
+  (`layerstream tune`, `scripts/tune-data.py`), purify multi-pillar datasets, or evaluate adapters
+  across Sushi, vLLM, llama.cpp, lm-eval, or custom scripts.
 ---
 
 # LayerStream — Larger-Than-Memory Training & Evaluation Skill
@@ -22,6 +25,12 @@ Run the following commands from the LayerStream project root.
 For short-answer tuning on Qwen4 or Inkling 2 Mini, start with the [Auto-tune skill](../../../.claude/skills/layerstream-tune/SKILL.md) and [guided workflow](../../../docs/auto-tune.md). Use `layerstream tune` to inspect local examples, plan bounded comparisons, follow Studio jobs and check one selected adapter. Keep the same workspace and project name across trials. Keep private records and held-out questions out of agent transcripts.
 
 ## Training-data experiments
+
+> **First Step When Fixing Regressions or Low Lift:** Do **not** launch a blind `> 48`-row SFT or full holdout sweep.
+> 1. Reuse the warm `.lscache` to run `6–16`-step single-group trials with `--val-data <multi_pillar_canary.jsonl>` and `--eval-every 2` (never `>= 20`).
+> 2. Run `layerstream attribution` (`attribution._marginal_examples`) to identify and evict harmful rows/groups (`marginal_nll_delta > 0`).
+> 3. Executably verify every supervised row (`xcrun metal`, `clang -O3`, live `coremltools` `ct.convert`, `clang -fobjc-arc`) and lock explicit output-fence prompts (` ```metal ` + ` ```json ` vs. single-fence).
+> 4. Screen Clean-Stock WiSE-FT alphas via `fast_tournament.validate_matched_eval_protocol` (matched `max_tokens`, `0` length-cap regressions, `regressions == 0` across all target pillars) before opening full holdouts.
 
 For a recurrent adapter use the [progressive coding study](../../../docs/progressive-coding.md). Its multiple changed layers invalidate the layer-39 replay path. Lock the binary, Metal library, model pack, generation budget and speculation policy for both arms. Treat length caps and failed programs as separate diagnostics. Keep project repair probes independent from training and model selection.
 
@@ -39,7 +48,7 @@ Determine from the user's request (asking briefly only if model or dataset is mi
 - **Training Objective**:
   - `sft` (default: suffix LoRA/QLoRA on `K..N-1`)
   - `looped_sft` (recurrent depth over core layers + horizon-conditioned gated workspace entry + readout guard `--freeze-readout-layers 2..4` + `T=1` KL anchor & Dual Progressive Margin; supports `--lora-rank 0` pure zero-LoRA bridge)
-  - `dpo` (paired `chosen`/`rejected` preference optimization with one-time cached reference logprobs)
+  - `dpo` (paired `chosen`/`rejected` preference optimization with one-time cached reference logprobs; **vNext span-weighted RPO flags:** `--dpo-norm span --span-shares 0.15,0.05,0.80 --dpo-beta 1.2 --dpo-nll-weight 0.50 --dpo-ref-source stock`, then diagnose with `layerstream attribution <run_dir> --metric code_head_nll|dpo_margin`)
 - **Quantization & Multi-Round Space Efficiency**:
   - `--quant-mode auto` (or `gsq_rco`, `stq_175`, `stq_270`, `exl3`, `mxfp4`, `nf4`, `fp8`, `bf16`)
   - `--cache-dtype fp8` (`1.06 B/elem`, `1.88×` smaller than BF16; use `int4` for `3.2×` smaller or `bf16` for bit-exact, all using overflow-proof `BF16` block scales)

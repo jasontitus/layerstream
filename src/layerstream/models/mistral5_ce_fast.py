@@ -14,11 +14,11 @@ and `evaluate_nll` on Apple Silicon Metal GPUs via three compounding optimizatio
      instead of ~9 separate autograd kernels (~5 full `[C, V]` FP32 DRAM sweeps).
    - `ce_fused_nll_metal` performs a single read pass over `[C, V]` with zero `[C, V]` writes for validation.
 
-2. **Adaptive Optimal Chunk Size (`choose_ce_chunk_tokens`)**:
+2. **Adaptive Inference Chunk Size (`choose_ce_chunk_tokens`)**:
    - Upgrades tiny `chunk_tokens = 256` (`63` passes of `1.50 GiB` `W_bf16` per `15,980`-token sequence)
      to `1024` (`16` passes, `4x` less weight DRAM traffic and higher GEMM arithmetic intensity) whenever
      `V >= 65,536` and device working-set memory comfortably accommodates the chunk, overrideable via
-     `LAYERSTREAM_FAST_CE_CHUNK`.
+     `LAYERSTREAM_FAST_CE_CHUNK`. Training treats the requested chunk size as a hard ceiling.
 
 3. **Analytic Head GEMM Backward (`fast_head_ce_loss_and_grad`) & Upfront Gather / Single Scatter-Add**:
    - Gathers all supervised hidden states once upfront (`mx.take(shift_h, sup_idx_mx, axis=0)`), runs
@@ -873,11 +873,13 @@ def fast_head_ce_loss_and_grad(
         raise ValueError(f"tok_weights shape {w_sup_mx.shape} must match sup_idx length ({n_sup},)")
 
     frozen_w = _extract_frozen_2d_head_weight(head_mod)
+    # Backpropagation must honor the training memory budget, even when
+    # adaptive inference sizing or an environment override requests more.
+    if chunk_tokens <= 0:
+        raise ValueError("chunk_tokens must be positive")
+    eff_chunk = min(chunk_tokens, choose_ce_chunk_tokens(chunk_tokens))
 
     if frozen_w is not None:
-        vocab_size = int(frozen_w.shape[0])
-        eff_chunk = choose_ce_chunk_tokens(chunk_tokens, vocab_size=vocab_size)
-
         h_sup = mx.stop_gradient(mx.take(shift_h, sup_idx_mx, axis=0))
         if cast_input_bf16:
             h_sup = h_sup.astype(mx.bfloat16)
@@ -925,15 +927,6 @@ def fast_head_ce_loss_and_grad(
     # Generic fallback for arbitrary callables / quantized heads (e.g. `_Fast8HeadModule`, lambdas):
     h_sup_f32 = mx.stop_gradient(mx.take(shift_h, sup_idx_mx, axis=0).astype(mx.float32))
     mx.eval(h_sup_f32, y_sup_mx, w_sup_mx)
-
-    # Probe vocab_size on a 1-row slice if not exposed on `head_mod.weight`
-    maybe_w = getattr(head_mod, "weight", None)
-    vocab_guess = (
-        int(maybe_w.shape[0])
-        if (isinstance(maybe_w, mx.array) and maybe_w.ndim >= 1)
-        else None
-    )
-    eff_chunk = choose_ce_chunk_tokens(chunk_tokens, vocab_size=vocab_guess)
 
     loss_acc_mx = mx.array(0.0, dtype=mx.float32)
     g_chunks_generic: list[Any] = []
