@@ -731,6 +731,7 @@ class LayerStreamTrainer:
             stem_ram_cache_gb=self.config.cache.stem_ram_cache_gb,
             objective=self.config.objective,
             lora_rank=self.config.lora_rank,
+            freeze_readout_layers=self.config.freeze_readout_layers,
             train_full_suffix=self.config.train_full_suffix,
             max_seq_len=self.config.max_seq_len,
             batch_size=self.config.batch_size,

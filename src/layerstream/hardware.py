@@ -341,6 +341,7 @@ def plan_training_fit(
     cache_dtype: str = "fp8",
     objective: str = "sft",
     lora_rank: int = 16,
+    freeze_readout_layers: int | None = None,
     train_full_suffix: bool = False,
     max_seq_len: int = 4096,
     batch_size: int = 1,
@@ -492,13 +493,22 @@ def plan_training_fit(
         layer_gb = spec.layer_bytes(16) / 2**30
         head_gb = spec.head_and_norm_bytes(16) / 2**30
         notes.append("Published FP8 experts expand one projection at a time to resident BF16.")
+    if freeze_readout_layers is not None:
+        if isinstance(freeze_readout_layers, bool) or int(freeze_readout_layers) < 0:
+            raise ValueError("freeze_readout_layers must be a nonnegative integer")
+        freeze_tail = int(freeze_readout_layers) if int(freeze_readout_layers) > 0 else (
+            spec.recommended_freeze_tail if objective == "looped_sft" else 0
+        )
+    else:
+        freeze_tail = spec.recommended_freeze_tail if objective == "looped_sft" else 0
     trainable_layers = n_layers - k
+    adapted_layers = max(0, trainable_layers - freeze_tail)
     if train_full_suffix:
         # Full-suffix parameter training holds FP32/BF16 gradients + FP32 AdamW (m, v) for every suffix weight!
-        lora_and_adam_gb = (trainable_layers * spec.params_per_layer * 12.0) / (1024**3)
+        lora_and_adam_gb = (adapted_layers * spec.params_per_layer * 12.0) / (1024**3)
     else:
         lora_params_per_layer = 12 * spec.hidden_size * lora_rank
-        lora_and_adam_gb = (trainable_layers * lora_params_per_layer * 16.0) / (1024**3)  # FP32 master + m + v + grad
+        lora_and_adam_gb = (adapted_layers * lora_params_per_layer * 16.0) / (1024**3)  # FP32 master + m + v + grad
     if objective == "looped_sft":
         entry_rank = max(32, lora_rank * 4) if lora_rank > 0 else 128
         entry_params = 3 * spec.boundary_width * entry_rank + 2 * spec.boundary_width
@@ -595,7 +605,6 @@ def plan_training_fit(
             f"after boundary-{k} pre-caching completes."
         )
 
-    freeze_tail = spec.recommended_freeze_tail if objective == "looped_sft" else 0
     fits = training_peak_gb <= usable_gb and precache_peak_gb <= usable_gb
     if objective == "sft" and ((ink and k != spec.min_safe_boundary) or (deep and k != 39)):
         fits = False

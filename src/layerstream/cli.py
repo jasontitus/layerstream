@@ -51,6 +51,7 @@ def cmd_plan(args: argparse.Namespace) -> int:
         cache_dtype=args.cache_dtype,
         objective=args.objective,
         lora_rank=args.lora_rank,
+        freeze_readout_layers=args.freeze_readout_layers,
         max_seq_len=args.max_seq_len,
         batch_size=args.batch_size,
         est_num_examples=args.est_examples,
@@ -629,6 +630,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_plan.add_argument("--cache-dtype", choices=VALID_CACHE_DTYPES, default="fp8")
     sp_plan.add_argument("--objective", choices=VALID_OBJECTIVES, default="sft")
     sp_plan.add_argument("--lora-rank", type=int, default=16)
+    sp_plan.add_argument("--freeze-readout-layers", type=int, default=0)
     sp_plan.add_argument("--max-seq-len", type=int, default=4096)
     sp_plan.add_argument("--batch-size", type=int, default=1)
     sp_plan.add_argument("--est-examples", type=int, default=1000)

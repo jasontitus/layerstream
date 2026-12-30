@@ -80,11 +80,11 @@ def command(
         # Legacy builds use the serve subcommand to discover the user's entire
         # model library. Bind only the requested pack when --serve is available.
         argv.append("--serve" if "--serve" in available else "serve")
+        if "--prefix-cache-disk" in available:
+            argv += ["--prefix-cache-disk", "off"]
         if isolated_text:
             if "--no-vision" in available:
                 argv.append("--no-vision")
-            if "--prefix-cache-disk" in available:
-                argv += ["--prefix-cache-disk", "off"]
             if "--no-update-check" in available:
                 argv.append("--no-update-check")
     elif runner == "mlx-serve":

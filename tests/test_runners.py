@@ -58,6 +58,16 @@ def test_flag_checks():
     dedicated = command("sushi", "bin", flags, *args, isolated_text=True)
     assert dedicated[1] == "--serve" and "--no-vision" in dedicated
     assert dedicated[dedicated.index("--prefix-cache-disk") + 1] == "off"
+    shared = command("sushi", "bin", flags, *args, isolated_text=False)
+    assert shared[shared.index("--prefix-cache-disk") + 1] == "off"
+    assert "--no-vision" not in shared
+    cfg_sushi = RunConfig(model="m", data="d", output_dir="/tmp/out")
+    sushi_cmds = evaluator.build_engine_launch_commands(
+        cfg_sushi,
+        {"native_text_adapter": True, "sushi_compatible": True, "sushi_adapter_dir": "/tmp/ad"},
+        port=8123,
+    )
+    assert "--prefix-cache-disk off" in sushi_cmds["sushi"]
     with pytest.raises(ValueError, match="--lora"):
         command("sushi", "bin", common | {"--loop"}, *args)
     with pytest.raises(ValueError, match="--lazy-mode"):

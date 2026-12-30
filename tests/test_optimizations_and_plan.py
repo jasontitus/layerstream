@@ -73,6 +73,27 @@ def test_deepseek_v41_and_qwen_fit_on_64gb_and_128gb() -> None:
     qn_plan = plan_training_fit("qwen3.8-flash-next", hardware=_mock_mac_hw(64.0), quant_mode="gsq_rco")
     assert qn_plan.fits_in_memory is True
 
+    # 4. Explicit freeze_readout_layers propagates cleanly on sft and dpo plans
+    m5_sft_unfrozen = plan_training_fit(
+        "NemoChonk-Nano-95B-A7B-Preview-Sushi",
+        hardware=_mock_mac_hw(128.0),
+        objective="sft",
+        boundary_layer=48,
+        lora_rank=32,
+        freeze_readout_layers=0,
+    )
+    m5_dpo_frozen = plan_training_fit(
+        "NemoChonk-Nano-95B-A7B-Preview-Sushi",
+        hardware=_mock_mac_hw(128.0),
+        objective="dpo",
+        boundary_layer=48,
+        lora_rank=32,
+        freeze_readout_layers=2,
+    )
+    assert m5_sft_unfrozen.freeze_readout_layers == 0
+    assert m5_dpo_frozen.freeze_readout_layers == 2
+    assert m5_dpo_frozen.head_and_lora_gb <= m5_sft_unfrozen.head_and_lora_gb
+
 
 def test_seed_zero_decoupled_rng_and_scheduler() -> None:
     # Verify seed=0 batch draws and dropout draws are NOT equal (fixing REVIEW §7.1 bug!)

@@ -89,7 +89,7 @@ def build_engine_launch_commands(
             }
             if export_manifest.get("sushi_compatible"):
                 cmds["sushi"] = (
-                    f"sushi --serve --model {shlex.quote(model)} "
+                    f"sushi --serve --prefix-cache-disk off --model {shlex.quote(model)} "
                     f"--lora {shlex.quote(sushi_dir)} --port {port}"
                 )
             return cmds
